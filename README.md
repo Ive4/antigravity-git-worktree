@@ -8,7 +8,7 @@
 </p>
 
 <p>
-  <a href="./README.zh-CN.md">English</a> · <strong>简体中文</strong>
+  <a href="./README.en.md">English</a> · <strong>简体中文</strong>
 </p>
 
 <p>
@@ -56,25 +56,33 @@ node sidecars/panel/main.mjs
 <details>
 <summary>安装脚本参数说明（拷贝安装、开发链接、卸载）</summary>
 
-| 用途 | Windows | macOS / Linux |
-| --- | --- | --- |
-| 拷贝安装或更新运行文件（`plugin.json`、`assets/`、`sidecars/panel/`） | `.\scripts\install.ps1` | `bash ./scripts/install.sh` |
-| 开发时让安装目录直接指向源码仓库 | `.\scripts\install.ps1 -Link`（Junction，无需管理员权限） | `bash ./scripts/install.sh --link`（符号链接） |
-| 指定安装目录 | `.\scripts\install.ps1 -TargetDir <目录>` | `bash ./scripts/install.sh --target-dir <目录>` |
-| 卸载（仅删除安装目录或链接本身，不触碰源码） | `.\scripts\install.ps1 -Uninstall` | `bash ./scripts/install.sh --uninstall` |
+| 用途                                                                  | Windows                                                   | macOS / Linux                                   |
+| --------------------------------------------------------------------- | --------------------------------------------------------- | ----------------------------------------------- |
+| 拷贝安装或更新运行文件（`plugin.json`、`assets/`、`sidecars/panel/`） | `.\scripts\install.ps1`                                   | `bash ./scripts/install.sh`                     |
+| 开发时让安装目录直接指向源码仓库                                      | `.\scripts\install.ps1 -Link`（Junction，无需管理员权限） | `bash ./scripts/install.sh --link`（符号链接）  |
+| 指定安装目录                                                          | `.\scripts\install.ps1 -TargetDir <目录>`                 | `bash ./scripts/install.sh --target-dir <目录>` |
+| 卸载（仅删除安装目录或链接本身，不触碰源码）                          | `.\scripts\install.ps1 -Uninstall`                        | `bash ./scripts/install.sh --uninstall`         |
 
 </details>
+
+## 宿主界面实拍
+
+在 Antigravity 2.0 桌面端右侧辅助栏（Auxiliary Pane）中运行时的完整效果：左侧为项目与对话列表，右侧固定显示当前对话所属 Worktree 的存储库列表、更改区与实时 SVG 提交图表。
+
+<p align="center">
+  <img src="./docs/images/screenshot.png" width="100%" alt="Antigravity 2.0 桌面端实拍：左侧为项目与对话列表，右侧辅助栏运行 Git Graph 面板，显示常驻存储库列表、更改区与实时 SVG 提交图表" />
+</p>
 
 ## 为什么选 Git Graph
 
 同时开启多个 Antigravity 对话，且每个 Agent 在同一个 Repository 的不同 Worktree 上修改代码时，切去外部 IDE 或终端反复确认目录很容易打断节奏。Git Graph 固定在右侧 Auxiliary Pane 里，始终与当前对话打开的目录保持一致。
 
-| 对比维度 | Git Graph（`antigravity-git-worktree`） | 另开 VS Code / Git 客户端 | 终端 `git` 命令 |
-| --- | --- | --- | --- |
-| 多 Worktree 对话切换 | 监听 `workspace-change` 自动跟随当前对话的 Worktree | 需要手动切换窗口或重新打开目录 | 需要手动 `cd` 到对应 Worktree |
-| 宿主接入方式 | 仅使用官方 Sidecar SDK 与本地 `fs.watch`，无 CDP 注入 | 独立桌面窗口，游离于对话界面之外 | 独立终端标签页 |
-| 安装与运行开销 | 0 个运行时依赖，无需编译构建（`Node.js >= 20` ESM） | 完整 IDE 或 Electron 进程 | 无额外依赖，但缺少图形化泳道 |
-| 窄栏适配 | 面向 `320–560px` Auxiliary Pane 设计，无横向滚动条 | 面向宽屏桌面窗口设计 | 窄宽度下日志和路径易折行 |
+| 对比维度             | Git Graph（`antigravity-git-worktree`）               | 另开 VS Code / Git 客户端        | 终端 `git` 命令               |
+| -------------------- | ----------------------------------------------------- | -------------------------------- | ----------------------------- |
+| 多 Worktree 对话切换 | 监听 `workspace-change` 自动跟随当前对话的 Worktree   | 需要手动切换窗口或重新打开目录   | 需要手动 `cd` 到对应 Worktree |
+| 宿主接入方式         | 仅使用官方 Sidecar SDK 与本地 `fs.watch`，无 CDP 注入 | 独立桌面窗口，游离于对话界面之外 | 独立终端标签页                |
+| 安装与运行开销       | 0 个运行时依赖，无需编译构建（`Node.js >= 20` ESM）   | 完整 IDE 或 Electron 进程        | 无额外依赖，但缺少图形化泳道  |
+| 窄栏适配             | 面向 `320–560px` Auxiliary Pane 设计，无横向滚动条    | 面向宽屏桌面窗口设计             | 窄宽度下日志和路径易折行      |
 
 <p align="center">
   <img src="./docs/images/showcase-zh.png" width="100%" alt="深色主题双栏实拍：左侧为常驻存储库列表、更改区与全部分支提交图表，右侧为打开的提交详情卡" />
@@ -125,18 +133,18 @@ node sidecars/panel/main.mjs
 node sidecars/panel/main.mjs /path/to/repo-a /path/to/repo-b
 ```
 
-| URL 参数 | 说明 |
-| --- | --- |
-| `fixture=mock` | 使用内置内存演示数据（`antigravity-git-worktree` 与 `docs-portal`） |
-| `theme=dark`、`theme=light` | 在独立预览模式中指定深色或浅色主题 |
-| `sdk=1` | 注入模拟的 `window.sidecar`，用于调试 `theme-change` 与 `workspace-change` 消息 |
+| URL 参数                    | 说明                                                                            |
+| --------------------------- | ------------------------------------------------------------------------------- |
+| `fixture=mock`              | 使用内置内存演示数据（`antigravity-git-worktree` 与 `docs-portal`）             |
+| `theme=dark`、`theme=light` | 在独立预览模式中指定深色或浅色主题                                              |
+| `sdk=1`                     | 注入模拟的 `window.sidecar`，用于调试 `theme-change` 与 `workspace-change` 消息 |
 
-| 环境变量 | 说明 |
-| --- | --- |
-| `AG_GIT_PORT` | 独立预览服务端口，默认 `17892` |
-| `AG_GIT_PATHS` | 指定显示的仓库目录（Windows 用 `;` 分隔，macOS / Linux 用 `:` 分隔） |
-| `AG_GIT_FIXTURE` | 设为 `mock` 时默认返回内置演示数据 |
-| `AG_BROWSER_PATH` | 浏览器端到端测试中显式指定 `msedge.exe` 或 `chrome` 路径 |
+| 环境变量          | 说明                                                                 |
+| ----------------- | -------------------------------------------------------------------- |
+| `AG_GIT_PORT`     | 独立预览服务端口，默认 `17892`                                       |
+| `AG_GIT_PATHS`    | 指定显示的仓库目录（Windows 用 `;` 分隔，macOS / Linux 用 `:` 分隔） |
+| `AG_GIT_FIXTURE`  | 设为 `mock` 时默认返回内置演示数据                                   |
+| `AG_BROWSER_PATH` | 浏览器端到端测试中显式指定 `msedge.exe` 或 `chrome` 路径             |
 
 ## 刻意不做的事
 

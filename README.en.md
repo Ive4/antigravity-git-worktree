@@ -56,25 +56,33 @@ Open <http://127.0.0.1:17892/> to inspect the current repository, or <http://127
 <details>
 <summary>Install script options (copy, symlink/junction for development, uninstall)</summary>
 
-| Action | Windows | macOS / Linux |
-| --- | --- | --- |
-| Install or update runtime files (`plugin.json`, `assets/`, `sidecars/panel/`) | `.\scripts\install.ps1` | `bash ./scripts/install.sh` |
-| Link source repo for live development | `.\scripts\install.ps1 -Link` (NTFS Junction, no admin required) | `bash ./scripts/install.sh --link` (symlink) |
-| Custom install directory | `.\scripts\install.ps1 -TargetDir <dir>` | `bash ./scripts/install.sh --target-dir <dir>` |
-| Uninstall (removes install directory or link only) | `.\scripts\install.ps1 -Uninstall` | `bash ./scripts/install.sh --uninstall` |
+| Action                                                                        | Windows                                                          | macOS / Linux                                  |
+| ----------------------------------------------------------------------------- | ---------------------------------------------------------------- | ---------------------------------------------- |
+| Install or update runtime files (`plugin.json`, `assets/`, `sidecars/panel/`) | `.\scripts\install.ps1`                                          | `bash ./scripts/install.sh`                    |
+| Link source repo for live development                                         | `.\scripts\install.ps1 -Link` (NTFS Junction, no admin required) | `bash ./scripts/install.sh --link` (symlink)   |
+| Custom install directory                                                      | `.\scripts\install.ps1 -TargetDir <dir>`                         | `bash ./scripts/install.sh --target-dir <dir>` |
+| Uninstall (removes install directory or link only)                            | `.\scripts\install.ps1 -Uninstall`                               | `bash ./scripts/install.sh --uninstall`        |
 
 </details>
+
+## Live in Antigravity 2.0
+
+Git Graph pinned in the right-hand Auxiliary Pane of the Antigravity 2.0 desktop app: Projects and conversations sit on the left, while the sidecar tracks the active Worktree with a live Repositories list, Changes view, and SVG Commit Graph on the right.
+
+<p align="center">
+  <img src="./docs/images/screenshot.png" width="100%" alt="Live screenshot of Git Graph in the Antigravity 2.0 desktop Auxiliary Pane: Projects sidebar on the left, chat pane in the center, and Git Graph on the right showing Repositories, Changes, and the SVG Commit Graph" />
+</p>
 
 ## Why Git Graph
 
 When running multiple Antigravity conversations across separate Git Worktrees of the same Repository, switching context manually in an external IDE or terminal breaks flow. Git Graph stays pinned in the right-hand Auxiliary Pane and tracks whichever directory the active conversation opens.
 
-| Dimension | Git Graph (`antigravity-git-worktree`) | External VS Code / Git GUI | Terminal `git` CLI |
-| --- | --- | --- | --- |
-| Multi-Worktree agent workflow | Automatically switches to the active conversation's Worktree via `workspace-change` | Requires switching windows or re-opening folders | Requires `cd` per Worktree |
-| Host integration boundary | Official Sidecar SDK + local `fs.watch` only (zero CDP injection) | Separate desktop window outside Antigravity | Separate terminal pane |
-| Install footprint | 0 runtime dependencies, 0 build step (`Node.js >= 20` ESM) | Full IDE / Electron binary | Built-in CLI, no visual swimlane graph |
-| Narrow pane ergonomics | Built for `320–560px` Auxiliary Pane with zero horizontal overflow | Designed for full-width desktop windows | Wraps long commit graphs and paths |
+| Dimension                     | Git Graph (`antigravity-git-worktree`)                                              | External VS Code / Git GUI                       | Terminal `git` CLI                     |
+| ----------------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------ | -------------------------------------- |
+| Multi-Worktree agent workflow | Automatically switches to the active conversation's Worktree via `workspace-change` | Requires switching windows or re-opening folders | Requires `cd` per Worktree             |
+| Host integration boundary     | Official Sidecar SDK + local `fs.watch` only (zero CDP injection)                   | Separate desktop window outside Antigravity      | Separate terminal pane                 |
+| Install footprint             | 0 runtime dependencies, 0 build step (`Node.js >= 20` ESM)                          | Full IDE / Electron binary                       | Built-in CLI, no visual swimlane graph |
+| Narrow pane ergonomics        | Built for `320–560px` Auxiliary Pane with zero horizontal overflow                  | Designed for full-width desktop windows          | Wraps long commit graphs and paths     |
 
 <p align="center">
   <img src="./docs/images/showcase.png" width="100%" alt="Side-by-side dark theme screenshots: left shows the persistent Repositories list with sync counts, Changes view, and multi-branch SVG Commit Graph with Outgoing Changes; right shows the minimal-occlusion Commit Details popover." />
@@ -125,18 +133,18 @@ node sidecars/panel/main.mjs
 node sidecars/panel/main.mjs /path/to/repo-a /path/to/repo-b
 ```
 
-| URL Parameter | Description |
-| --- | --- |
-| `fixture=mock` | Load built-in in-memory mock repositories (`antigravity-git-worktree` and `docs-portal`) |
-| `theme=dark` / `theme=light` | Override dark or light theme in Standalone mode |
-| `sdk=1` | Inject a mock `window.sidecar` bridge to test `theme-change` and `workspace-change` messages |
+| URL Parameter                | Description                                                                                  |
+| ---------------------------- | -------------------------------------------------------------------------------------------- |
+| `fixture=mock`               | Load built-in in-memory mock repositories (`antigravity-git-worktree` and `docs-portal`)     |
+| `theme=dark` / `theme=light` | Override dark or light theme in Standalone mode                                              |
+| `sdk=1`                      | Inject a mock `window.sidecar` bridge to test `theme-change` and `workspace-change` messages |
 
-| Environment Variable | Description |
-| --- | --- |
-| `AG_GIT_PORT` | Standalone server port (default `17892`) |
-| `AG_GIT_PATHS` | Workspace directories to inspect (`;` separated on Windows, `:` on macOS / Linux) |
-| `AG_GIT_FIXTURE` | Set to `mock` to default Standalone API responses to mock fixture data |
-| `AG_BROWSER_PATH` | Explicit `msedge.exe` or `chrome` binary path for browser E2E tests |
+| Environment Variable | Description                                                                       |
+| -------------------- | --------------------------------------------------------------------------------- |
+| `AG_GIT_PORT`        | Standalone server port (default `17892`)                                          |
+| `AG_GIT_PATHS`       | Workspace directories to inspect (`;` separated on Windows, `:` on macOS / Linux) |
+| `AG_GIT_FIXTURE`     | Set to `mock` to default Standalone API responses to mock fixture data            |
+| `AG_BROWSER_PATH`    | Explicit `msedge.exe` or `chrome` binary path for browser E2E tests               |
 
 ## Intentional Non-Goals
 
