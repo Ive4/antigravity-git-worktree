@@ -418,9 +418,9 @@ function Read-SidecarPidRecord {
             return $null
         }
         return @{
-            Pid = $sidecarPid
+            Pid         = $sidecarPid
             StartedAtMs = $startedAtMs
-            PidFile = $pidFile
+            PidFile     = $pidFile
         }
     }
     catch {
@@ -564,13 +564,13 @@ if ($Link) {
     $hint = Get-EnablementHint -IsUpdate:$wasAlreadyInstalled -RestartedPid $restartedPid
     Write-BilingualResult `
         -ZhLines @(
-            "已创建 `"Git Graph`" (antigravity-git-worktree) 目录联接（Junction）：$normalizedTarget -> $repoRoot",
-            $hint.Zh
-        ) `
+        "已创建 `"Git Graph`" (antigravity-git-worktree) 目录联接（Junction）：$normalizedTarget -> $repoRoot",
+        $hint.Zh
+    ) `
         -EnLines @(
-            "Linked 'Git Graph' (antigravity-git-worktree) junction: $normalizedTarget -> $repoRoot",
-            $hint.En
-        )
+        "Linked 'Git Graph' (antigravity-git-worktree) junction: $normalizedTarget -> $repoRoot",
+        $hint.En
+    )
     exit 0
 }
 

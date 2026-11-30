@@ -1,18 +1,18 @@
-import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   removeSidecarPidFile,
   writeSidecarPidFile,
-} from '../../sidecars/panel/main.mjs';
+} from "../../sidecars/panel/main.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const REPO_ROOT = path.resolve(__dirname, '..', '..');
+const REPO_ROOT = path.resolve(__dirname, "..", "..");
 
 /**
  * 判断字节缓冲区是否以 UTF-8 BOM 开头。
@@ -20,7 +20,10 @@ const REPO_ROOT = path.resolve(__dirname, '..', '..');
  * @returns {boolean} 是否包含 UTF-8 BOM。
  */
 const hasUtf8Bom = (buffer) =>
-  buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf;
+  buffer.length >= 3 &&
+  buffer[0] === 0xef &&
+  buffer[1] === 0xbb &&
+  buffer[2] === 0xbf;
 
 /**
  * 规范化跨平台文件路径以便比较 Junction 目标是否指向预期源目录。
@@ -28,9 +31,9 @@ const hasUtf8Bom = (buffer) =>
  * @returns {string} 去除 \\?\ 前缀与末尾分隔符的规范路径。
  */
 const normalizeComparablePath = (rawPath) => {
-  const withoutDevicePrefix = rawPath.replace(/^\\\\\?\\/, '');
-  const resolved = path.resolve(withoutDevicePrefix).replace(/[\\/]+$/, '');
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  const withoutDevicePrefix = rawPath.replace(/^\\\\\?\\/, "");
+  const resolved = path.resolve(withoutDevicePrefix).replace(/[\\/]+$/, "");
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 };
 
 /**
@@ -42,42 +45,63 @@ const createFixtureSourceRepo = (fixtureRoot) => {
   const write = (relPath, content) => {
     const fullPath = path.join(fixtureRoot, relPath);
     fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-    fs.writeFileSync(fullPath, content, 'utf8');
+    fs.writeFileSync(fullPath, content, "utf8");
   };
 
-  write('plugin.json', fs.readFileSync(path.join(REPO_ROOT, 'plugin.json'), 'utf8'));
-  write('assets/logo.svg', fs.readFileSync(path.join(REPO_ROOT, 'assets', 'logo.svg'), 'utf8'));
   write(
-    'sidecars/panel/sidecar.json',
-    fs.readFileSync(path.join(REPO_ROOT, 'sidecars', 'panel', 'sidecar.json'), 'utf8')
+    "plugin.json",
+    fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8"),
   );
-  write('sidecars/panel/package.json', '{"type":"module","private":true}\n');
-  write('sidecars/panel/main.mjs', 'export const boot = () => "ok";\n');
-  write('sidecars/panel/backend/discovery.mjs', 'export const discover = () => [];\n');
-  write('sidecars/panel/public/index.html', '<!doctype html><title>Git Graph</title>\n');
-  write('sidecars/panel/public/modules/graph-layout.js', 'export const computeGraphTopology = () => [];\n');
+  write(
+    "assets/logo.svg",
+    fs.readFileSync(path.join(REPO_ROOT, "assets", "logo.svg"), "utf8"),
+  );
+  write(
+    "sidecars/panel/sidecar.json",
+    fs.readFileSync(
+      path.join(REPO_ROOT, "sidecars", "panel", "sidecar.json"),
+      "utf8",
+    ),
+  );
+  write("sidecars/panel/package.json", '{"type":"module","private":true}\n');
+  write("sidecars/panel/main.mjs", 'export const boot = () => "ok";\n');
+  write(
+    "sidecars/panel/backend/discovery.mjs",
+    "export const discover = () => [];\n",
+  );
+  write(
+    "sidecars/panel/public/index.html",
+    "<!doctype html><title>Git Graph</title>\n",
+  );
+  write(
+    "sidecars/panel/public/modules/graph-layout.js",
+    "export const computeGraphTopology = () => [];\n",
+  );
 
   // 应被白名单拷贝显式跳过的非运行及临时产物
-  write('.git/HEAD', 'ref: refs/heads/main\n');
-  write('docs/spec.md', '# Spec\n');
-  write('tests/unit/dummy.test.mjs', '// dummy test\n');
-  write('README.md', '# Fixture README\n');
-  write('README.en.md', '# Fixture English README\n');
-  write('src-sentinel.txt', 'KEEP_SOURCE_INTACT\n');
-  write('sidecars/panel/debug.log', 'runtime noise\n');
-  write('sidecars/panel/README.md', 'internal readme\n');
-  write('sidecars/panel/tmp/cache.json', '{}');
-  write('sidecars/panel/.scratch/notes.txt', 'scratch');
-  write('sidecars/panel/node_modules/fake-pkg/index.js', 'module.exports = {};\n');
+  write(".git/HEAD", "ref: refs/heads/main\n");
+  write("docs/spec.md", "# Spec\n");
+  write("tests/unit/dummy.test.mjs", "// dummy test\n");
+  write("README.md", "# Fixture README\n");
+  write("README.en.md", "# Fixture English README\n");
+  write("src-sentinel.txt", "KEEP_SOURCE_INTACT\n");
+  write("sidecars/panel/debug.log", "runtime noise\n");
+  write("sidecars/panel/README.md", "internal readme\n");
+  write("sidecars/panel/tmp/cache.json", "{}");
+  write("sidecars/panel/.scratch/notes.txt", "scratch");
+  write(
+    "sidecars/panel/node_modules/fake-pkg/index.js",
+    "module.exports = {};\n",
+  );
 
-  fs.mkdirSync(path.join(fixtureRoot, 'scripts'), { recursive: true });
+  fs.mkdirSync(path.join(fixtureRoot, "scripts"), { recursive: true });
   fs.copyFileSync(
-    path.join(REPO_ROOT, 'scripts', 'install.ps1'),
-    path.join(fixtureRoot, 'scripts', 'install.ps1')
+    path.join(REPO_ROOT, "scripts", "install.ps1"),
+    path.join(fixtureRoot, "scripts", "install.ps1"),
   );
   fs.copyFileSync(
-    path.join(REPO_ROOT, 'scripts', 'install.sh'),
-    path.join(fixtureRoot, 'scripts', 'install.sh')
+    path.join(REPO_ROOT, "scripts", "install.sh"),
+    path.join(fixtureRoot, "scripts", "install.sh"),
   );
 };
 
@@ -88,13 +112,19 @@ const createFixtureSourceRepo = (fixtureRoot) => {
  */
 const assertFixtureSourceIntact = (fixtureRoot) => {
   assert.equal(
-    fs.readFileSync(path.join(fixtureRoot, 'src-sentinel.txt'), 'utf8'),
-    'KEEP_SOURCE_INTACT\n'
+    fs.readFileSync(path.join(fixtureRoot, "src-sentinel.txt"), "utf8"),
+    "KEEP_SOURCE_INTACT\n",
   );
-  assert.ok(fs.existsSync(path.join(fixtureRoot, '.git', 'HEAD')));
-  assert.ok(fs.existsSync(path.join(fixtureRoot, 'docs', 'spec.md')));
-  assert.ok(fs.existsSync(path.join(fixtureRoot, 'sidecars', 'panel', 'main.mjs')));
-  assert.ok(fs.existsSync(path.join(fixtureRoot, 'sidecars', 'panel', 'backend', 'discovery.mjs')));
+  assert.ok(fs.existsSync(path.join(fixtureRoot, ".git", "HEAD")));
+  assert.ok(fs.existsSync(path.join(fixtureRoot, "docs", "spec.md")));
+  assert.ok(
+    fs.existsSync(path.join(fixtureRoot, "sidecars", "panel", "main.mjs")),
+  );
+  assert.ok(
+    fs.existsSync(
+      path.join(fixtureRoot, "sidecars", "panel", "backend", "discovery.mjs"),
+    ),
+  );
 };
 
 /**
@@ -108,7 +138,7 @@ const cleanupTempDir = (dirPath, maybeLinkPath = null) => {
     try {
       const stat = fs.lstatSync(maybeLinkPath);
       if (stat.isSymbolicLink()) {
-        if (process.platform === 'win32') {
+        if (process.platform === "win32") {
           fs.rmdirSync(maybeLinkPath);
         } else {
           fs.unlinkSync(maybeLinkPath);
@@ -132,15 +162,22 @@ const runPowershellInstaller = (shellExe, scriptPath, scriptArgs) => {
   try {
     const stdout = execFileSync(
       shellExe,
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath, ...scriptArgs],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+      [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        scriptPath,
+        ...scriptArgs,
+      ],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
     );
-    return { status: 0, stdout, stderr: '' };
+    return { status: 0, stdout, stderr: "" };
   } catch (error) {
     return {
-      status: typeof error.status === 'number' ? error.status : 1,
-      stdout: error.stdout ? String(error.stdout) : '',
-      stderr: error.stderr ? String(error.stderr) : error.message
+      status: typeof error.status === "number" ? error.status : 1,
+      stdout: error.stdout ? String(error.stdout) : "",
+      stderr: error.stderr ? String(error.stderr) : error.message,
     };
   }
 };
@@ -151,17 +188,17 @@ const runPowershellInstaller = (shellExe, scriptPath, scriptArgs) => {
  */
 const findWorkingBash = () => {
   const candidates =
-    process.platform === 'win32'
-      ? ['bash', 'C:\\Program Files\\Git\\bin\\bash.exe']
-      : ['bash'];
+    process.platform === "win32"
+      ? ["bash", "C:\\Program Files\\Git\\bin\\bash.exe"]
+      : ["bash"];
 
   for (const candidate of candidates) {
     try {
-      const probe = execFileSync(candidate, ['--version'], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe']
+      const probe = execFileSync(candidate, ["--version"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
       });
-      if (probe.toLowerCase().includes('bash')) {
+      if (probe.toLowerCase().includes("bash")) {
         return candidate;
       }
     } catch {
@@ -177,10 +214,14 @@ const findWorkingBash = () => {
  */
 const hasPwsh = () => {
   try {
-    execFileSync('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
+    execFileSync(
+      "pwsh",
+      ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.Major"],
+      {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
     return true;
   } catch {
     return false;
@@ -195,12 +236,17 @@ const hasPwsh = () => {
  * @returns {void} 无返回值；不满足时抛出断言失败。
  */
 const assertBilingualBlocks = (output, zhPatterns, enPatterns) => {
-  assert.equal(output.includes('\uFFFD'), false, 'output must not contain replacement char');
-  const blocks = output
-    .replace(/\r\n/g, '\n')
-    .trim()
-    .split(/\n\n+/);
-  assert.equal(blocks.length, 2, `expected 2 bilingual blocks (zh then en), got: ${JSON.stringify(output)}`);
+  assert.equal(
+    output.includes("\uFFFD"),
+    false,
+    "output must not contain replacement char",
+  );
+  const blocks = output.replace(/\r\n/g, "\n").trim().split(/\n\n+/);
+  assert.equal(
+    blocks.length,
+    2,
+    `expected 2 bilingual blocks (zh then en), got: ${JSON.stringify(output)}`,
+  );
   const [zhBlock, enBlock] = blocks;
   for (const pattern of zhPatterns) {
     assert.match(zhBlock, pattern);
@@ -210,65 +256,98 @@ const assertBilingualBlocks = (output, zhPatterns, enPatterns) => {
   }
 };
 
-test('plugin.json matches spec 8.1 and has no UTF-8 BOM', () => {
-  const manifestPath = path.join(REPO_ROOT, 'plugin.json');
+test("plugin.json matches spec 8.1 and has no UTF-8 BOM", () => {
+  const manifestPath = path.join(REPO_ROOT, "plugin.json");
   const rawBytes = fs.readFileSync(manifestPath);
-  assert.equal(hasUtf8Bom(rawBytes), false, 'plugin.json must not contain UTF-8 BOM');
+  assert.equal(
+    hasUtf8Bom(rawBytes),
+    false,
+    "plugin.json must not contain UTF-8 BOM",
+  );
 
-  const manifest = JSON.parse(rawBytes.toString('utf8'));
-  assert.equal(manifest.name, 'antigravity-git-worktree');
-  assert.equal(manifest.displayName, 'Git Graph');
+  const manifest = JSON.parse(rawBytes.toString("utf8"));
+  assert.equal(manifest.name, "antigravity-git-worktree");
+  assert.equal(manifest.displayName, "Git Graph");
   assert.match(manifest.version, /^\d+\.\d+\.\d+/);
-  assert.equal(manifest.version, '0.1.0');
+  assert.equal(manifest.version, "0.1.0");
   assert.equal(
     manifest.description,
-    'VS Code-style Source Control and inline SVG Commit Graph in the Antigravity Auxiliary Pane.'
+    "VS Code-style Source Control and inline SVG Commit Graph in the Antigravity Auxiliary Pane.",
   );
-  assert.equal(manifest.logo, 'assets/logo.svg');
-  assert.equal(manifest.repository, 'https://github.com/Lynn-zy/antigravity-git-worktree');
-  assert.ok(fs.existsSync(path.join(REPO_ROOT, manifest.logo)), 'logo file must exist');
+  assert.equal(manifest.logo, "assets/logo.svg");
+  assert.equal(
+    manifest.repository,
+    "https://github.com/Lynn-zy/antigravity-git-worktree",
+  );
+  assert.ok(
+    fs.existsSync(path.join(REPO_ROOT, manifest.logo)),
+    "logo file must exist",
+  );
 });
 
-test('sidecars/panel/sidecar.json matches spec 8.1 and forbids unsafe keys/templates', () => {
-  const sidecarPath = path.join(REPO_ROOT, 'sidecars', 'panel', 'sidecar.json');
+test("sidecars/panel/sidecar.json matches spec 8.1 and forbids unsafe keys/templates", () => {
+  const sidecarPath = path.join(REPO_ROOT, "sidecars", "panel", "sidecar.json");
   const rawBytes = fs.readFileSync(sidecarPath);
-  assert.equal(hasUtf8Bom(rawBytes), false, 'sidecar.json must not contain UTF-8 BOM');
+  assert.equal(
+    hasUtf8Bom(rawBytes),
+    false,
+    "sidecar.json must not contain UTF-8 BOM",
+  );
 
-  const rawText = rawBytes.toString('utf8');
-  assert.equal(rawText.includes('${HOME}'), false, 'sidecar.json must not use ${HOME}');
-  assert.equal(rawText.includes('disable_sandbox'), false, 'sidecar.json must not disable sandbox');
-  assert.equal(rawText.includes('agent_permissions'), false, 'sidecar.json must not include agent_permissions');
+  const rawText = rawBytes.toString("utf8");
+  assert.equal(
+    rawText.includes("${HOME}"),
+    false,
+    "sidecar.json must not use ${HOME}",
+  );
+  assert.equal(
+    rawText.includes("disable_sandbox"),
+    false,
+    "sidecar.json must not disable sandbox",
+  );
+  assert.equal(
+    rawText.includes("agent_permissions"),
+    false,
+    "sidecar.json must not include agent_permissions",
+  );
 
   const sidecar = JSON.parse(rawText);
-  assert.equal(sidecar.command, 'node');
-  assert.deepEqual(sidecar.args, ['--max-old-space-size=192', 'main.mjs']);
-  assert.equal(sidecar.restart_policy, 'always');
-  assert.equal(sidecar.display_name, 'Git Graph');
+  assert.equal(sidecar.command, "node");
+  assert.deepEqual(sidecar.args, ["--max-old-space-size=192", "main.mjs"]);
+  assert.equal(sidecar.restart_policy, "always");
+  assert.equal(sidecar.display_name, "Git Graph");
   assert.equal(
     sidecar.description,
-    'Source Control and Commit Graph following the active conversation workspace.'
+    "Source Control and Commit Graph following the active conversation workspace.",
   );
   assert.equal(sidecar.has_web_ui, true);
   assert.deepEqual(sidecar.ui_config, {
-    display_name: 'Git Graph',
+    display_name: "Git Graph",
     views: [
       {
-        path: '/',
-        entrypoint: 'SIDECAR_UI_ENTRYPOINT_AUX_PANE',
-        title: 'Git Graph'
-      }
-    ]
+        path: "/",
+        entrypoint: "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        title: "Git Graph",
+      },
+    ],
   });
-  assert.equal('sandbox' in sidecar, false);
+  assert.equal("sandbox" in sidecar, false);
 });
 
-test('assets/logo.svg is valid standalone vector SVG with zero external references', () => {
-  const logoPath = path.join(REPO_ROOT, 'assets', 'logo.svg');
+test("assets/logo.svg is valid standalone vector SVG with zero external references", () => {
+  const logoPath = path.join(REPO_ROOT, "assets", "logo.svg");
   const rawBytes = fs.readFileSync(logoPath);
-  assert.equal(hasUtf8Bom(rawBytes), false, 'logo.svg should not contain UTF-8 BOM');
+  assert.equal(
+    hasUtf8Bom(rawBytes),
+    false,
+    "logo.svg should not contain UTF-8 BOM",
+  );
 
-  const svgText = rawBytes.toString('utf8');
-  assert.match(svgText, /^<svg\b[^>]*xmlns="http:\/\/www\.w3\.org\/2000\/svg"[^>]*>/);
+  const svgText = rawBytes.toString("utf8");
+  assert.match(
+    svgText,
+    /^<svg\b[^>]*xmlns="http:\/\/www\.w3\.org\/2000\/svg"[^>]*>/,
+  );
   assert.match(svgText, /\bviewBox="[^"]+"/);
   assert.match(svgText, /<\/svg>\s*$/);
   assert.match(svgText, /<path\b/);
@@ -282,226 +361,327 @@ test('assets/logo.svg is valid standalone vector SVG with zero external referenc
 });
 
 test(
-  'scripts/install.ps1 works end-to-end on Windows (copy, overwrite, Junction -Link, safe overwrite, -Uninstall)',
-  { skip: process.platform !== 'win32' },
+  "scripts/install.ps1 works end-to-end on Windows (copy, overwrite, Junction -Link, safe overwrite, -Uninstall)",
+  { skip: process.platform !== "win32" },
   () => {
-    const ps1Path = path.join(REPO_ROOT, 'scripts', 'install.ps1');
+    const ps1Path = path.join(REPO_ROOT, "scripts", "install.ps1");
     const ps1Bytes = fs.readFileSync(ps1Path);
-    assert.equal(hasUtf8Bom(ps1Bytes), true, 'install.ps1 must have a single UTF-8 BOM for PS 5.1 safety');
+    assert.equal(
+      hasUtf8Bom(ps1Bytes),
+      true,
+      "install.ps1 must have a single UTF-8 BOM for PS 5.1 safety",
+    );
     assert.equal(
       ps1Bytes.subarray(3, 6).equals(Buffer.from([0xef, 0xbb, 0xbf])),
       false,
-      'install.ps1 must not have duplicate BOM'
+      "install.ps1 must not have duplicate BOM",
     );
 
-    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag_gw_ps1_'));
-    const realTargetDir = path.join(tempRoot, 'real install target');
-    const fixtureSrcDir = path.join(tempRoot, 'fixture-src');
-    const fixtureTargetDir = path.join(tempRoot, 'plugins with space', 'antigravity-git-worktree');
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ag_gw_ps1_"));
+    const realTargetDir = path.join(tempRoot, "real install target");
+    const fixtureSrcDir = path.join(tempRoot, "fixture-src");
+    const fixtureTargetDir = path.join(
+      tempRoot,
+      "plugins with space",
+      "antigravity-git-worktree",
+    );
 
     try {
       // 0. 静态 AST 验证默认 TargetDir 与参数定义（不触碰真实 ~/.gemini/config/）
       const astCheck = execFileSync(
-        'powershell.exe',
+        "powershell.exe",
         [
-          '-NoProfile',
-          '-Command',
-          `$ast = [System.Management.Automation.Language.Parser]::ParseFile('${ps1Path.replace(/'/g, "''")}', [ref]$null, [ref]$null); $ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath + '=' + $_.DefaultValue.Extent.Text }`
+          "-NoProfile",
+          "-Command",
+          `$ast = [System.Management.Automation.Language.Parser]::ParseFile('${ps1Path.replace(/'/g, "''")}', [ref]$null, [ref]$null); $ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath + '=' + $_.DefaultValue.Extent.Text }`,
         ],
-        { encoding: 'utf8' }
+        { encoding: "utf8" },
       );
-      assert.match(astCheck, /TargetDir=\(Join-Path \$home '\.gemini\\config\\plugins\\antigravity-git-worktree'\)/);
+      assert.match(
+        astCheck,
+        /TargetDir=\(Join-Path \$home '\.gemini\\config\\plugins\\antigravity-git-worktree'\)/,
+      );
       assert.match(astCheck, /Link=/);
       assert.match(astCheck, /Uninstall=/);
 
       const helpOut = execFileSync(
-        'powershell.exe',
+        "powershell.exe",
         [
-          '-NoProfile',
-          '-Command',
-          `if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) }; Get-Help '${ps1Path.replace(/'/g, "''")}' -Detailed | Out-String`
+          "-NoProfile",
+          "-Command",
+          `if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) }; Get-Help '${ps1Path.replace(/'/g, "''")}' -Detailed | Out-String`,
         ],
-        { encoding: 'utf8' }
+        { encoding: "utf8" },
       );
-      assert.equal(helpOut.includes('\uFFFD'), false, 'help output must not contain replacement char');
-      assert.match(helpOut, /安装、更新或卸载 Antigravity 2\.0 "Git Graph" 插件/);
-      assert.match(helpOut, /Install, update, or uninstall the Antigravity 2\.0 "Git Graph" plugin/);
+      assert.equal(
+        helpOut.includes("\uFFFD"),
+        false,
+        "help output must not contain replacement char",
+      );
+      assert.match(
+        helpOut,
+        /安装、更新或卸载 Antigravity 2\.0 "Git Graph" 插件/,
+      );
+      assert.match(
+        helpOut,
+        /Install, update, or uninstall the Antigravity 2\.0 "Git Graph" plugin/,
+      );
 
       // 1. 直接针对真实仓库执行默认拷贝安装
-      const realInstall = runPowershellInstaller('powershell.exe', ps1Path, [
-        '-TargetDir',
-        realTargetDir
+      const realInstall = runPowershellInstaller("powershell.exe", ps1Path, [
+        "-TargetDir",
+        realTargetDir,
       ]);
       assert.equal(realInstall.status, 0, realInstall.stderr);
       assertBilingualBlocks(
         realInstall.stdout,
-        [/已将 "Git Graph" \(antigravity-git-worktree\) 安装至/, /下一步：打开 Antigravity Customizations 并启用 "Git Graph"/],
-        [/Installed 'Git Graph' \(antigravity-git-worktree\) to:/, /Next step: Open Antigravity Customizations and enable "Git Graph"/]
+        [
+          /已将 "Git Graph" \(antigravity-git-worktree\) 安装至/,
+          /下一步：打开 Antigravity Customizations 并启用 "Git Graph"/,
+        ],
+        [
+          /Installed 'Git Graph' \(antigravity-git-worktree\) to:/,
+          /Next step: Open Antigravity Customizations and enable "Git Graph"/,
+        ],
       );
 
-      assert.ok(fs.existsSync(path.join(realTargetDir, 'plugin.json')));
-      assert.ok(fs.existsSync(path.join(realTargetDir, 'assets', 'logo.svg')));
-      assert.ok(fs.existsSync(path.join(realTargetDir, 'sidecars', 'panel', 'sidecar.json')));
-      for (const excluded of ['.git', 'docs', 'tests', 'scripts', 'README.md', 'README.en.md', 'AGENTS.md', 'GLOSSARY.md']) {
+      assert.ok(fs.existsSync(path.join(realTargetDir, "plugin.json")));
+      assert.ok(fs.existsSync(path.join(realTargetDir, "assets", "logo.svg")));
+      assert.ok(
+        fs.existsSync(
+          path.join(realTargetDir, "sidecars", "panel", "sidecar.json"),
+        ),
+      );
+      for (const excluded of [
+        ".git",
+        "docs",
+        "tests",
+        "scripts",
+        "README.md",
+        "README.en.md",
+        "AGENTS.md",
+        "GLOSSARY.md",
+      ]) {
         assert.equal(
           fs.existsSync(path.join(realTargetDir, excluded)),
           false,
-          `${excluded} must not be copied`
+          `${excluded} must not be copied`,
         );
       }
 
       // 2. 在完整夹具仓库验证嵌套目录拷贝、过滤、二次覆盖、Junction -Link、安全覆盖与 -Uninstall
       createFixtureSourceRepo(fixtureSrcDir);
-      const fixturePs1 = path.join(fixtureSrcDir, 'scripts', 'install.ps1');
+      const fixturePs1 = path.join(fixtureSrcDir, "scripts", "install.ps1");
 
-      const copyInstall = runPowershellInstaller('powershell.exe', fixturePs1, [
-        '-TargetDir',
-        fixtureTargetDir
+      const copyInstall = runPowershellInstaller("powershell.exe", fixturePs1, [
+        "-TargetDir",
+        fixtureTargetDir,
       ]);
       assert.equal(copyInstall.status, 0, copyInstall.stderr);
-      assert.ok(fs.existsSync(path.join(fixtureTargetDir, 'plugin.json')));
-      assert.ok(fs.existsSync(path.join(fixtureTargetDir, 'assets', 'logo.svg')));
-      assert.ok(fs.existsSync(path.join(fixtureTargetDir, 'sidecars', 'panel', 'sidecar.json')));
-      assert.ok(fs.existsSync(path.join(fixtureTargetDir, 'sidecars', 'panel', 'main.mjs')));
-      assert.ok(fs.existsSync(path.join(fixtureTargetDir, 'sidecars', 'panel', 'backend', 'discovery.mjs')));
+      assert.ok(fs.existsSync(path.join(fixtureTargetDir, "plugin.json")));
       assert.ok(
-        fs.existsSync(path.join(fixtureTargetDir, 'sidecars', 'panel', 'public', 'modules', 'graph-layout.js'))
+        fs.existsSync(path.join(fixtureTargetDir, "assets", "logo.svg")),
+      );
+      assert.ok(
+        fs.existsSync(
+          path.join(fixtureTargetDir, "sidecars", "panel", "sidecar.json"),
+        ),
+      );
+      assert.ok(
+        fs.existsSync(
+          path.join(fixtureTargetDir, "sidecars", "panel", "main.mjs"),
+        ),
+      );
+      assert.ok(
+        fs.existsSync(
+          path.join(
+            fixtureTargetDir,
+            "sidecars",
+            "panel",
+            "backend",
+            "discovery.mjs",
+          ),
+        ),
+      );
+      assert.ok(
+        fs.existsSync(
+          path.join(
+            fixtureTargetDir,
+            "sidecars",
+            "panel",
+            "public",
+            "modules",
+            "graph-layout.js",
+          ),
+        ),
       );
 
       for (const skippedPath of [
-        '.git',
-        'docs',
-        'tests',
-        'scripts',
-        'README.md',
-        'README.en.md',
-        'src-sentinel.txt',
-        'sidecars/panel/debug.log',
-        'sidecars/panel/README.md',
-        'sidecars/panel/tmp',
-        'sidecars/panel/.scratch',
-        'sidecars/panel/node_modules'
+        ".git",
+        "docs",
+        "tests",
+        "scripts",
+        "README.md",
+        "README.en.md",
+        "src-sentinel.txt",
+        "sidecars/panel/debug.log",
+        "sidecars/panel/README.md",
+        "sidecars/panel/tmp",
+        "sidecars/panel/.scratch",
+        "sidecars/panel/node_modules",
       ]) {
         assert.equal(
           fs.existsSync(path.join(fixtureTargetDir, skippedPath)),
           false,
-          `excluded path ${skippedPath} must be skipped`
+          `excluded path ${skippedPath} must be skipped`,
         );
       }
 
       // 3. 二次覆盖拷贝应清理旧残留文件并保留完整运行文件
-      fs.writeFileSync(path.join(fixtureTargetDir, 'stale.txt'), 'old', 'utf8');
-      const overwriteInstall = runPowershellInstaller('powershell.exe', fixturePs1, [
-        '-TargetDir',
-        fixtureTargetDir
-      ]);
+      fs.writeFileSync(path.join(fixtureTargetDir, "stale.txt"), "old", "utf8");
+      const overwriteInstall = runPowershellInstaller(
+        "powershell.exe",
+        fixturePs1,
+        ["-TargetDir", fixtureTargetDir],
+      );
       assert.equal(overwriteInstall.status, 0, overwriteInstall.stderr);
       assertBilingualBlocks(
         overwriteInstall.stdout,
-        [/已更新 "Git Graph" \(antigravity-git-worktree\)/, /先关闭再重新开启 "Git Graph"/],
-        [/Updated 'Git Graph' \(antigravity-git-worktree\) at:/, /toggle "Git Graph" off and back on/]
+        [
+          /已更新 "Git Graph" \(antigravity-git-worktree\)/,
+          /先关闭再重新开启 "Git Graph"/,
+        ],
+        [
+          /Updated 'Git Graph' \(antigravity-git-worktree\) at:/,
+          /toggle "Git Graph" off and back on/,
+        ],
       );
-      assert.equal(fs.existsSync(path.join(fixtureTargetDir, 'stale.txt')), false);
-      assert.ok(fs.existsSync(path.join(fixtureTargetDir, 'sidecars', 'panel', 'main.mjs')));
+      assert.equal(
+        fs.existsSync(path.join(fixtureTargetDir, "stale.txt")),
+        false,
+      );
+      assert.ok(
+        fs.existsSync(
+          path.join(fixtureTargetDir, "sidecars", "panel", "main.mjs"),
+        ),
+      );
 
       // 4. -Link 建立 Junction 指向夹具源码仓库
-      const linkInstall = runPowershellInstaller('powershell.exe', fixturePs1, [
-        '-TargetDir',
+      const linkInstall = runPowershellInstaller("powershell.exe", fixturePs1, [
+        "-TargetDir",
         fixtureTargetDir,
-        '-Link'
+        "-Link",
       ]);
       assert.equal(linkInstall.status, 0, linkInstall.stderr);
       assertBilingualBlocks(
         linkInstall.stdout,
-        [/已创建 "Git Graph" \(antigravity-git-worktree\) 目录联接（Junction）/, /先关闭再重新开启 "Git Graph"/],
-        [/Linked 'Git Graph' \(antigravity-git-worktree\) junction:/, /toggle "Git Graph" off and back on/]
+        [
+          /已创建 "Git Graph" \(antigravity-git-worktree\) 目录联接（Junction）/,
+          /先关闭再重新开启 "Git Graph"/,
+        ],
+        [
+          /Linked 'Git Graph' \(antigravity-git-worktree\) junction:/,
+          /toggle "Git Graph" off and back on/,
+        ],
       );
       const linkStat = fs.lstatSync(fixtureTargetDir);
-      assert.equal(linkStat.isSymbolicLink(), true, '-Link target must be a Junction/ReparsePoint');
+      assert.equal(
+        linkStat.isSymbolicLink(),
+        true,
+        "-Link target must be a Junction/ReparsePoint",
+      );
       assert.equal(
         normalizeComparablePath(fs.readlinkSync(fixtureTargetDir)),
-        normalizeComparablePath(fixtureSrcDir)
+        normalizeComparablePath(fixtureSrcDir),
       );
       assertFixtureSourceIntact(fixtureSrcDir);
 
       // 5. 在目标为 Junction 时执行默认拷贝覆盖：必须只删 Junction 本身而保留源仓库完好
-      const copyOverLink = runPowershellInstaller('powershell.exe', fixturePs1, [
-        '-TargetDir',
-        fixtureTargetDir
-      ]);
+      const copyOverLink = runPowershellInstaller(
+        "powershell.exe",
+        fixturePs1,
+        ["-TargetDir", fixtureTargetDir],
+      );
       assert.equal(copyOverLink.status, 0, copyOverLink.stderr);
       assert.equal(fs.lstatSync(fixtureTargetDir).isSymbolicLink(), false);
-      assert.ok(fs.existsSync(path.join(fixtureTargetDir, 'sidecars', 'panel', 'main.mjs')));
+      assert.ok(
+        fs.existsSync(
+          path.join(fixtureTargetDir, "sidecars", "panel", "main.mjs"),
+        ),
+      );
       assertFixtureSourceIntact(fixtureSrcDir);
 
       // 6. 再次 -Link 后执行 -Uninstall：仅移除 Junction，源码树保持完好
-      const relink = runPowershellInstaller('powershell.exe', fixturePs1, [
-        '-TargetDir',
+      const relink = runPowershellInstaller("powershell.exe", fixturePs1, [
+        "-TargetDir",
         fixtureTargetDir,
-        '-Link'
+        "-Link",
       ]);
       assert.equal(relink.status, 0, relink.stderr);
       assert.equal(fs.lstatSync(fixtureTargetDir).isSymbolicLink(), true);
 
-      const uninstallLink = runPowershellInstaller('powershell.exe', fixturePs1, [
-        '-TargetDir',
-        fixtureTargetDir,
-        '-Uninstall'
-      ]);
+      const uninstallLink = runPowershellInstaller(
+        "powershell.exe",
+        fixturePs1,
+        ["-TargetDir", fixtureTargetDir, "-Uninstall"],
+      );
       assert.equal(uninstallLink.status, 0, uninstallLink.stderr);
       assertBilingualBlocks(
         uninstallLink.stdout,
         [/已卸载 "Git Graph" \(antigravity-git-worktree\)/],
-        [/Uninstalled 'Git Graph' \(antigravity-git-worktree\) from:/]
+        [/Uninstalled 'Git Graph' \(antigravity-git-worktree\) from:/],
       );
-      assert.equal(fs.existsSync(fixtureTargetDir), false, 'Junction target must be removed');
+      assert.equal(
+        fs.existsSync(fixtureTargetDir),
+        false,
+        "Junction target must be removed",
+      );
       assertFixtureSourceIntact(fixtureSrcDir);
 
       // 7. 幂等卸载不存在目录应成功退出
-      const uninstallMissing = runPowershellInstaller('powershell.exe', fixturePs1, [
-        '-TargetDir',
-        fixtureTargetDir,
-        '-Uninstall'
-      ]);
+      const uninstallMissing = runPowershellInstaller(
+        "powershell.exe",
+        fixturePs1,
+        ["-TargetDir", fixtureTargetDir, "-Uninstall"],
+      );
       assert.equal(uninstallMissing.status, 0, uninstallMissing.stderr);
       assertBilingualBlocks(
         uninstallMissing.stdout,
         [/未在以下路径检测到已安装的 "Git Graph"/],
-        [/Plugin 'Git Graph' is not installed at:/]
+        [/Plugin 'Git Graph' is not installed at:/],
       );
 
       // 8. 参数互斥与源码防误删守卫
-      const conflictFlags = runPowershellInstaller('powershell.exe', fixturePs1, [
-        '-TargetDir',
-        fixtureTargetDir,
-        '-Link',
-        '-Uninstall'
-      ]);
+      const conflictFlags = runPowershellInstaller(
+        "powershell.exe",
+        fixturePs1,
+        ["-TargetDir", fixtureTargetDir, "-Link", "-Uninstall"],
+      );
       assert.notEqual(conflictFlags.status, 0);
 
-      const selfTargetGuard = runPowershellInstaller('powershell.exe', fixturePs1, [
-        '-TargetDir',
-        fixtureSrcDir,
-        '-Uninstall'
-      ]);
+      const selfTargetGuard = runPowershellInstaller(
+        "powershell.exe",
+        fixturePs1,
+        ["-TargetDir", fixtureSrcDir, "-Uninstall"],
+      );
       assert.notEqual(selfTargetGuard.status, 0);
       assertFixtureSourceIntact(fixtureSrcDir);
 
       // 9. 若安装有 pwsh（PowerShell 7+），顺带验证兼容执行
       if (hasPwsh()) {
-        const pwshTarget = path.join(tempRoot, 'pwsh-target');
-        const pwshInstall = runPowershellInstaller('pwsh', fixturePs1, [
-          '-TargetDir',
+        const pwshTarget = path.join(tempRoot, "pwsh-target");
+        const pwshInstall = runPowershellInstaller("pwsh", fixturePs1, [
+          "-TargetDir",
           pwshTarget,
-          '-Link'
+          "-Link",
         ]);
         assert.equal(pwshInstall.status, 0, pwshInstall.stderr);
         assert.equal(fs.lstatSync(pwshTarget).isSymbolicLink(), true);
 
-        const pwshUninstall = runPowershellInstaller('pwsh', fixturePs1, [
-          '-TargetDir',
+        const pwshUninstall = runPowershellInstaller("pwsh", fixturePs1, [
+          "-TargetDir",
           pwshTarget,
-          '-Uninstall'
+          "-Uninstall",
         ]);
         assert.equal(pwshUninstall.status, 0, pwshUninstall.stderr);
         assert.equal(fs.existsSync(pwshTarget), false);
@@ -510,21 +690,21 @@ test(
     } finally {
       cleanupTempDir(tempRoot, fixtureTargetDir);
     }
-  }
+  },
 );
 
 test(
-  'scripts/install.ps1 handles locked sidecars/panel CWD on Windows (in-place overwrite + transient lock retry on -Uninstall)',
-  { skip: process.platform !== 'win32' },
+  "scripts/install.ps1 handles locked sidecars/panel CWD on Windows (in-place overwrite + transient lock retry on -Uninstall)",
+  { skip: process.platform !== "win32" },
   async () => {
     const spawnCwdHolder = (cwd, scriptBody) =>
       new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, ['-e', scriptBody], {
+        const child = spawn(process.execPath, ["-e", scriptBody], {
           cwd,
-          stdio: ['ignore', 'pipe', 'pipe']
+          stdio: ["ignore", "pipe", "pipe"],
         });
         let ready = false;
-        let stderrText = '';
+        let stderrText = "";
 
         const stop = () =>
           new Promise((done) => {
@@ -532,110 +712,154 @@ test(
               done();
               return;
             }
-            child.once('exit', () => done());
+            child.once("exit", () => done());
             child.kill();
           });
 
-        child.stderr.on('data', (chunk) => {
+        child.stderr.on("data", (chunk) => {
           stderrText += String(chunk);
         });
-        child.stdout.on('data', (chunk) => {
-          if (!ready && String(chunk).includes('READY')) {
+        child.stdout.on("data", (chunk) => {
+          if (!ready && String(chunk).includes("READY")) {
             ready = true;
             resolve({ child, stop });
           }
         });
-        child.once('error', (err) => {
+        child.once("error", (err) => {
           if (!ready) reject(err);
         });
-        child.once('exit', (code) => {
+        child.once("exit", (code) => {
           if (!ready) {
-            reject(new Error(`CWD holder exited before READY (code=${code}): ${stderrText}`));
+            reject(
+              new Error(
+                `CWD holder exited before READY (code=${code}): ${stderrText}`,
+              ),
+            );
           }
         });
       });
 
-    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag_gw_ps1_lock_'));
-    const fixtureSrcDir = path.join(tempRoot, 'fixture-src');
-    const targetDir = path.join(tempRoot, 'antigravity-git-worktree');
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ag_gw_ps1_lock_"));
+    const fixtureSrcDir = path.join(tempRoot, "fixture-src");
+    const targetDir = path.join(tempRoot, "antigravity-git-worktree");
     const activeHolders = [];
 
     try {
       createFixtureSourceRepo(fixtureSrcDir);
-      const fixturePs1 = path.join(fixtureSrcDir, 'scripts', 'install.ps1');
+      const fixturePs1 = path.join(fixtureSrcDir, "scripts", "install.ps1");
 
       // 首次拷贝安装
-      const initialInstall = runPowershellInstaller('powershell.exe', fixturePs1, [
-        '-TargetDir',
-        targetDir
-      ]);
+      const initialInstall = runPowershellInstaller(
+        "powershell.exe",
+        fixturePs1,
+        ["-TargetDir", targetDir],
+      );
       assert.equal(initialInstall.status, 0, initialInstall.stderr);
 
       // 在已安装目录植入多种旧残留文件与目录，并更新源码树
-      const panelDir = path.join(targetDir, 'sidecars', 'panel');
-      fs.writeFileSync(path.join(targetDir, 'stale-root.txt'), 'obsolete', 'utf8');
-      fs.writeFileSync(path.join(panelDir, 'stale-panel.mjs'), 'export {};\n', 'utf8');
-      fs.mkdirSync(path.join(panelDir, 'old-dir'), { recursive: true });
-      fs.writeFileSync(path.join(panelDir, 'old-dir', 'legacy.txt'), 'old', 'utf8');
-      fs.mkdirSync(path.join(targetDir, 'sidecars', 'legacy-sidecar'), { recursive: true });
-      fs.writeFileSync(path.join(targetDir, 'sidecars', 'legacy-sidecar', 'x.txt'), 'old', 'utf8');
-
+      const panelDir = path.join(targetDir, "sidecars", "panel");
       fs.writeFileSync(
-        path.join(fixtureSrcDir, 'sidecars', 'panel', 'main.mjs'),
-        'export const boot = () => "v2";\n',
-        'utf8'
+        path.join(targetDir, "stale-root.txt"),
+        "obsolete",
+        "utf8",
       );
       fs.writeFileSync(
-        path.join(fixtureSrcDir, 'sidecars', 'panel', 'backend', 'new-mod.mjs'),
-        'export const added = true;\n',
-        'utf8'
+        path.join(panelDir, "stale-panel.mjs"),
+        "export {};\n",
+        "utf8",
+      );
+      fs.mkdirSync(path.join(panelDir, "old-dir"), { recursive: true });
+      fs.writeFileSync(
+        path.join(panelDir, "old-dir", "legacy.txt"),
+        "old",
+        "utf8",
+      );
+      fs.mkdirSync(path.join(targetDir, "sidecars", "legacy-sidecar"), {
+        recursive: true,
+      });
+      fs.writeFileSync(
+        path.join(targetDir, "sidecars", "legacy-sidecar", "x.txt"),
+        "old",
+        "utf8",
+      );
+
+      fs.writeFileSync(
+        path.join(fixtureSrcDir, "sidecars", "panel", "main.mjs"),
+        'export const boot = () => "v2";\n',
+        "utf8",
+      );
+      fs.writeFileSync(
+        path.join(fixtureSrcDir, "sidecars", "panel", "backend", "new-mod.mjs"),
+        "export const added = true;\n",
+        "utf8",
       );
 
       // 1. 模拟 Antigravity 正在运行 sidecar（子进程持续占用 sidecars/panel 为 CWD）
       const persistentHolder = await spawnCwdHolder(
         panelDir,
-        'process.stdout.write("READY\\n"); setInterval(() => {}, 10000);'
+        'process.stdout.write("READY\\n"); setInterval(() => {}, 10000);',
       );
       activeHolders.push(persistentHolder);
 
       // 首次重装必须一次成功，不得抛出目录被占用 IOException
-      const overwriteWhileRunning = runPowershellInstaller('powershell.exe', fixturePs1, [
-        '-TargetDir',
-        targetDir
-      ]);
-      assert.equal(overwriteWhileRunning.status, 0, overwriteWhileRunning.stderr);
-      assert.equal(
-        fs.readFileSync(path.join(panelDir, 'main.mjs'), 'utf8'),
-        'export const boot = () => "v2";\n'
+      const overwriteWhileRunning = runPowershellInstaller(
+        "powershell.exe",
+        fixturePs1,
+        ["-TargetDir", targetDir],
       );
-      assert.ok(fs.existsSync(path.join(panelDir, 'backend', 'new-mod.mjs')));
-      assert.equal(fs.existsSync(path.join(targetDir, 'stale-root.txt')), false);
-      assert.equal(fs.existsSync(path.join(panelDir, 'stale-panel.mjs')), false);
-      assert.equal(fs.existsSync(path.join(panelDir, 'old-dir')), false);
-      assert.equal(fs.existsSync(path.join(targetDir, 'sidecars', 'legacy-sidecar')), false);
-      assert.equal(persistentHolder.child.exitCode, null, 'sidecar CWD holder should still be alive');
+      assert.equal(
+        overwriteWhileRunning.status,
+        0,
+        overwriteWhileRunning.stderr,
+      );
+      assert.equal(
+        fs.readFileSync(path.join(panelDir, "main.mjs"), "utf8"),
+        'export const boot = () => "v2";\n',
+      );
+      assert.ok(fs.existsSync(path.join(panelDir, "backend", "new-mod.mjs")));
+      assert.equal(
+        fs.existsSync(path.join(targetDir, "stale-root.txt")),
+        false,
+      );
+      assert.equal(
+        fs.existsSync(path.join(panelDir, "stale-panel.mjs")),
+        false,
+      );
+      assert.equal(fs.existsSync(path.join(panelDir, "old-dir")), false);
+      assert.equal(
+        fs.existsSync(path.join(targetDir, "sidecars", "legacy-sidecar")),
+        false,
+      );
+      assert.equal(
+        persistentHolder.child.exitCode,
+        null,
+        "sidecar CWD holder should still be alive",
+      );
       assertFixtureSourceIntact(fixtureSrcDir);
 
       if (hasPwsh()) {
         fs.writeFileSync(
-          path.join(fixtureSrcDir, 'sidecars', 'panel', 'main.mjs'),
+          path.join(fixtureSrcDir, "sidecars", "panel", "main.mjs"),
           'export const boot = () => "v3";\n',
-          'utf8'
+          "utf8",
         );
-        const pwshOverwrite = runPowershellInstaller('pwsh', fixturePs1, ['-TargetDir', targetDir]);
+        const pwshOverwrite = runPowershellInstaller("pwsh", fixturePs1, [
+          "-TargetDir",
+          targetDir,
+        ]);
         assert.equal(pwshOverwrite.status, 0, pwshOverwrite.stderr);
         assert.equal(
-          fs.readFileSync(path.join(panelDir, 'main.mjs'), 'utf8'),
-          'export const boot = () => "v3";\n'
+          fs.readFileSync(path.join(panelDir, "main.mjs"), "utf8"),
+          'export const boot = () => "v3";\n',
         );
       }
 
       // 3. 持续占用 CWD 时执行 -Uninstall 应给出明确可操作错误，而非裸 Delete 堆栈
-      const blockedUninstall = runPowershellInstaller('powershell.exe', fixturePs1, [
-        '-TargetDir',
-        targetDir,
-        '-Uninstall'
-      ]);
+      const blockedUninstall = runPowershellInstaller(
+        "powershell.exe",
+        fixturePs1,
+        ["-TargetDir", targetDir, "-Uninstall"],
+      );
       assert.notEqual(blockedUninstall.status, 0);
       assert.match(blockedUninstall.stderr, /Antigravity Customizations/i);
       assert.match(blockedUninstall.stderr, /locked by another process/i);
@@ -643,13 +867,18 @@ test(
       await persistentHolder.stop();
 
       // 2. 模拟卸载时宿主监听到 plugin.json 消失后约 250ms 退出 sidecar：-Uninstall 应自动重试并一次成功
-      const reinstallBeforeTransient = runPowershellInstaller('powershell.exe', fixturePs1, [
-        '-TargetDir',
-        targetDir
-      ]);
-      assert.equal(reinstallBeforeTransient.status, 0, reinstallBeforeTransient.stderr);
+      const reinstallBeforeTransient = runPowershellInstaller(
+        "powershell.exe",
+        fixturePs1,
+        ["-TargetDir", targetDir],
+      );
+      assert.equal(
+        reinstallBeforeTransient.status,
+        0,
+        reinstallBeforeTransient.stderr,
+      );
 
-      const pluginJsonPath = path.join(targetDir, 'plugin.json');
+      const pluginJsonPath = path.join(targetDir, "plugin.json");
       const transientHolder = await spawnCwdHolder(
         panelDir,
         `const fs = require('node:fs');
@@ -659,17 +888,21 @@ test(
              clearInterval(timer);
              setTimeout(() => process.exit(0), 250);
            }
-         }, 40);`
+         }, 40);`,
       );
       activeHolders.push(transientHolder);
 
-      const transientUninstall = runPowershellInstaller('powershell.exe', fixturePs1, [
-        '-TargetDir',
-        targetDir,
-        '-Uninstall'
-      ]);
+      const transientUninstall = runPowershellInstaller(
+        "powershell.exe",
+        fixturePs1,
+        ["-TargetDir", targetDir, "-Uninstall"],
+      );
       assert.equal(transientUninstall.status, 0, transientUninstall.stderr);
-      assert.equal(fs.existsSync(targetDir), false, 'targetDir must be fully removed after lock release');
+      assert.equal(
+        fs.existsSync(targetDir),
+        false,
+        "targetDir must be fully removed after lock release",
+      );
       assertFixtureSourceIntact(fixtureSrcDir);
     } finally {
       for (const holder of activeHolders) {
@@ -677,16 +910,24 @@ test(
       }
       cleanupTempDir(tempRoot);
     }
-  }
+  },
 );
 
-test('scripts/install.sh adheres to bash/LF/shebang/whitelist/symlink-safety rules and passes bash -n', () => {
-  const shPath = path.join(REPO_ROOT, 'scripts', 'install.sh');
+test("scripts/install.sh adheres to bash/LF/shebang/whitelist/symlink-safety rules and passes bash -n", () => {
+  const shPath = path.join(REPO_ROOT, "scripts", "install.sh");
   const rawBytes = fs.readFileSync(shPath);
-  assert.equal(hasUtf8Bom(rawBytes), false, 'install.sh must not contain UTF-8 BOM');
-  assert.equal(rawBytes.includes(0x0d), false, 'install.sh must use LF line endings without CR');
+  assert.equal(
+    hasUtf8Bom(rawBytes),
+    false,
+    "install.sh must not contain UTF-8 BOM",
+  );
+  assert.equal(
+    rawBytes.includes(0x0d),
+    false,
+    "install.sh must use LF line endings without CR",
+  );
 
-  const shText = rawBytes.toString('utf8');
+  const shText = rawBytes.toString("utf8");
   assert.match(shText, /^#!\/usr\/bin\/env bash\n/);
   assert.match(shText, /^set -euo pipefail$/m);
   assert.match(shText, /--target-dir/);
@@ -708,79 +949,128 @@ test('scripts/install.sh adheres to bash/LF/shebang/whitelist/symlink-safety rul
     return;
   }
 
-  execFileSync(bashExe, ['-n', shPath], {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe']
+  execFileSync(bashExe, ["-n", shPath], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
   });
 
-  const shHelpOut = execFileSync(bashExe, [shPath.replace(/\\/g, '/'), '--help'], {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe']
-  });
-  assert.equal(shHelpOut.includes('\uFFFD'), false, '--help output must not contain replacement char');
+  const shHelpOut = execFileSync(
+    bashExe,
+    [shPath.replace(/\\/g, "/"), "--help"],
+    {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  assert.equal(
+    shHelpOut.includes("\uFFFD"),
+    false,
+    "--help output must not contain replacement char",
+  );
   assert.match(shHelpOut, /用法: install\.sh/);
   assert.match(shHelpOut, /显示此帮助信息/);
   assert.match(shHelpOut, /Usage: install\.sh/);
   assert.match(shHelpOut, /Show this help message/);
-  assert.ok(shHelpOut.indexOf('用法: install.sh') < shHelpOut.indexOf('Usage: install.sh'));
+  assert.ok(
+    shHelpOut.indexOf("用法: install.sh") <
+      shHelpOut.indexOf("Usage: install.sh"),
+  );
 
   // 使用可用 bash 实测含空格路径下的默认白名单拷贝与安全卸载
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag_gw_sh_'));
-  const fixtureSrcDir = path.join(tempRoot, 'fixture src');
-  const targetDir = path.join(tempRoot, 'sh target dir');
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ag_gw_sh_"));
+  const fixtureSrcDir = path.join(tempRoot, "fixture src");
+  const targetDir = path.join(tempRoot, "sh target dir");
 
   try {
     createFixtureSourceRepo(fixtureSrcDir);
-    const fixtureSh = path.join(fixtureSrcDir, 'scripts', 'install.sh').replace(/\\/g, '/');
-    const targetArg = targetDir.replace(/\\/g, '/');
+    const fixtureSh = path
+      .join(fixtureSrcDir, "scripts", "install.sh")
+      .replace(/\\/g, "/");
+    const targetArg = targetDir.replace(/\\/g, "/");
 
-    const copyOut = execFileSync(bashExe, [fixtureSh, '--target-dir', targetArg], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
+    const copyOut = execFileSync(
+      bashExe,
+      [fixtureSh, "--target-dir", targetArg],
+      {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
     assertBilingualBlocks(
       copyOut,
-      [/已将 "Git Graph" \(antigravity-git-worktree\) 安装至/, /下一步：打开 Antigravity Customizations 并启用 "Git Graph"/],
-      [/Installed 'Git Graph' \(antigravity-git-worktree\) to:/, /Next step: Open Antigravity Customizations and enable "Git Graph"/]
+      [
+        /已将 "Git Graph" \(antigravity-git-worktree\) 安装至/,
+        /下一步：打开 Antigravity Customizations 并启用 "Git Graph"/,
+      ],
+      [
+        /Installed 'Git Graph' \(antigravity-git-worktree\) to:/,
+        /Next step: Open Antigravity Customizations and enable "Git Graph"/,
+      ],
     );
-    assert.ok(fs.existsSync(path.join(targetDir, 'plugin.json')));
-    assert.ok(fs.existsSync(path.join(targetDir, 'assets', 'logo.svg')));
-    assert.ok(fs.existsSync(path.join(targetDir, 'sidecars', 'panel', 'main.mjs')));
-    assert.equal(fs.existsSync(path.join(targetDir, 'docs')), false);
-    assert.equal(fs.existsSync(path.join(targetDir, 'README.md')), false);
-    assert.equal(fs.existsSync(path.join(targetDir, 'README.en.md')), false);
-    assert.equal(fs.existsSync(path.join(targetDir, 'sidecars', 'panel', 'node_modules')), false);
-    assert.equal(fs.existsSync(path.join(targetDir, 'sidecars', 'panel', 'debug.log')), false);
+    assert.ok(fs.existsSync(path.join(targetDir, "plugin.json")));
+    assert.ok(fs.existsSync(path.join(targetDir, "assets", "logo.svg")));
+    assert.ok(
+      fs.existsSync(path.join(targetDir, "sidecars", "panel", "main.mjs")),
+    );
+    assert.equal(fs.existsSync(path.join(targetDir, "docs")), false);
+    assert.equal(fs.existsSync(path.join(targetDir, "README.md")), false);
+    assert.equal(fs.existsSync(path.join(targetDir, "README.en.md")), false);
+    assert.equal(
+      fs.existsSync(path.join(targetDir, "sidecars", "panel", "node_modules")),
+      false,
+    );
+    assert.equal(
+      fs.existsSync(path.join(targetDir, "sidecars", "panel", "debug.log")),
+      false,
+    );
 
-    const updateOut = execFileSync(bashExe, [fixtureSh, '--target-dir', targetArg], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
+    const updateOut = execFileSync(
+      bashExe,
+      [fixtureSh, "--target-dir", targetArg],
+      {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
     assertBilingualBlocks(
       updateOut,
-      [/已更新 "Git Graph" \(antigravity-git-worktree\)/, /先关闭再重新开启 "Git Graph"/],
-      [/Updated 'Git Graph' \(antigravity-git-worktree\) at:/, /toggle "Git Graph" off and back on/]
+      [
+        /已更新 "Git Graph" \(antigravity-git-worktree\)/,
+        /先关闭再重新开启 "Git Graph"/,
+      ],
+      [
+        /Updated 'Git Graph' \(antigravity-git-worktree\) at:/,
+        /toggle "Git Graph" off and back on/,
+      ],
     );
 
-    const uninstallOut = execFileSync(bashExe, [fixtureSh, '--target-dir', targetArg, '--uninstall'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
+    const uninstallOut = execFileSync(
+      bashExe,
+      [fixtureSh, "--target-dir", targetArg, "--uninstall"],
+      {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
     assertBilingualBlocks(
       uninstallOut,
       [/已卸载 "Git Graph" \(antigravity-git-worktree\)/],
-      [/Uninstalled 'Git Graph' \(antigravity-git-worktree\) from:/]
+      [/Uninstalled 'Git Graph' \(antigravity-git-worktree\) from:/],
     );
     assert.equal(fs.existsSync(targetDir), false);
 
-    const uninstallMissingOut = execFileSync(bashExe, [fixtureSh, '--target-dir', targetArg, '--uninstall'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
+    const uninstallMissingOut = execFileSync(
+      bashExe,
+      [fixtureSh, "--target-dir", targetArg, "--uninstall"],
+      {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
     assertBilingualBlocks(
       uninstallMissingOut,
       [/未在以下路径检测到已安装的 "Git Graph"/],
-      [/Plugin 'Git Graph' is not installed at:/]
+      [/Plugin 'Git Graph' is not installed at:/],
     );
     assertFixtureSourceIntact(fixtureSrcDir);
   } finally {
@@ -788,13 +1078,16 @@ test('scripts/install.sh adheres to bash/LF/shebang/whitelist/symlink-safety rul
   }
 });
 
-test('writeSidecarPidFile and removeSidecarPidFile write JSON and guard against deleting a newer process PID', () => {
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag_gw_pid_'));
-  const pidPath = path.join(tempRoot, '.sidecar.pid');
+test("writeSidecarPidFile and removeSidecarPidFile write JSON and guard against deleting a newer process PID", () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ag_gw_pid_"));
+  const pidPath = path.join(tempRoot, ".sidecar.pid");
   try {
     assert.equal(writeSidecarPidFile({ pidPath, pid: 0 }), false);
-    assert.equal(writeSidecarPidFile({ pidPath, pid: 24680, startedAt: 1700000000000 }), true);
-    assert.deepEqual(JSON.parse(fs.readFileSync(pidPath, 'utf8')), {
+    assert.equal(
+      writeSidecarPidFile({ pidPath, pid: 24680, startedAt: 1700000000000 }),
+      true,
+    );
+    assert.deepEqual(JSON.parse(fs.readFileSync(pidPath, "utf8")), {
       pid: 24680,
       startedAt: 1700000000000,
     });
@@ -811,8 +1104,8 @@ test('writeSidecarPidFile and removeSidecarPidFile write JSON and guard against 
 });
 
 test(
-  'scripts/install.ps1 automatically restarts running sidecar via .sidecar.pid, guards reused PIDs, and stops sidecar on -Uninstall',
-  { skip: process.platform !== 'win32' },
+  "scripts/install.ps1 automatically restarts running sidecar via .sidecar.pid, guards reused PIDs, and stops sidecar on -Uninstall",
+  { skip: process.platform !== "win32" },
   async () => {
     const waitExit = (child, timeoutMs = 2000) =>
       new Promise((resolve) => {
@@ -821,65 +1114,94 @@ test(
           return;
         }
         const timer = setTimeout(() => resolve(false), timeoutMs);
-        child.once('exit', () => {
+        child.once("exit", () => {
           clearTimeout(timer);
           resolve(true);
         });
       });
 
     const spawnDummyNode = () =>
-      spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000);'], {
-        stdio: 'ignore',
+      spawn(process.execPath, ["-e", "setInterval(() => {}, 10000);"], {
+        stdio: "ignore",
       });
 
-    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag_gw_ps1_restart_'));
-    const fixtureSrcDir = path.join(tempRoot, 'fixture-src');
-    const targetDir = path.join(tempRoot, 'antigravity-git-worktree');
+    const tempRoot = fs.mkdtempSync(
+      path.join(os.tmpdir(), "ag_gw_ps1_restart_"),
+    );
+    const fixtureSrcDir = path.join(tempRoot, "fixture-src");
+    const targetDir = path.join(tempRoot, "antigravity-git-worktree");
     const children = [];
 
     try {
       createFixtureSourceRepo(fixtureSrcDir);
-      const fixturePs1 = path.join(fixtureSrcDir, 'scripts', 'install.ps1');
+      const fixturePs1 = path.join(fixtureSrcDir, "scripts", "install.ps1");
 
       // 首次安装
-      const first = runPowershellInstaller('powershell.exe', fixturePs1, ['-TargetDir', targetDir]);
+      const first = runPowershellInstaller("powershell.exe", fixturePs1, [
+        "-TargetDir",
+        targetDir,
+      ]);
       assert.equal(first.status, 0, first.stderr);
 
       // 1. 模拟运行中的 Sidecar 写下 .sidecar.pid -> 覆盖更新后应自动终止该进程并输出双语自动重启提示
       const proc1 = spawnDummyNode();
       children.push(proc1);
       writeSidecarPidFile({
-        pidPath: path.join(targetDir, '.sidecar.pid'),
+        pidPath: path.join(targetDir, ".sidecar.pid"),
         pid: proc1.pid,
         startedAt: Date.now(),
       });
 
-      const updateRes = runPowershellInstaller('powershell.exe', fixturePs1, ['-TargetDir', targetDir]);
+      const updateRes = runPowershellInstaller("powershell.exe", fixturePs1, [
+        "-TargetDir",
+        targetDir,
+      ]);
       assert.equal(updateRes.status, 0, updateRes.stderr);
-      assert.equal(await waitExit(proc1), true, 'running sidecar process must be stopped for host auto-restart');
-      assert.equal(fs.existsSync(path.join(targetDir, '.sidecar.pid')), false);
+      assert.equal(
+        await waitExit(proc1),
+        true,
+        "running sidecar process must be stopped for host auto-restart",
+      );
+      assert.equal(fs.existsSync(path.join(targetDir, ".sidecar.pid")), false);
       assertBilingualBlocks(
         updateRes.stdout,
-        [/已更新 "Git Graph"/, new RegExp(`已自动重启运行中的 "Git Graph" Sidecar（PID ${proc1.pid}）`)],
-        [/Updated 'Git Graph'/, new RegExp(`Automatically restarted the running "Git Graph" sidecar \\(PID ${proc1.pid}\\)`)]
+        [
+          /已更新 "Git Graph"/,
+          new RegExp(
+            `已自动重启运行中的 "Git Graph" Sidecar（PID ${proc1.pid}）`,
+          ),
+        ],
+        [
+          /Updated 'Git Graph'/,
+          new RegExp(
+            `Automatically restarted the running "Git Graph" sidecar \\(PID ${proc1.pid}\\)`,
+          ),
+        ],
       );
 
       // 2. 模拟 PID 复用（记录的 startedAt 远早于进程启动时间）-> 必须跳过，不能误杀
       const proc2 = spawnDummyNode();
       children.push(proc2);
       writeSidecarPidFile({
-        pidPath: path.join(targetDir, '.sidecar.pid'),
+        pidPath: path.join(targetDir, ".sidecar.pid"),
         pid: proc2.pid,
         startedAt: 1000,
       });
 
-      const reusedRes = runPowershellInstaller('powershell.exe', fixturePs1, ['-TargetDir', targetDir]);
+      const reusedRes = runPowershellInstaller("powershell.exe", fixturePs1, [
+        "-TargetDir",
+        targetDir,
+      ]);
       assert.equal(reusedRes.status, 0, reusedRes.stderr);
-      assert.equal(proc2.exitCode, null, 'reused PID with mismatched start time must not be killed');
+      assert.equal(
+        proc2.exitCode,
+        null,
+        "reused PID with mismatched start time must not be killed",
+      );
       assertBilingualBlocks(
         reusedRes.stdout,
         [/已更新 "Git Graph"/, /先关闭再重新开启 "Git Graph"/],
-        [/Updated 'Git Graph'/, /toggle "Git Graph" off and back on/]
+        [/Updated 'Git Graph'/, /toggle "Git Graph" off and back on/],
       );
       proc2.kill();
 
@@ -887,23 +1209,35 @@ test(
       const proc3 = spawnDummyNode();
       children.push(proc3);
       writeSidecarPidFile({
-        pidPath: path.join(targetDir, '.sidecar.pid'),
+        pidPath: path.join(targetDir, ".sidecar.pid"),
         pid: proc3.pid,
         startedAt: Date.now(),
       });
 
-      const uninstallRes = runPowershellInstaller('powershell.exe', fixturePs1, [
-        '-TargetDir',
-        targetDir,
-        '-Uninstall',
-      ]);
+      const uninstallRes = runPowershellInstaller(
+        "powershell.exe",
+        fixturePs1,
+        ["-TargetDir", targetDir, "-Uninstall"],
+      );
       assert.equal(uninstallRes.status, 0, uninstallRes.stderr);
-      assert.equal(await waitExit(proc3), true, 'running sidecar must be stopped on -Uninstall');
+      assert.equal(
+        await waitExit(proc3),
+        true,
+        "running sidecar must be stopped on -Uninstall",
+      );
       assert.equal(fs.existsSync(targetDir), false);
       assertBilingualBlocks(
         uninstallRes.stdout,
-        [new RegExp(`已停止运行中的 "Git Graph" Sidecar（PID ${proc3.pid}）`), /已卸载 "Git Graph"/],
-        [new RegExp(`Stopped running 'Git Graph' sidecar \\(PID ${proc3.pid}\\)`), /Uninstalled 'Git Graph'/]
+        [
+          new RegExp(`已停止运行中的 "Git Graph" Sidecar（PID ${proc3.pid}）`),
+          /已卸载 "Git Graph"/,
+        ],
+        [
+          new RegExp(
+            `Stopped running 'Git Graph' sidecar \\(PID ${proc3.pid}\\)`,
+          ),
+          /Uninstalled 'Git Graph'/,
+        ],
       );
     } finally {
       for (const child of children) {
@@ -917,5 +1251,5 @@ test(
       }
       cleanupTempDir(tempRoot);
     }
-  }
+  },
 );
