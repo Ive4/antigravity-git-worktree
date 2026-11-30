@@ -62,7 +62,7 @@ const createFixtureSourceRepo = (fixtureRoot) => {
   write('docs/spec.md', '# Spec\n');
   write('tests/unit/dummy.test.mjs', '// dummy test\n');
   write('README.md', '# Fixture README\n');
-  write('README.zh-CN.md', '# 夹具中文 README\n');
+  write('README.en.md', '# Fixture English README\n');
   write('src-sentinel.txt', 'KEEP_SOURCE_INTACT\n');
   write('sidecars/panel/debug.log', 'runtime noise\n');
   write('sidecars/panel/README.md', 'internal readme\n');
@@ -342,7 +342,7 @@ test(
       assert.ok(fs.existsSync(path.join(realTargetDir, 'plugin.json')));
       assert.ok(fs.existsSync(path.join(realTargetDir, 'assets', 'logo.svg')));
       assert.ok(fs.existsSync(path.join(realTargetDir, 'sidecars', 'panel', 'sidecar.json')));
-      for (const excluded of ['.git', 'docs', 'tests', 'scripts', 'README.md', 'AGENTS.md', 'GLOSSARY.md']) {
+      for (const excluded of ['.git', 'docs', 'tests', 'scripts', 'README.md', 'README.en.md', 'AGENTS.md', 'GLOSSARY.md']) {
         assert.equal(
           fs.existsSync(path.join(realTargetDir, excluded)),
           false,
@@ -374,7 +374,7 @@ test(
         'tests',
         'scripts',
         'README.md',
-        'README.zh-CN.md',
+        'README.en.md',
         'src-sentinel.txt',
         'sidecars/panel/debug.log',
         'sidecars/panel/README.md',
@@ -747,6 +747,8 @@ test('scripts/install.sh adheres to bash/LF/shebang/whitelist/symlink-safety rul
     assert.ok(fs.existsSync(path.join(targetDir, 'assets', 'logo.svg')));
     assert.ok(fs.existsSync(path.join(targetDir, 'sidecars', 'panel', 'main.mjs')));
     assert.equal(fs.existsSync(path.join(targetDir, 'docs')), false);
+    assert.equal(fs.existsSync(path.join(targetDir, 'README.md')), false);
+    assert.equal(fs.existsSync(path.join(targetDir, 'README.en.md')), false);
     assert.equal(fs.existsSync(path.join(targetDir, 'sidecars', 'panel', 'node_modules')), false);
     assert.equal(fs.existsSync(path.join(targetDir, 'sidecars', 'panel', 'debug.log')), false);
 
