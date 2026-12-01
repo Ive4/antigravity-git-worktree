@@ -60,6 +60,9 @@ import { resolveFileIconUrl } from '../../sidecars/panel/public/modules/file-ico
 import {
   FILE_ICON_NAMES,
   FILE_ICON_EXTENSIONS,
+  FILE_ICON_LANG_NAMES,
+  FILE_ICON_LANG_PATTERNS,
+  FILE_ICON_LANG_EXTENSIONS,
   FILE_ICON_LIGHT_VARIANTS,
   FOLDER_ICON_NAMES,
   FOLDER_ICON_LIGHT_VARIANTS,
@@ -941,13 +944,56 @@ test('file-icons: 带父文件夹的文件名规则只在直接父文件夹同�
   assert.equal(resolveFileIconUrl('src/launch.json', 'dark'), '/file-icons/file_type_json.svg', '父文件夹不同时按扩展名解析');
 });
 
-test('file-icons: 映射表里的每条文件名、扩展名规则都能被对应路径命中', () => {
-  const unreachable = [];
-  for (const [key, icon] of Object.entries(FILE_ICON_NAMES)) {
-    if (resolveFileIconUrl(key, 'dark') !== `/file-icons/file_type_${icon}.svg`) unreachable.push(key);
+test('file-icons: VS Code 内置 filenamePatterns 与显式/语言五层优先级一致', () => {
+  assert.equal(resolveFileIconUrl('.env', 'dark'), '/file-icons/file_type_dotenv.svg');
+  assert.equal(resolveFileIconUrl('.env.local', 'dark'), '/file-icons/file_type_dotenv.svg');
+  assert.equal(resolveFileIconUrl('.env.example', 'light'), '/file-icons/file_type_dotenv.svg');
+  assert.equal(resolveFileIconUrl('apps/api/.env.development.local', 'dark'), '/file-icons/file_type_dotenv.svg');
+  assert.equal(resolveFileIconUrl('.ENV.PRODUCTION', 'dark'), '/file-icons/file_type_dotenv.svg');
+  assert.equal(resolveFileIconUrl('.env.json', 'dark'), '/file-icons/file_type_dotenv.svg', 'filenamePatterns 优先于语言扩展名');
+  assert.equal(resolveFileIconUrl('.env.yaml', 'dark'), '/file-icons/file_type_dotenv.svg');
+  assert.equal(resolveFileIconUrl('.env.txt', 'dark'), '/file-icons/file_type_dotenv.svg');
+  assert.equal(resolveFileIconUrl('.env.bak', 'dark'), '/file-icons/file_type_bak.svg', '主题显式扩展名优先于语言模式');
+  assert.equal(resolveFileIconUrl('.env.d.ts', 'dark'), '/file-icons/file_type_typescriptdef.svg', '主题显式多段扩展名优先于语言模式');
+  assert.equal(resolveFileIconUrl('tsconfig.app.json', 'dark'), '/file-icons/file_type_tsconfig.svg', '主题显式文件名优先于 tsconfig.*.json 模式');
+  assert.equal(resolveFileIconUrl('tsconfig.custom.json', 'dark'), '/file-icons/file_type_json.svg');
+  assert.equal(resolveFileIconUrl('Dockerfile.local', 'dark'), '/file-icons/file_type_docker.svg');
+  assert.equal(resolveFileIconUrl('Dockerfile.sh', 'dark'), '/file-icons/file_type_docker.svg');
+  assert.equal(resolveFileIconUrl('Containerfile.dev', 'dark'), '/file-icons/file_type_docker.svg');
+  assert.equal(resolveFileIconUrl('compose.prod.yml', 'dark'), '/file-icons/file_type_docker.svg');
+  assert.equal(resolveFileIconUrl('docker-compose.custom.yaml', 'dark'), '/file-icons/file_type_docker.svg');
+  assert.equal(resolveFileIconUrl('Jenkinsfile.ci', 'dark'), '/file-icons/file_type_groovy.svg');
+  assert.equal(resolveFileIconUrl('.claude/rules/style.md', 'dark'), '/file-icons/file_type_copilot.svg');
+  assert.equal(resolveFileIconUrl('User/snippets/ts.json', 'dark'), '/file-icons/file_type_vscode.svg');
+  assert.equal(resolveFileIconUrl('foo.ts.map', 'dark'), '/file-icons/file_type_map.svg', '显式 map 优先于语言 ts.map');
+  assert.equal(resolveFileIconUrl('.git/config', 'dark'), '/file-icons/file_type_config.svg');
+  assert.equal(resolveFileIconUrl('.config/git/config', 'light'), '/file-icons/file_type_light_config.svg');
+  assert.equal(resolveFileIconUrl('a.git/config', 'dark'), '/file-icons/default_file.svg', '**/ 只匹配完整目录段，不匹配段内后缀');
+  assert.equal(resolveFileIconUrl('.cursor/style.mdc', 'dark'), '/file-icons/file_type_markdown.svg', '**/ 匹配零层子目录');
+  assert.equal(resolveFileIconUrl('.cursor/rules/style.mdc', 'dark'), '/file-icons/file_type_markdown.svg');
+  assert.equal(resolveFileIconUrl('.copilotignore', 'dark'), '/file-icons/file_type_git.svg');
+
+  const patternKeys = Object.keys(FILE_ICON_LANG_PATTERNS);
+  for (let i = 1; i < patternKeys.length; i += 1) {
+    assert.ok(patternKeys[i - 1].length >= patternKeys[i].length, 'FILE_ICON_LANG_PATTERNS 应按模式长度降序排列');
   }
-  for (const [extension, icon] of Object.entries(FILE_ICON_EXTENSIONS)) {
-    if (resolveFileIconUrl(`probe.${extension}`, 'dark') !== `/file-icons/file_type_${icon}.svg`) unreachable.push(`*.${extension}`);
+});
+
+test('file-icons: 五层映射表里的每条规则都能被对应路径命中', () => {
+  const tiers = [
+    ['', FILE_ICON_NAMES, (key) => key],
+    ['*.', FILE_ICON_EXTENSIONS, (extension) => `probe.${extension}`],
+    ['lang:', FILE_ICON_LANG_NAMES, (key) => key],
+    ['', FILE_ICON_LANG_PATTERNS, (pattern) => pattern.replaceAll('**/', 'sub/').replaceAll('*', 'probe').replaceAll('?', 'x')],
+    ['lang:*.', FILE_ICON_LANG_EXTENSIONS, (extension) => `probe.${extension}`],
+  ];
+  const unreachable = [];
+  for (const [prefix, table, toProbe] of tiers) {
+    for (const [key, icon] of Object.entries(table)) {
+      if (resolveFileIconUrl(toProbe(key), 'dark') !== `/file-icons/file_type_${icon}.svg`) {
+        unreachable.push(`${prefix}${key}`);
+      }
+    }
   }
   assert.deepEqual(unreachable, []);
 });
@@ -956,7 +1002,13 @@ test('file-icons: 映射表引用的每个图标（含浅色变体）都随插�
   const iconsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../sidecars/panel/public/file-icons');
   const shipped = new Set(fs.readdirSync(iconsDir));
   const missing = [];
-  for (const icon of new Set([...Object.values(FILE_ICON_NAMES), ...Object.values(FILE_ICON_EXTENSIONS)])) {
+  for (const icon of new Set([
+    ...Object.values(FILE_ICON_NAMES),
+    ...Object.values(FILE_ICON_EXTENSIONS),
+    ...Object.values(FILE_ICON_LANG_NAMES),
+    ...Object.values(FILE_ICON_LANG_PATTERNS),
+    ...Object.values(FILE_ICON_LANG_EXTENSIONS),
+  ])) {
     if (!shipped.has(`file_type_${icon}.svg`)) missing.push(`file_type_${icon}.svg`);
   }
   for (const icon of FILE_ICON_LIGHT_VARIANTS) {

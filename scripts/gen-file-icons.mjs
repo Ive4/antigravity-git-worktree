@@ -98,6 +98,7 @@ const loadVscodeLanguages = async (workDir) => {
 
   const extensionLanguage = {};
   const fileNameLanguage = {};
+  const patternLanguage = {};
   for (const manifest of manifests) {
     for (const language of manifest.contributes?.languages ?? []) {
       // VS Code 按字面后缀匹配语言扩展名，日志语言的 "*.log.?" 这类通配写法匹配不到任何真实文件，跳过
@@ -106,16 +107,47 @@ const loadVscodeLanguages = async (workDir) => {
         extensionLanguage[extension.toLowerCase().replace(/^\./, '')] ??= language.id;
       }
       for (const fileName of language.filenames ?? []) fileNameLanguage[fileName.toLowerCase()] ??= language.id;
+      for (const pattern of language.filenamePatterns ?? []) {
+        const lower = pattern.toLowerCase();
+        // 不含通配符与路径分隔符的 filenamePatterns（如 .copilotignore）等价于精确文件名
+        if (!/[*?/]/.test(lower)) fileNameLanguage[lower] ??= language.id;
+        else patternLanguage[lower] ??= language.id;
+      }
     }
   }
-  return { extensionLanguage, fileNameLanguage };
+  return { extensionLanguage, fileNameLanguage, patternLanguage };
 };
 
 const fileIconFile = (icon, light) => `file_type_${light ? 'light_' : ''}${icon}.svg`;
 const folderIconFile = (icon, light) => `folder_type_${light ? 'light_' : ''}${icon}.svg`;
 
-/** 与 vscode-icons 生成主题的规则一致：语言已知的文件名、扩展名在前，显式声明的覆盖在后 */
-const buildFileMappings = ({ fileCollection, iconsDir }, { extensionLanguage, fileNameLanguage }) => {
+const hasExtensionShadow = (name, startIndex, extensions) => {
+  for (let dot = name.indexOf('.', startIndex); dot !== -1; dot = name.indexOf('.', dot + 1)) {
+    if (Object.hasOwn(extensions, name.slice(dot + 1))) return true;
+  }
+  return false;
+};
+
+// 显式 fileNames / fileExtensions 优先级高于语言层（languageIds），被前者或语言精准文件名拦截的模式不可达
+const isPatternShadowed = (pattern, fileNames, fileExtensions, langFileNames) => {
+  const segments = pattern.split('/');
+  const basePattern = segments.at(-1);
+  if (!/[*?]/.test(basePattern) && (Object.hasOwn(fileNames, basePattern) || Object.hasOwn(langFileNames, basePattern))) {
+    return true;
+  }
+  if (segments.length >= 2) {
+    const parentBase = `${segments.at(-2)}/${basePattern}`;
+    if (!/[*?]/.test(parentBase) && Object.hasOwn(fileNames, parentBase)) return true;
+  }
+  const lastWildcard = Math.max(basePattern.lastIndexOf('*'), basePattern.lastIndexOf('?'));
+  return hasExtensionShadow(basePattern, lastWildcard + 1, fileExtensions);
+};
+
+/**
+ * 构建五层图标映射（对齐 VS Code + vscode-icons 真实优先级）：
+ * 显式文件名 > 显式扩展名 > 语言文件名 > 语言 filenamePatterns > 语言扩展名。
+ */
+const buildFileMappings = ({ fileCollection, iconsDir }, { extensionLanguage, fileNameLanguage, patternLanguage }) => {
   const names = {};
   const extensions = {};
   const languageNames = {};
@@ -155,10 +187,33 @@ const buildFileMappings = ({ fileCollection, iconsDir }, { extensionLanguage, fi
       .filter(([, id]) => languageIdIcons[id])
       .map(([key, id]) => [key, languageIdIcons[id]]),
   );
-  const fileNames = { ...languageNames, ...iconsByLanguage(fileNameLanguage), ...names };
-  const fileExtensions = { ...languageExtensions, ...iconsByLanguage(extensionLanguage), ...extensions };
-  const usedIcons = new Set([...Object.values(fileNames), ...Object.values(fileExtensions)]);
-  return { fileNames, fileExtensions, usedIcons, lightIcons };
+  const langNames = Object.fromEntries(
+    Object.entries({ ...languageNames, ...iconsByLanguage(fileNameLanguage) }).filter(([name]) => {
+      const baseName = name.slice(name.lastIndexOf('/') + 1);
+      return !Object.hasOwn(names, name)
+        && !Object.hasOwn(names, baseName)
+        && !hasExtensionShadow(baseName, 0, extensions);
+    }),
+  );
+  // 按模式长度降序排列，与 VS Code 语言关联中“最长模式优先”保持一致
+  const langPatterns = Object.fromEntries(
+    Object.entries(iconsByLanguage(patternLanguage))
+      .filter(([pattern]) => !isPatternShadowed(pattern, names, extensions, langNames))
+      .sort(([left], [right]) => (right.length - left.length) || byCodePoint(left, right)),
+  );
+  const langExtensions = Object.fromEntries(
+    Object.entries({ ...languageExtensions, ...iconsByLanguage(extensionLanguage) }).filter(
+      ([extension]) => !Object.hasOwn(extensions, extension) && !hasExtensionShadow(extension, 0, extensions),
+    ),
+  );
+  const usedIcons = new Set([
+    ...Object.values(names),
+    ...Object.values(extensions),
+    ...Object.values(langNames),
+    ...Object.values(langPatterns),
+    ...Object.values(langExtensions),
+  ]);
+  return { names, extensions, langNames, langPatterns, langExtensions, usedIcons, lightIcons };
 };
 
 /** 文件夹按 vscode-icons 的 extensions 字段（即文件夹名）匹配，按图标名排序后写入，后写覆盖先写 */
@@ -204,15 +259,24 @@ try {
   fs.writeFileSync(OUT_MODULE, `/**
  * 文件与文件夹图标映射，由 scripts/gen-file-icons.mjs 从 vscode-icons（MIT，https://github.com/vscode-icons/vscode-icons ，
  * 提交 ${VSCODE_ICONS_SHA}）的 src/iconsManifest 与 VS Code（提交 ${VSCODE_SHA}）内置语言扩展声明生成，请勿手工编辑。
- * 文件优先级从低到高：vscode-icons 语言已知的文件名、扩展名，VS Code 内置语言识别出的语言对应的图标，
- * vscode-icons 显式声明的文件名、扩展名；键均为小写。
+ * 文件优先级从高到低：vscode-icons 显式声明的文件名、扩展名，VS Code / vscode-icons 语言声明的文件名、
+ * filenamePatterns（按模式长度降序）与扩展名；键均为小写。
  */
 
-/** @type {Readonly<Record<string, string>>} 完整文件名（小写）到图标名；可带直接父文件夹前缀，如 .husky/pre-commit */
-export const FILE_ICON_NAMES = Object.freeze(${JSON.stringify(sortedObject(files.fileNames))});
+/** @type {Readonly<Record<string, string>>} 显式声明的完整文件名（小写）到图标名；可带直接父文件夹前缀，如 .husky/pre-commit */
+export const FILE_ICON_NAMES = Object.freeze(${JSON.stringify(sortedObject(files.names))});
 
-/** @type {Readonly<Record<string, string>>} 扩展名（小写、不含开头的点，可含多段如 d.ts）到图标名 */
-export const FILE_ICON_EXTENSIONS = Object.freeze(${JSON.stringify(sortedObject(files.fileExtensions))});
+/** @type {Readonly<Record<string, string>>} 显式声明的扩展名（小写、不含开头的点，可含多段如 d.ts）到图标名 */
+export const FILE_ICON_EXTENSIONS = Object.freeze(${JSON.stringify(sortedObject(files.extensions))});
+
+/** @type {Readonly<Record<string, string>>} 语言声明的完整文件名（小写）到图标名 */
+export const FILE_ICON_LANG_NAMES = Object.freeze(${JSON.stringify(sortedObject(files.langNames))});
+
+/** @type {Readonly<Record<string, string>>} 语言声明的文件名匹配模式（小写 glob，按模式长度降序排列）到图标名 */
+export const FILE_ICON_LANG_PATTERNS = Object.freeze(${JSON.stringify(files.langPatterns)});
+
+/** @type {Readonly<Record<string, string>>} 语言声明的扩展名（小写、不含开头的点）到图标名 */
+export const FILE_ICON_LANG_EXTENSIONS = Object.freeze(${JSON.stringify(sortedObject(files.langExtensions))});
 
 /** @type {readonly string[]} 提供浅色主题变体（file_type_light_*.svg）的图标名 */
 export const FILE_ICON_LIGHT_VARIANTS = Object.freeze(${JSON.stringify(fileLight)});

@@ -66,7 +66,7 @@
 │               ├── i18n.js             # 中英双语词典与相对/绝对时间格式化
 │               ├── graph-layout.js     # 泳道布局纯函数（移植自 VS Code scmHistory.ts）
 │               ├── codicons.js         # VS Code Codicons 图标路径（由 scripts/gen-codicons.mjs 生成）
-│               ├── file-icon-map.js    # 文件名、扩展名、文件夹名到 vscode-icons 图标的映射（由 scripts/gen-file-icons.mjs 生成）
+│               ├── file-icon-map.js    # 文件名、扩展名、语言模式、文件夹名到 vscode-icons 图标的映射（由 scripts/gen-file-icons.mjs 生成）
 │               ├── file-icons.js       # 按 VS Code 图标主题顺序解析文件与文件夹图标 URL
 │               ├── toast.js            # 轻提示就近定位纯函数与提示栈控制
 │               ├── progress-bar.js     # 窗格标题栏底边的不定进度条（移植自 VS Code ProgressBar）
@@ -552,7 +552,7 @@ git -c core.quotepath=false --no-optional-locks rev-parse \
    - 列表局部重渲染前记录 `:focus-visible` 元素标识，重渲染后恢复焦点（`focus({ preventScroll: true })`）。行尾按钮与分组标题按钮只在所在行、标题获得焦点或悬停时显示，恢复到这类按钮时先聚焦所在行或标题里的折叠按钮。原元素已不存在（如暂存后该行移到别的分组）时，焦点落到同一分组同一位置的行，并滚到最近的可见位置。
 4. **文件类型图标**：
    - 上区文件行与图表展开的文件行使用 vscode-icons 图标，以 `<img src="/file-icons/<名称>.svg">` 按需加载。
-   - 匹配顺序与 VS Code 文件图标主题一致：带直接父文件夹的文件名规则（如 `.husky/pre-commit`、`.vscode/launch.json`）优先，其次完整文件名，再次从最长到最短的多段扩展名（如 `d.ts` 先于 `ts`），都不命中时用默认文件图标；不区分大小写。
+   - 匹配顺序与 VS Code + vscode-icons 文件图标主题一致：先匹配主题显式声明的带直接父文件夹文件名（如 `.husky/pre-commit`、`.vscode/launch.json`）、显式完整文件名与显式多段扩展名（如 `d.ts`、`bak`），未命中时再走语言识别层，依次匹配语言声明的文件名（如 `.env`、`.copilotignore`）、VS Code 内置语言的 `filenamePatterns`（如 `.env.*`、`Dockerfile.*`、`compose.*.yml`、`**/.git/config`，按模式长度降序）与语言扩展名（如 `json`、`md`、`ts`），都不命中时用默认文件图标；不区分大小写。
    - 映射表由 `scripts/gen-file-icons.mjs` 从固定提交的 vscode-icons 与 VS Code 内置语言声明生成，每条规则都能被某个文件路径命中。VS Code 按字面后缀匹配语言扩展名，日志语言声明的 `*.log.?` 在 VS Code 里匹配不到任何文件，生成时跳过。因此 `app.log.1` 与 VS Code 一样显示默认文件图标。
    - 以 `/` 结尾的未跟踪目录按文件夹名匹配 vscode-icons 的文件夹图标（如 `tests` 用测试文件夹图标、`public` 用 public 文件夹图标），不区分大小写；未命中时用默认文件夹图标。
    - 浅色主题下，有浅色变体的图标改用 `file_type_light_*.svg` 或 `folder_type_light_*.svg`；主题切换时就地替换已渲染图标的 `src`。
@@ -633,7 +633,7 @@ git -c core.quotepath=false --no-optional-locks rev-parse \
    - `changes-view.js` 与 `repos-view.js` 测试：主按钮按发布分支 → 同步更改 → 禁用的提交排序、同步数落后在前领先在后；存储库行按 VS Code 状态栏规则显示分支项与同步项，同步项只在当前仓库那一行显示。
    - `popover.js` 测试：顶部第 1/2 项向上弹出、中部默认向下、底部空间不足翻转并钳制在视口内。
    - `markdown.js` 测试：逐行分块与段落间隔、列表续行与嵌套、行内格式、不安全链接与 HTML 按原文显示、代码块保留内部空行。
-   - `file-icons.js` 测试：带父文件夹的文件名规则只在直接父文件夹同名时生效；映射表里每条文件名、扩展名规则都能被对应路径命中。
+   - `file-icons.js` 测试：带父文件夹的文件名规则只在直接父文件夹同名时生效；`.env.*` 等内置 `filenamePatterns` 遵循「显式规则 > 语言文件名 > 语言模式 > 语言扩展名」；映射表里每条规则都能被对应路径命中。
    - 真实浏览器（Standalone + `<iframe sandbox="allow-scripts" srcdoc="...">` 注入 `theme-change` / `workspace-change`）：验证 `320px`、`360px`、`420px`、`560px` 零横向溢出（`scrollWidth <= clientWidth`）、0 控制台报错、深浅主题切换、未暂存时点击提交弹窗确认且提交完成后主按钮切换为「同步更改 1↑」且提交、同步进行中按钮保留原文案并禁用、「更改」标题栏底边显示进度条、刷新时两个标题栏底边都显示进度条、终端提交与文件写入触发的后台刷新不显示进度条、操作成功不弹提示、工作区有改动时点存储库行的同步状态只推送且不动改动、存储库行同步状态随之更新、「传出的更改」展开的文件与 `git diff @{upstream} HEAD` 一致、点击同步后推到远端且传出的更改消失、点击存储库行切换仓库（高亮先于快照移动并显示进度条，切换失败时高亮回到原仓库）、上区文件列表滚动时提交输入框不动、详情卡关闭按钮、提交行滚出可视区时关闭与后台刷新不重建详情卡、长历史滚动时不点击即预先加载下一页（切换范围回到首页后仍然有效，搜索期间不自动加载）、键盘焦点与重渲染保焦。
 
 ### 8.4 Windows Antigravity 2.0 桌面端真机验收清单
