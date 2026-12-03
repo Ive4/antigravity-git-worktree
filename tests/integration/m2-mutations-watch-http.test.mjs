@@ -14,6 +14,9 @@ import {
   createEventBus,
 } from '../../sidecars/panel/backend/event-bus.mjs';
 import {
+  discoverAndBuildSnapshotBase,
+} from '../../sidecars/panel/backend/git-queries.mjs';
+import {
   AppError,
   ERROR_CODES,
 } from '../../sidecars/panel/backend/git-runner.mjs';
@@ -1988,4 +1991,148 @@ test('集成测试：多会话共享 Sidecar 并发监听不互拆、外部 git 
   await new Promise((resolve) => setTimeout(resolve, 140));
   assert.equal(gitMountCount, 2, '.git 监听遭遇瞬时错误后应自动延迟重挂');
   assert.ok(remountChanges.includes('metadata'), '.git 监听重挂成功后应主动触发 metadata 同步补齐中断窗口');
+});
+
+test('集成测试：/api/snapshot 短期缓存仅在 allowCached 且监听活跃未变时命中，并在待防抖事件、版本变更、降级、TTL 到期与强制刷新时失效', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'm2-int-snap-cache-'));
+  const repoDir = path.join(root, 'repo-cache');
+  const prefsPath = path.join(root, 'prefs.json');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  await initConfiguredRepo(repoDir);
+  fs.writeFileSync(path.join(repoDir, 'README.md'), '# cache test\n');
+  await execGit(['add', 'README.md'], repoDir);
+  await execGit(['commit', '-m', 'init'], repoDir);
+
+  let fakeNow = 1000;
+  let queryCount = 0;
+  let worktreeEmit = null;
+  const eventBus = createEventBus();
+  let router = null;
+  const watcher = createWatcherPool({
+    worktreeDebounceMs: 200,
+    metadataDebounceMs: 200,
+    existsFn: () => true,
+    watchFn: (dir, _opts, listener) => {
+      if (normalizeFsPath(dir) === normalizeFsPath(repoDir)) {
+        worktreeEmit = listener;
+      }
+      return { close() {}, on() {} };
+    },
+    onChange: (info) => {
+      const scopeKeys = router?.resolveAffectedWorkspaceKeys(info) ?? [];
+      eventBus.bumpRevision({
+        scopeKeys: scopeKeys.length > 0 ? scopeKeys : undefined,
+        refresh: info.channel === 'worktree' ? 'status' : 'full',
+      });
+    },
+  });
+  const preferencesStore = createPreferencesStore({ filePath: prefsPath });
+  router = createApiRouter({
+    eventBus,
+    watcher,
+    preferencesStore,
+    mockFixture: createMockFixtureStore({ eventBus }),
+    defaultWorkspaceUris: [],
+    isStandalone: false,
+    snapshotCacheTtlMs: 5000,
+    nowFn: () => fakeNow,
+    discoverAndBuildSnapshot: async (params) => {
+      queryCount += 1;
+      return discoverAndBuildSnapshotBase(params);
+    },
+  });
+  t.after(() => {
+    watcher.close();
+    eventBus.dispose();
+  });
+
+  const baseUri = toFileUri(repoDir);
+  const altEncodedUri = baseUri.replace(/^file:\/\/\/([a-zA-Z]):/, (_, drive) => `file:///${drive.toLowerCase()}%3A`) + '/';
+
+  // 1) 非法 allowCached 类型返回 400 INVALID_REQUEST
+  const badRes = await router.dispatch('/api/snapshot', {
+    workspaceUris: [baseUri],
+    allowCached: 'yes',
+  });
+  assert.equal(badRes.statusCode, 400);
+  assert.equal(badRes.body.error.code, ERROR_CODES.INVALID_REQUEST);
+
+  // 2) 首次查询写入缓存；修改非 scope 偏好后，以不同编码形式的同一 URI 带 allowCached: true 命中缓存并返回最新偏好
+  const first = await router.dispatch('/api/snapshot', { workspaceUris: [baseUri] });
+  assert.equal(first.statusCode, 200);
+  assert.equal(queryCount, 1);
+
+  await router.dispatch('/api/preferences', { locale: 'en' });
+  const cachedHit = await router.dispatch('/api/snapshot', {
+    workspaceUris: [altEncodedUri],
+    allowCached: true,
+  });
+  assert.equal(cachedHit.statusCode, 200);
+  assert.equal(queryCount, 1, '不同编码但指向同一目录的 URI 带 allowCached: true 应直接命中短期缓存');
+  assert.equal(cachedHit.body.data.workspaceKey, first.body.data.workspaceKey);
+  assert.equal(cachedHit.body.data.preferences.locale, 'en', '命中缓存时仍应返回最新持久化偏好');
+
+  // 3) 默认不带 allowCached 与 forceRefresh: true 均绕过缓存重跑查询
+  const uncachedDefault = await router.dispatch('/api/snapshot', { workspaceUris: [baseUri] });
+  assert.equal(uncachedDefault.statusCode, 200);
+  assert.equal(queryCount, 2, '默认请求不启用缓存，应实时重跑查询');
+
+  const forced = await router.dispatch('/api/snapshot', {
+    workspaceUris: [baseUri],
+    allowCached: true,
+    forceRefresh: true,
+  });
+  assert.equal(forced.statusCode, 200);
+  assert.equal(queryCount, 3, 'forceRefresh: true 即使携带 allowCached 也必须绕过缓存');
+
+  // 4) 刚收到 fs.watch 事件但尚在 200ms 防抖窗口内（revision 未递增）时，缓存立即失效
+  assert.ok(worktreeEmit, '应挂载工作区监听句柄');
+  worktreeEmit('change', 'pending.txt');
+  assert.equal(watcher.hasPendingChange(forced.body.data.activeRepo), true);
+  const duringDebounce = await router.dispatch('/api/snapshot', {
+    workspaceUris: [baseUri],
+    allowCached: true,
+  });
+  assert.equal(duringDebounce.statusCode, 200);
+  assert.equal(queryCount, 4, '防抖窗口内存在未落盘文件事件时不得返回旧缓存');
+
+  // 等防抖触发并落入 eventBus 后，下一次实时查询写入新缓存，再测试 revision 递增使缓存失效
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  const afterDebounce = await router.dispatch('/api/snapshot', { workspaceUris: [baseUri] });
+  assert.equal(afterDebounce.statusCode, 200);
+  assert.equal(queryCount, 5);
+
+  eventBus.bumpRevision({ scopeKeys: [afterDebounce.body.data.workspaceKey], refresh: 'status' });
+  const afterBump = await router.dispatch('/api/snapshot', {
+    workspaceUris: [baseUri],
+    allowCached: true,
+  });
+  assert.equal(afterBump.statusCode, 200);
+  assert.equal(queryCount, 6, '工作区 revision 递增后缓存必须立即失效');
+
+  // 5) 监听降级时缓存失效
+  watcher.applyStatusBudget({ truncated: true }, afterBump.body.data.activeRepo);
+  const whileDegraded = await router.dispatch('/api/snapshot', {
+    workspaceUris: [baseUri],
+    allowCached: true,
+  });
+  assert.equal(whileDegraded.statusCode, 200);
+  assert.equal(queryCount, 7, '监听降级时不得命中缓存');
+
+  // 恢复正常监听后写入新缓存，再推进时钟超过 TTL 校验自动过期
+  const refreshedHealthy = await router.dispatch('/api/snapshot', {
+    workspaceUris: [baseUri],
+    forceRefresh: true,
+  });
+  assert.equal(refreshedHealthy.statusCode, 200);
+  assert.equal(queryCount, 8);
+
+  fakeNow += 5001;
+  const afterTtl = await router.dispatch('/api/snapshot', {
+    workspaceUris: [baseUri],
+    allowCached: true,
+  });
+  assert.equal(afterTtl.statusCode, 200);
+  assert.equal(queryCount, 9, '超过 TTL 后缓存应自动失效');
 });

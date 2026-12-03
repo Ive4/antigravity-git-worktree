@@ -201,6 +201,15 @@ export class RepositoryWatcher {
   }
 
   /**
+   * 检查当前目标是否存在尚未触发回调的防抖待处理文件事件。
+   *
+   * @returns {boolean} 是否有待触发的元数据或工作区防抖事件
+   */
+  hasPendingChange() {
+    return this.#metadataTimer !== null || this.#worktreeTimer !== null;
+  }
+
+  /**
    * 获取当前监听句柄与回调诊断统计（供测试与调试观测）。
    *
    * @returns {{ rawCallbackCount: number, effectiveEventCount: number, selfDestructCount: number, activeHandleCount: number }} 统计快照
@@ -879,6 +888,17 @@ export class RepositoryWatcherPool {
   getWatchState(repoTarget) {
     const entry = this.#resolveEntry(repoTarget);
     return entry ? entry.watcher.getWatchState() : { active: false, degraded: false, reason: null };
+  }
+
+  /**
+   * 检查指定目标（省略时取最近操作目标）是否存在尚未触发回调的防抖待处理文件事件。
+   *
+   * @param {{ gitCommonDir: string, gitDir?: string, worktreePath?: string | null, isBare?: boolean } | null} [repoTarget] 可选仓库目标
+   * @returns {boolean} 是否有待触发的防抖事件
+   */
+  hasPendingChange(repoTarget) {
+    const entry = this.#resolveEntry(repoTarget);
+    return entry ? entry.watcher.hasPendingChange() : false;
   }
 
   /**

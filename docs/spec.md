@@ -227,7 +227,8 @@ git -c core.quotepath=false --no-optional-locks rev-parse \
     "selectedRepoId": "d:/private/agy-gitworktree/.git",
     "graphScope": "auto",
     "graphLimit": 150,
-    "forceRefresh": false
+    "forceRefresh": false,
+    "allowCached": false
   }
   ```
 - **Response `data`**：
@@ -286,7 +287,7 @@ git -c core.quotepath=false --no-optional-locks rev-parse \
     "preferences": { "locale": "auto", "graphScope": "auto", "splitRatio": 0.42 }
   }
   ```
-- 说明：`forceRefresh: true` 时若监听处于降级态（变更过多或监听出错），清除降级并重新挂载文件监听。`changes.truncated` 为 `true` 表示变更超过上限，列表只含前 `5000` 条。
+- 说明：`forceRefresh: true` 时若监听处于降级态（变更过多或监听出错），清除降级并重新挂载文件监听。`allowCached: true`（仅前端首屏冷启动时传出，默认 `false`）在 `forceRefresh: false`、目标仓库已被 `watcher` 活跃监听且未降级、无待触发防抖文件事件、`eventBus` 版本自上次快照未变化且未超过 `15s` TTL 时直接复用短期快照缓存并合并最新持久化偏好，以消除宿主在对话首条消息分配 `conversationId` 重建 iframe 时的重复 Git 查询停顿。`changes.truncated` 为 `true` 表示变更超过上限，列表只含前 `5000` 条。
 - `repositories` 每项供「存储库」行显示仓库名与分支：当前仓库取自 `activeRepo`，其余仓库取自 `git worktree list`，不额外执行 Git 命令。摘要不带上游与领先、落后数：后端只监听当前仓库，其余仓库的同步状态在终端或 Agent 提交、推送后会过时，所以不提供；当前仓库那一行的同步状态由前端取自 `activeRepo`。
 - `graph.mergeBase` 为当前分支与上游的合并基（`git merge-base HEAD <upstream>`），只在存在上游且领先或落后时查询，否则为 `null`。前端用它定位「传入的更改」「传出的更改」行（见 7.4）。
 

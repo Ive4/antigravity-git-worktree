@@ -28,6 +28,7 @@ const GRAPH_PAGE_STEP = 200;
 const GRAPH_SOFT_LIMIT = 2000;
 const EVENTS_WAIT_TIMEOUT_MS = 20000;
 const WORKSPACE_BOOTSTRAP_TIMEOUT_MS = 1200;
+const EMPTY_WORKSPACE_DEFER_MS = 180;
 
 const clampSplitRatio = (value) => {
   if (!Number.isFinite(value)) return DEFAULT_SPLIT_RATIO;
@@ -142,12 +143,188 @@ const safeWriteLocalPrefs = (prefs) => {
   }
 };
 
-const areStringArraysEqual = (a, b) => {
+/**
+ * 将宿主传入的工作区 URI 规范化为编码无关的比较键，消除 `%3A` 与 `:`、Windows 盘符/路径大小写及非根末尾斜杠差异。
+ *
+ * @param {string} uri 宿主传递的工作区 URI
+ * @returns {string} 规范化比较键，非字符串或空白返回空字符串
+ */
+export const normalizeWorkspaceUriKey = (uri) => {
+  if (typeof uri !== 'string') return '';
+  const trimmed = uri.trim();
+  if (!trimmed) return '';
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return trimmed;
+  }
+  if (parsed.protocol !== 'file:') {
+    return trimmed;
+  }
+  let decodedPath = parsed.pathname;
+  try {
+    decodedPath = decodeURIComponent(decodedPath);
+  } catch {
+    // 保留无法解码的原始百分号片段
+  }
+  decodedPath = decodedPath.replaceAll('\\', '/');
+  const host = parsed.host ? parsed.host.toLowerCase() : '';
+  if (!host && /^\/[a-zA-Z]:(?:\/|$)/.test(decodedPath)) {
+    const lowered = decodedPath.toLowerCase();
+    const cleanPath = lowered.length > 4
+      ? lowered.replace(/\/+$/, '')
+      : (lowered.length === 3 ? `${lowered}/` : lowered);
+    return `file://${cleanPath}`;
+  }
+  const cleanPath = decodedPath.length > 1 ? decodedPath.replace(/\/+$/, '') : decodedPath;
+  return `file://${host}${cleanPath}`;
+};
+
+/**
+ * 按规范化比较键逐项判断两组工作区 URI 列表是否等价（保留顺序，因为默认仓库与工作树按传入顺序命中）。
+ *
+ * @param {string[]} a 工作区 URI 列表 A
+ * @param {string[]} b 工作区 URI 列表 B
+ * @returns {boolean} 两者是否指向相同顺序的工作区集合
+ */
+export const areWorkspaceUriListsEqual = (a, b) => {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false;
+    if (normalizeWorkspaceUriKey(a[i]) !== normalizeWorkspaceUriKey(b[i])) return false;
   }
   return true;
+};
+
+/**
+ * 协调宿主工作区首屏拉取、`onWorkspaceChange` 事件流与过渡性空列表防抖。
+ * 宿主在新建对话分配 `conversationId` 重建 iframe 时，可能先推送空数组再在数毫秒后推送真实工作区；
+ * 暂缓提交空列表可避免多余空快照与「未检测到 Git 仓库」空态闪现。
+ *
+ * @param {{
+ *   hasHostBridge?: boolean,
+ *   deferEmptyMs?: number,
+ *   bootstrapTimeoutMs?: number,
+ *   getWorkspaceUris?: (() => Promise<string[]>) | null,
+ *   onLoadWorkspace: (uris: string[]) => void,
+ *   scheduleTimer?: (fn: () => void, ms: number) => unknown,
+ *   clearTimer?: (id: unknown) => void
+ * }} options 宿主能力、防抖时长、时钟与快照加载回调
+ * @returns {{
+ *   handleWorkspaceChange: (nextUris: unknown) => void,
+ *   boot: () => Promise<void>,
+ *   dispose: () => void
+ * }} 工作区启动与跟随控制器
+ */
+export const createWorkspaceBootstrapController = ({
+  hasHostBridge = false,
+  deferEmptyMs = EMPTY_WORKSPACE_DEFER_MS,
+  bootstrapTimeoutMs = WORKSPACE_BOOTSTRAP_TIMEOUT_MS,
+  getWorkspaceUris = null,
+  onLoadWorkspace,
+  scheduleTimer = (fn, ms) => window.setTimeout(fn, ms),
+  clearTimer = (id) => window.clearTimeout(id),
+}) => {
+  let disposed = false;
+  let workspaceEventHandled = false;
+  let hasCommittedLoad = false;
+  let committedUris = [];
+  let pendingEmptyTimer = null;
+
+  const clearPendingEmpty = () => {
+    if (pendingEmptyTimer !== null) {
+      clearTimer(pendingEmptyTimer);
+      pendingEmptyTimer = null;
+    }
+  };
+
+  const filterValidUris = (raw) => (
+    Array.isArray(raw)
+      ? raw.filter((item) => typeof item === 'string' && item.trim())
+      : []
+  );
+
+  const commitLoad = (uris) => {
+    if (disposed) return;
+    clearPendingEmpty();
+    if (hasCommittedLoad && areWorkspaceUriListsEqual(committedUris, uris)) {
+      return;
+    }
+    hasCommittedLoad = true;
+    committedUris = uris;
+    onLoadWorkspace(uris);
+  };
+
+  const applyUris = (rawUris, { allowDeferEmpty = hasHostBridge } = {}) => {
+    if (disposed) return;
+    const normalized = filterValidUris(rawUris);
+    if (normalized.length > 0) {
+      commitLoad(normalized);
+      return;
+    }
+    if (hasCommittedLoad && committedUris.length === 0) {
+      clearPendingEmpty();
+      return;
+    }
+    if (!allowDeferEmpty || deferEmptyMs <= 0) {
+      commitLoad([]);
+      return;
+    }
+    if (pendingEmptyTimer !== null) {
+      return;
+    }
+    pendingEmptyTimer = scheduleTimer(() => {
+      pendingEmptyTimer = null;
+      commitLoad([]);
+    }, deferEmptyMs);
+  };
+
+  const handleWorkspaceChange = (nextUris) => {
+    workspaceEventHandled = true;
+    applyUris(nextUris, { allowDeferEmpty: hasHostBridge });
+  };
+
+  const boot = async () => {
+    if (typeof getWorkspaceUris !== 'function') {
+      applyUris([], { allowDeferEmpty: false });
+      return;
+    }
+
+    let timeoutId = null;
+    const initialUris = await Promise.race([
+      Promise.resolve().then(() => getWorkspaceUris()).catch(() => []),
+      new Promise((resolve) => {
+        timeoutId = scheduleTimer(() => {
+          timeoutId = null;
+          resolve(null);
+        }, bootstrapTimeoutMs);
+      }),
+    ]);
+    if (timeoutId !== null) {
+      clearTimer(timeoutId);
+      timeoutId = null;
+    }
+    if (disposed || workspaceEventHandled) {
+      return;
+    }
+    if (Array.isArray(initialUris)) {
+      applyUris(initialUris, { allowDeferEmpty: hasHostBridge });
+      return;
+    }
+    // 已等满启动超时仍未收到宿主响应，直接提交空工作区展示空态
+    applyUris([], { allowDeferEmpty: false });
+  };
+
+  const dispose = () => {
+    disposed = true;
+    clearPendingEmpty();
+  };
+
+  return {
+    handleWorkspaceChange,
+    boot,
+    dispose,
+  };
 };
 
 const bootstrapPanel = () => {
@@ -1083,6 +1260,10 @@ const bootstrapPanel = () => {
       graphLimit: switchPending ? INITIAL_GRAPH_LIMIT : state.graphLimit,
       forceRefresh,
     };
+    if (!state.hasLoadedInitial && !forceRefresh) {
+      // 首屏冷启动（含宿主切换 conversationId 重建 iframe）允许复用短期快照缓存以消除重载停顿
+      payload.allowCached = true;
+    }
     if (state.selectedRepoId) {
       payload.selectedRepoId = state.selectedRepoId;
     }
@@ -1162,20 +1343,18 @@ const bootstrapPanel = () => {
   };
 
   // --- 宿主工作区跟随与页面可见性联动 ---
-  let workspaceEventHandled = false;
-
-  const handleWorkspaceChange = (nextUris) => {
-    workspaceEventHandled = true;
-    const normalized = Array.isArray(nextUris)
-      ? nextUris.filter((item) => typeof item === 'string' && item.trim())
-      : [];
-    if (snapshotRequestSeq > 0 && areStringArraysEqual(state.workspaceUris, normalized)) {
-      return;
-    }
-    state.workspaceUris = normalized;
-    state.graphLimit = INITIAL_GRAPH_LIMIT;
-    void loadSnapshot({ forceRefresh: false });
-  };
+  const hasHostWorkspaceBridge = typeof window.sidecar?.onWorkspaceChange === 'function';
+  const workspaceController = createWorkspaceBootstrapController({
+    hasHostBridge: hasHostWorkspaceBridge,
+    getWorkspaceUris: typeof window.sidecar?.getWorkspaceUris === 'function'
+      ? () => window.sidecar.getWorkspaceUris()
+      : null,
+    onLoadWorkspace: (uris) => {
+      state.workspaceUris = uris;
+      state.graphLimit = INITIAL_GRAPH_LIMIT;
+      void loadSnapshot({ forceRefresh: false });
+    },
+  });
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
@@ -1199,39 +1378,20 @@ const bootstrapPanel = () => {
   });
 
   window.addEventListener('beforeunload', () => {
+    workspaceController.dispose();
     abortEventsWait();
     snapshotAbortController?.abort();
   });
 
-  if (typeof window.sidecar?.onWorkspaceChange === 'function') {
-    window.sidecar.onWorkspaceChange(handleWorkspaceChange);
+  if (hasHostWorkspaceBridge) {
+    window.sidecar.onWorkspaceChange(workspaceController.handleWorkspaceChange);
   }
-
-  const initWorkspaceAndBoot = async () => {
-    if (typeof window.sidecar?.getWorkspaceUris === 'function') {
-      const initialUris = await Promise.race([
-        window.sidecar.getWorkspaceUris().catch(() => []),
-        new Promise((resolve) => window.setTimeout(() => resolve(null), WORKSPACE_BOOTSTRAP_TIMEOUT_MS)),
-      ]);
-      if (Array.isArray(initialUris)) {
-        const normalized = initialUris.filter((item) => typeof item === 'string' && item.trim());
-        if (workspaceEventHandled && snapshotRequestSeq > 0 && areStringArraysEqual(state.workspaceUris, normalized)) {
-          return;
-        }
-        state.workspaceUris = normalized;
-      } else if (workspaceEventHandled && snapshotRequestSeq > 0) {
-        return;
-      }
-    }
-
-    await loadSnapshot({ forceRefresh: false });
-  };
 
   if (loadingStateTextEl) {
     loadingStateTextEl.textContent = getT()('loading.repository');
   }
   applyPaneLayout();
-  void initWorkspaceAndBoot();
+  void workspaceController.boot();
 };
 
 const safeBootstrapPanel = () => {

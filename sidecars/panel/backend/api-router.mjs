@@ -1,5 +1,6 @@
 import {
   discoverRepositories,
+  normalizeWorkspaceUri,
   toPathKey,
 } from './discovery.mjs';
 import {
@@ -46,6 +47,16 @@ export const API_ROUTES = Object.freeze([
 const SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
 const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
 const MAX_AUTHORIZED_REPOS = 64;
+const MAX_SNAPSHOT_CACHE_ENTRIES = 8;
+const DEFAULT_SNAPSHOT_CACHE_TTL_MS = 15_000;
+
+function buildSnapshotCacheKey({ effectiveUris, selectedRepoId, graphScope, graphLimit }) {
+  const uriKeys = effectiveUris.map((uri) => {
+    const fsPath = normalizeWorkspaceUri(uri, { resolveRealpath: false });
+    return fsPath ? (toPathKey(fsPath, { resolveRealpath: false }) ?? fsPath) : uri.trim();
+  });
+  return JSON.stringify([uriKeys, selectedRepoId ?? '', graphScope, graphLimit]);
+}
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -134,7 +145,10 @@ function assertWorkspaceUris(value) {
  *   preferencesStore: ReturnType<typeof import('./preferences.mjs').createPreferencesStore>,
  *   mockFixture: ReturnType<typeof import('./mock-fixture.mjs').createMockFixtureStore>,
  *   defaultWorkspaceUris?: string[],
- *   isStandalone?: boolean
+ *   isStandalone?: boolean,
+ *   snapshotCacheTtlMs?: number,
+ *   nowFn?: () => number,
+ *   discoverAndBuildSnapshot?: typeof discoverAndBuildSnapshotBase
  * }} deps 后端核心组件依赖
  * @returns {{
  *   dispatch: (pathname: string, rawBody: unknown, context?: { fixture?: string | null, signal?: AbortSignal }) => Promise<{ statusCode: number, body: { ok: boolean, data?: unknown, error?: object } }>
@@ -148,6 +162,9 @@ export function createApiRouter(deps) {
     mockFixture,
     defaultWorkspaceUris = [],
     isStandalone = false,
+    snapshotCacheTtlMs = DEFAULT_SNAPSHOT_CACHE_TTL_MS,
+    nowFn = Date.now,
+    discoverAndBuildSnapshot = discoverAndBuildSnapshotBase,
   } = deps;
 
   let currentActiveRepo = null;
@@ -155,6 +172,7 @@ export function createApiRouter(deps) {
   let lastDiscoveredSummaries = [];
   let snapshotSeq = 0;
   const knownWorkspaces = new Map();
+  const snapshotCache = new Map();
   const authorizedEntries = new Map();
   const authorizedById = new Map();
   const authorizedByWorktreeKey = new Map();
@@ -341,11 +359,59 @@ export function createApiRouter(deps) {
     return matched;
   };
 
+  const hasPendingWatcherChange = (repoTarget) => (
+    typeof watcher.hasPendingChange === 'function' && watcher.hasPendingChange(repoTarget)
+  );
+
+  const readValidCachedSnapshot = (cacheKey) => {
+    const entry = snapshotCache.get(cacheKey);
+    if (!entry) {
+      return null;
+    }
+    if (nowFn() - entry.cachedAt > snapshotCacheTtlMs) {
+      snapshotCache.delete(cacheKey);
+      return null;
+    }
+    if (typeof watcher.touchTarget === 'function' && !watcher.touchTarget(entry.activeRepo)) {
+      snapshotCache.delete(cacheKey);
+      return null;
+    }
+    const watchState = watcher.getWatchState(entry.activeRepo);
+    if (!watchState.active || watchState.degraded || hasPendingWatcherChange(entry.activeRepo)) {
+      snapshotCache.delete(cacheKey);
+      return null;
+    }
+    if (
+      eventBus.getRevision(entry.workspaceKey) !== entry.revision ||
+      eventBus.pendingRefresh(entry.workspaceKey, entry.revision) !== 'none'
+    ) {
+      snapshotCache.delete(cacheKey);
+      return null;
+    }
+    // 命中时刷新 LRU 位置，避免活跃会话被淘汰
+    snapshotCache.delete(cacheKey);
+    snapshotCache.set(cacheKey, entry);
+    return { entry, watchState };
+  };
+
+  const writeCachedSnapshot = (cacheKey, entry) => {
+    if (snapshotCache.has(cacheKey)) {
+      snapshotCache.delete(cacheKey);
+    }
+    snapshotCache.set(cacheKey, entry);
+    while (snapshotCache.size > MAX_SNAPSHOT_CACHE_ENTRIES) {
+      const oldestKey = snapshotCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      snapshotCache.delete(oldestKey);
+    }
+  };
+
   const handleSnapshot = async (rawBody, context) => {
     const body = assertPlainObject(rawBody);
     const providedUris = assertWorkspaceUris(body.workspaceUris);
     const selectedRepoId = assertOptionalNonEmptyString(body.selectedRepoId, 'selectedRepoId');
     const forceRefresh = assertOptionalBoolean(body.forceRefresh, 'forceRefresh') ?? false;
+    const allowCached = assertOptionalBoolean(body.allowCached, 'allowCached') ?? false;
 
     if (body.graphScope !== undefined && body.graphScope !== 'auto' && body.graphScope !== 'all') {
       throw new AppError(ERROR_CODES.INVALID_REQUEST, `Invalid graphScope: ${String(body.graphScope)}`);
@@ -383,16 +449,42 @@ export function createApiRouter(deps) {
     snapshotSeq += 1;
     const reqSeq = snapshotSeq;
 
+    const cacheKey = effectiveUris.length > 0
+      ? buildSnapshotCacheKey({ effectiveUris, selectedRepoId, graphScope, graphLimit })
+      : null;
+
+    if (allowCached && !forceRefresh && cacheKey) {
+      const cached = readValidCachedSnapshot(cacheKey);
+      if (cached) {
+        const { entry, watchState } = cached;
+        cacheDiscoveredRepos(entry.discoveredRepos);
+        cacheRepoRecord(entry.activeRepo);
+        recordWorkspaceSession(entry.workspaceKey, entry.activeRepo);
+        if (reqSeq === snapshotSeq) {
+          lastWorkspaceUris = [...effectiveUris];
+          lastDiscoveredSummaries = entry.snapshotData.repositories;
+          currentActiveRepo = entry.activeRepo;
+        }
+        return {
+          ...entry.snapshotData,
+          watchState,
+          preferences,
+        };
+      }
+    }
+
     // 在启动只读 Git 查询前锁定基准 revision，并在发现目标仓库后、执行 git status 前立即挂载 watcher，
     // 防止冷启动/切仓期间 git status 与 watcher 挂载之间的盲区漏掉文件变更。
     const snapshotStartRevision = eventBus.revision;
-    const snapshotBase = await discoverAndBuildSnapshotBase({
+    let discoveredForCache = [];
+    const snapshotBase = await discoverAndBuildSnapshot({
       workspaceUris: effectiveUris,
       selectedRepoId,
       graphScope,
       graphLimit,
       onActiveRepoDiscovered: (activeDiscovery, discoveredRepos) => {
-        cacheDiscoveredRepos(discoveredRepos);
+        discoveredForCache = Array.isArray(discoveredRepos) ? discoveredRepos : [];
+        cacheDiscoveredRepos(discoveredForCache);
         if (activeDiscovery || reqSeq === snapshotSeq) {
           watcher.setTarget(activeDiscovery, { forceRefresh });
         }
@@ -422,13 +514,39 @@ export function createApiRouter(deps) {
     const changedDuringQuery = scopedRevision > snapshotStartRevision;
     const snapshotRevision = changedDuringQuery ? snapshotStartRevision : scopedRevision;
 
-    return {
+    const snapshotData = {
       workspaceKey: snapshotBase.workspaceKey,
       revision: snapshotRevision,
       repositories: snapshotBase.repositories,
       activeRepo: snapshotBase.activeRepo,
       changes: snapshotBase.changes,
       graph: snapshotBase.graph,
+    };
+
+    if (cacheKey) {
+      if (
+        snapshotBase.activeRepo &&
+        snapshotBase.workspaceKey &&
+        !changedDuringQuery &&
+        watchState.active &&
+        !watchState.degraded &&
+        !hasPendingWatcherChange(snapshotBase.activeRepo)
+      ) {
+        writeCachedSnapshot(cacheKey, {
+          cachedAt: nowFn(),
+          workspaceKey: snapshotBase.workspaceKey,
+          revision: snapshotRevision,
+          activeRepo: snapshotBase.activeRepo,
+          discoveredRepos: discoveredForCache,
+          snapshotData,
+        });
+      } else {
+        snapshotCache.delete(cacheKey);
+      }
+    }
+
+    return {
+      ...snapshotData,
       watchState,
       preferences,
     };

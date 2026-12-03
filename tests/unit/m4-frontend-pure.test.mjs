@@ -70,6 +70,11 @@ import {
 import { computeToastPlacement } from '../../sidecars/panel/public/modules/toast.js';
 import { parseCommitMarkdown, parseInlineMarkdown } from '../../sidecars/panel/public/modules/markdown.js';
 import { CODICON_PATHS } from '../../sidecars/panel/public/modules/codicons.js';
+import {
+  normalizeWorkspaceUriKey,
+  areWorkspaceUriListsEqual,
+  createWorkspaceBootstrapController,
+} from '../../sidecars/panel/public/app.js';
 import fs from 'node:fs';
 
 /**
@@ -1189,4 +1194,138 @@ test('toast: 锚点下方放得下时贴在下方，放不下时改到上方，�
     { edge: 'top', offset: 80 },
     '部分可见的锚点贴在可见部分下方',
   );
+});
+
+test('app: normalizeWorkspaceUriKey 与 areWorkspaceUriListsEqual 消除 Windows 盘符编码、大小写与末尾斜杠差异且保留顺序', () => {
+  assert.equal(
+    normalizeWorkspaceUriKey('file:///d%3A/private/AGY-GitWorktree/'),
+    normalizeWorkspaceUriKey('file:///D:/private/agy-gitworktree'),
+  );
+  assert.equal(
+    normalizeWorkspaceUriKey('file:///d%3A/private/%E4%B8%AD%E6%96%87'),
+    normalizeWorkspaceUriKey('file:///d:/private/中文/'),
+  );
+  assert.equal(
+    normalizeWorkspaceUriKey('file:///Users/Dev/Repo/'),
+    'file:///Users/Dev/Repo',
+  );
+  assert.notEqual(
+    normalizeWorkspaceUriKey('file:///Users/Dev/Repo'),
+    normalizeWorkspaceUriKey('file:///Users/dev/repo'),
+    'POSIX 路径应保持大小写敏感',
+  );
+  assert.equal(
+    areWorkspaceUriListsEqual(
+      ['file:///d:/private/AGY-GitWorktree'],
+      ['file:///d%3A/private/AGY-GitWorktree/'],
+    ),
+    true,
+  );
+  assert.equal(
+    areWorkspaceUriListsEqual(
+      ['file:///d:/repo-a', 'file:///d:/repo-b'],
+      ['file:///d:/repo-b', 'file:///d:/repo-a'],
+    ),
+    false,
+    '顺序变化会影响默认仓库与工作树命中，不能判等',
+  );
+});
+
+test('app: createWorkspaceBootstrapController 暂缓过渡性空工作区、去重等价 URI 且不阻塞无工作区或 Standalone 启动', async () => {
+  const createFakeClock = () => {
+    let now = 0;
+    let nextId = 1;
+    const tasks = new Map();
+    return {
+      scheduleTimer: (fn, ms) => {
+        const id = nextId++;
+        tasks.set(id, { at: now + ms, fn });
+        return id;
+      },
+      clearTimer: (id) => {
+        tasks.delete(id);
+      },
+      advance: (ms) => {
+        now += ms;
+        while (true) {
+          let dueId = null;
+          let dueAt = Infinity;
+          for (const [id, item] of tasks.entries()) {
+            if (item.at <= now && item.at < dueAt) {
+              dueId = id;
+              dueAt = item.at;
+            }
+          }
+          if (dueId === null) break;
+          const task = tasks.get(dueId);
+          tasks.delete(dueId);
+          task.fn();
+        }
+      },
+      pendingCount: () => tasks.size,
+    };
+  };
+
+  // 1) 复现场景：发送首条消息重建 iframe 后，宿主先推 []，8ms 后推真实 URI，期间不得发空快照也不闪空态
+  const clock1 = createFakeClock();
+  const loads1 = [];
+  const ctrl1 = createWorkspaceBootstrapController({
+    hasHostBridge: true,
+    deferEmptyMs: 180,
+    bootstrapTimeoutMs: 1200,
+    getWorkspaceUris: () => Promise.resolve([]),
+    onLoadWorkspace: (uris) => loads1.push(uris),
+    scheduleTimer: clock1.scheduleTimer,
+    clearTimer: clock1.clearTimer,
+  });
+  const boot1 = ctrl1.boot();
+  ctrl1.handleWorkspaceChange([]);
+  await boot1;
+  clock1.advance(8);
+  assert.deepEqual(loads1, [], '防抖窗口内收到过渡空数组不应立即发空快照');
+  ctrl1.handleWorkspaceChange(['file:///d%3A/private/AGY-GitWorktree']);
+  assert.deepEqual(loads1, [['file:///d%3A/private/AGY-GitWorktree']]);
+  // 再次收到不同编码但指向同一目录的 URI，以及瞬时空数组后又恢复同目录，均不触发重复重载
+  ctrl1.handleWorkspaceChange(['file:///d:/private/AGY-GitWorktree/']);
+  ctrl1.handleWorkspaceChange([]);
+  clock1.advance(50);
+  ctrl1.handleWorkspaceChange(['file:///D:/private/AGY-GitWorktree']);
+  clock1.advance(300);
+  assert.equal(loads1.length, 1, '等价 URI 与防抖窗口内恢复的瞬时空数组都不应触发二次加载');
+  assert.equal(clock1.pendingCount(), 0);
+  ctrl1.dispose();
+
+  // 2) 真无工作区场景：防抖期满后正常触发一次空快照
+  const clock2 = createFakeClock();
+  const loads2 = [];
+  const ctrl2 = createWorkspaceBootstrapController({
+    hasHostBridge: true,
+    deferEmptyMs: 180,
+    bootstrapTimeoutMs: 1200,
+    getWorkspaceUris: () => Promise.resolve([]),
+    onLoadWorkspace: (uris) => loads2.push(uris),
+    scheduleTimer: clock2.scheduleTimer,
+    clearTimer: clock2.clearTimer,
+  });
+  await ctrl2.boot();
+  assert.deepEqual(loads2, []);
+  clock2.advance(180);
+  assert.deepEqual(loads2, [[]], '防抖期满后应正常加载空工作区显示空态');
+  ctrl2.dispose();
+
+  // 3) Standalone 模式（无宿主桥接）：0ms 立即加载，不延迟
+  const clock3 = createFakeClock();
+  const loads3 = [];
+  const ctrl3 = createWorkspaceBootstrapController({
+    hasHostBridge: false,
+    deferEmptyMs: 180,
+    getWorkspaceUris: null,
+    onLoadWorkspace: (uris) => loads3.push(uris),
+    scheduleTimer: clock3.scheduleTimer,
+    clearTimer: clock3.clearTimer,
+  });
+  await ctrl3.boot();
+  assert.deepEqual(loads3, [[]]);
+  assert.equal(clock3.pendingCount(), 0);
+  ctrl3.dispose();
 });
