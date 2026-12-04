@@ -358,7 +358,7 @@ git -c core.quotepath=false --no-optional-locks rev-parse \
 
 #### 8. `POST /api/remote/fetch`、`POST /api/remote/pull`、`POST /api/remote/push`
 
-- **`fetch`**：请求体传入 `{ "worktreePath": "..." }`，执行 `git fetch --all --prune`。
+- **`fetch`**：请求体传入 `{ "worktreePath": "...", "repoId"?: "...", "background"?: false }`，执行 `git fetch --all --prune`。当 `background: true`（前端仅在首屏打开、切换仓库/Worktree 或切回窗口时静默触发，不做定时轮询）时，后端按 `gitCommonDir` 共享 `60s` 冷却节流与并发去重，仓库写队列被占用时直接跳过，网络超时缩短为 `15s`；通过比对 `refs/remotes` 与 `refs/tags` 快照仅在远端引用实际变化时递增版本号唤醒前端刷新（无变化时保留首屏短期缓存不失效），且异常失败返回 HTTP `200` 跳过结果而不弹提示打扰。
 - **`pull`**：请求体传入 `{ "worktreePath": "..." }`，校验非 unborn、非 detached 且存在上游后执行 `git pull --ff-only`。
 - **`push`**：请求体传入 `{ "worktreePath": "...", "remote": "origin" }`（`remote` 仅在无上游 Publish Branch 时必填；存在上游时忽略并执行 `git push`）。所有推送路径均禁止使用 `--force` 与 `--force-with-lease`。
 - **`sync`**：请求体传入 `{ "worktreePath": "..." }`，流程同 VS Code「同步更改」：校验条件与 `pull` 相同，先执行 `git pull --ff-only`，再重新读取领先数，仍领先上游时执行 `git push`。与 VS Code 的差异是拉取用 `--ff-only` 而不是普通 `git pull`：分叉时拉取失败返回 `NON_FAST_FORWARD`，本地不合并、不变基，也不推送。插件没有合并编辑器，宿主 `fileView` 只读，面板也没有中止合并的入口，留在合并或变基的中间状态无法在面板里收尾。不弹确认框，同 VS Code Agents 窗口的 `git.confirmSync` 默认值。
@@ -560,7 +560,7 @@ git -c core.quotepath=false --no-optional-locks rev-parse \
 5. **进度条**（移植 VS Code `ProgressBar` 的 infinite 模式，`progress-bar.js`）：
    - 贴在窗格标题栏底边的 `2px` 横条，宽 `2%` 的小段每 `4s` 从左走到右，中途拉长到 `3` 倍；超过 `10s` 改为 `steps(100)` 的步进动画以降低 GPU 占用。颜色取主题强调色。系统要求减少动态效果时改为铺满整条的静止横条。进度条本身对读屏隐藏，进行中时所在窗格带 `aria-busy="true"`。
    - 只表示用户发起的操作。「更改」标题栏：任一写操作（提交、暂存、取消暂存、放弃、同步、发布、推送、拉取、提取）进行期间显示，全部结束后再留 `300ms`（同 VS Code 源代码管理范围），连续操作之间不闪烁。「图表」标题栏：从图表顶栏触发的写操作执行期间同时显示。点击刷新与切换仓库时两个标题栏都显示。
-   - 文件变化、`.git` 变化、切回窗口、切换范围、加载更多等触发的快照与 status 刷新不显示进度条。这与 VS Code 不同（VS Code 每次 `git status` 都显示进度），Agent 频繁写文件时标题栏不会反复闪烁。
+   - 文件变化、`.git` 变化、切回窗口、切换范围、加载更多等触发的快照与 status 刷新，以及首屏/切仓/切回窗口触发的后台静默 `fetch` 均不显示进度条与失败提示。这与 VS Code 不同（VS Code 每次 `git status` 都显示进度），Agent 频繁写文件时标题栏不会反复闪烁。
    - 操作成功时不弹提示（同 VS Code），提交、同步、推送、拉取、提取、刷新后面板本身的变化就是反馈；失败仍弹出错误提示。复制完整 SHA 没有可见变化，保留成功提示。
 6. **就近轻提示**：
    - 位置在提示出现时按触发控件计算。提示贴在控件下方。下方剩余空间不足 `96px` 时，放到上下两侧中空间较大的一侧。控件只露出一部分时，贴在露出部分的下方。控件不可见（折叠、滚出视口、被所在滚动区域裁掉或已移除）时，停靠面板底部。提示存续期间不随列表滚动移动。

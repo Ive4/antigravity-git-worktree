@@ -2440,3 +2440,176 @@ test('M5 端到端浏览器回归（场景 B：Opaque srcdoc iframe + theme-chan
   assert.deepEqual(sceneBErrors.pageErrors, [], `Scenario B had page errors: ${sceneBErrors.pageErrors.join('; ')}`);
   await page.close();
 });
+
+test('M5 端到端浏览器回归（场景 C：首屏、切仓与切回窗口自动静默 fetch 检测远端更新，不亮进度条且冷却期内不重复）', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'm5-e2e-scene-c-'));
+  const browser = await launchHeadlessBrowser({ width: 460, height: 760 });
+
+  const createRemoteAndPair = async (name, { attachRemoteInitially = true } = {}) => {
+    const remoteBare = path.join(tempRoot, `${name}-remote.git`);
+    const upstreamClone = path.join(tempRoot, `${name}-upstream`);
+    const localRepo = path.join(tempRoot, name);
+
+    fs.mkdirSync(remoteBare, { recursive: true });
+    await execGit(['init', '--bare', '-b', 'main'], remoteBare);
+
+    await initConfiguredRepo(localRepo, 'main');
+    await execGit(['remote', 'add', 'origin', remoteBare], localRepo);
+    writeRepoFile(localRepo, 'README.md', `# ${name}\n`);
+    await execGit(['add', '-A'], localRepo);
+    await execGit(['commit', '-m', `${name}: initial commit`], localRepo);
+    await execGit(['push', '-u', 'origin', 'main'], localRepo);
+
+    await execGit(['clone', '-b', 'main', remoteBare, upstreamClone], tempRoot);
+    await execGit(['config', 'user.name', 'Upstream Bot'], upstreamClone);
+    await execGit(['config', 'user.email', 'bot@example.com'], upstreamClone);
+
+    if (!attachRemoteInitially) {
+      await execGit(['remote', 'remove', 'origin'], localRepo);
+    }
+
+    return { remoteBare, upstreamClone, localRepo };
+  };
+
+  const pushRemoteFile = async (upstreamClone, relPath, content, message) => {
+    writeRepoFile(upstreamClone, relPath, content);
+    await execGit(['add', '--', relPath], upstreamClone);
+    await execGit(['commit', '-m', message], upstreamClone);
+    await execGit(['push'], upstreamClone);
+  };
+
+  const pair1 = await createRemoteAndPair('repo1');
+  const pair2 = await createRemoteAndPair('repo2');
+  const pair3 = await createRemoteAndPair('repo3', { attachRemoteInitially: false });
+
+  // 在启动面板之前，三个远端各自已有 1 个尚未被本地 fetch 的新提交
+  await pushRemoteFile(pair1.upstreamClone, 'remote-1.txt', 'from remote 1\n', 'feat: remote1 advance');
+  await pushRemoteFile(pair2.upstreamClone, 'remote-2.txt', 'from remote 2\n', 'feat: remote2 advance');
+  await pushRemoteFile(pair3.upstreamClone, 'remote-3-a.txt', 'from remote 3a\n', 'feat: remote3 advance a');
+
+  const server = await spawnPanelServer({
+    workspacePaths: [pair1.localRepo, pair2.localRepo, pair3.localRepo],
+    preferencesDir: path.join(tempRoot, 'prefs'),
+  });
+
+  t.after(async () => {
+    await server.close();
+    await browser.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  const page = await browser.newPage({ width: 460, height: 760 });
+  await page.navigate(server.url);
+
+  // 1) 首屏打开即自动静默 fetch repo1，无需任何手动操作便显示 1↓ 0↑、「同步更改」与「传入的更改」
+  const incomingRowSelector = '[data-testid="commit-row"][data-commit-sha="scm-graph-incoming-changes"]';
+  const activeToastSelector = '[data-testid="toast-success"], [data-testid="toast-info"], [data-testid="toast-warning"], [data-testid="toast-error"]';
+  await page.waitFor(
+    `document.querySelector('[data-testid="repo-sync-btn"]')?.textContent === '1↓ 0↑'
+      && document.querySelector('[data-testid="commit-primary-btn"]')?.dataset.actionState === 'sync'
+      && Boolean(document.querySelector('${incomingRowSelector}'))`,
+    { description: 'initial auto-fetch shows incoming remote updates for repo1', timeoutMs: 12_000 },
+  );
+  await page.clickSelector(incomingRowSelector);
+  await page.waitFor(
+    `Boolean(document.querySelector('[data-testid="commit-files"][data-commit-sha="scm-graph-incoming-changes"] [data-testid="commit-file-row"][data-file-path="remote-1.txt"]'))`,
+    { description: 'incoming changes expand to show remote-1.txt' },
+  );
+  assert.equal(await page.evaluate(`document.querySelectorAll(${JSON.stringify(activeToastSelector)}).length`), 0);
+
+  // 2) 切换到 repo2：切仓后自动静默 fetch repo2 并显示 1↓ 0↑ 与「传入的更改」
+  await page.clickSelector('[data-testid="repo-row"]', { index: 1 });
+  await page.waitFor(
+    `document.body.innerText.includes('repo2: initial commit')
+      && document.querySelector('[data-testid="repo-sync-btn"]')?.textContent === '1↓ 0↑'
+      && Boolean(document.querySelector('${incomingRowSelector}'))`,
+    { description: 'switching to repo2 auto-fetches its remote updates', timeoutMs: 12_000 },
+  );
+
+  // 3) 切换到初始无 remote 的 repo3，外部配置远端后切回窗口触发自动静默 fetch
+  await page.clickSelector('[data-testid="repo-row"]', { index: 2 });
+  await page.waitFor(
+    `document.body.innerText.includes('repo3: initial commit') && !document.querySelector('[data-testid="repo-sync-btn"]')`,
+    { description: 'switched to repo3 without remote' },
+  );
+
+  await execGit(['remote', 'add', 'origin', pair3.remoteBare], pair3.localRepo);
+  await execGit(['config', 'branch.main.remote', 'origin'], pair3.localRepo);
+  await execGit(['config', 'branch.main.merge', 'refs/heads/main'], pair3.localRepo);
+  await page.waitFor('Boolean(document.querySelector(\'[data-testid="repo-sync-btn"]\'))', {
+    description: 'watcher refreshed repo3 after remote added',
+    timeoutMs: 10_000,
+  });
+  assert.equal(await page.evaluate(`Boolean(document.querySelector('${incomingRowSelector}'))`), false);
+
+  // 监测进度条，验证切回窗口后台 fetch 绝不亮进度条
+  await page.evaluate(`(() => {
+    window.__gwAutoFetchProgressCount = 0;
+    window.__gwAutoFetchObserver = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.target.classList.contains('is-active') && !record.oldValue.includes('is-active')) {
+          window.__gwAutoFetchProgressCount += 1;
+        }
+      }
+    });
+    for (const bar of document.querySelectorAll('[data-testid="progress-bar"]')) {
+      window.__gwAutoFetchObserver.observe(bar, { attributes: true, attributeFilter: ['class'], attributeOldValue: true });
+    }
+    let simulatedHidden = true;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => simulatedHidden });
+    document.dispatchEvent(new Event('visibilitychange'));
+    simulatedHidden = false;
+    document.dispatchEvent(new Event('visibilitychange'));
+  })()`);
+
+  await page.waitFor(
+    `document.querySelector('[data-testid="repo-sync-btn"]')?.textContent === '1↓ 0↑'
+      && Boolean(document.querySelector('${incomingRowSelector}'))`,
+    { description: 'visibilitychange back to window auto-fetches repo3 updates', timeoutMs: 12_000 },
+  );
+  assert.equal(
+    await page.evaluate('window.__gwAutoFetchObserver.disconnect(), window.__gwAutoFetchProgressCount'),
+    0,
+    '后台静默 fetch 与刷新不得点亮进度条',
+  );
+
+  // 4) 冷却期内远端再推 1 个提交并再次切回窗口：被后端冷却节流跳过，不重复执行 git fetch
+  await pushRemoteFile(pair3.upstreamClone, 'remote-3-b.txt', 'from remote 3b\n', 'feat: remote3 advance b');
+  const cooldownResult = await page.evaluate(`(async () => {
+    const origFetch = window.fetch;
+    let capturedAutoFetch = null;
+    window.fetch = async (input, init) => {
+      const res = await origFetch.call(window, input, init);
+      if (new URL(String(input), location.href).pathname === '/api/remote/fetch') {
+        const clone = res.clone();
+        capturedAutoFetch = await clone.json();
+      }
+      return res;
+    };
+    window.dispatchEvent(new Event('focus'));
+    for (let i = 0; i < 40 && !capturedAutoFetch; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    window.fetch = origFetch;
+    return capturedAutoFetch;
+  })()`);
+  assert.equal(cooldownResult?.ok, true);
+  assert.equal(cooldownResult?.data?.skipped, 'cooldown');
+  assert.equal(await page.evaluate('document.querySelector(\'[data-testid="repo-sync-btn"]\')?.textContent'), '1↓ 0↑');
+
+  // 5) 手动点击仓库行右侧同步按钮：真实拉下全部远端提交（含冷却后新推的第 2 个提交）
+  await page.clickSelector('[data-testid="repo-sync-btn"]');
+  await page.waitFor(
+    `document.querySelector('[data-testid="repo-sync-btn"]')?.textContent === ''
+      && document.querySelector('[data-testid="commit-primary-btn"]')?.dataset.actionState === 'clean-disabled'`,
+    { description: 'manual sync pulls all remote commits and clears behind count', timeoutMs: 12_000 },
+  );
+  assert.equal(fs.existsSync(path.join(pair3.localRepo, 'remote-3-a.txt')), true);
+  assert.equal(fs.existsSync(path.join(pair3.localRepo, 'remote-3-b.txt')), true);
+  assert.equal(await page.evaluate(`document.querySelectorAll(${JSON.stringify(activeToastSelector)}).length`), 0);
+
+  const sceneCErrors = page.getErrors();
+  assert.deepEqual(sceneCErrors.consoleErrors, [], `Scenario C had console errors: ${sceneCErrors.consoleErrors.join('; ')}`);
+  assert.deepEqual(sceneCErrors.pageErrors, [], `Scenario C had page errors: ${sceneCErrors.pageErrors.join('; ')}`);
+  await page.close();
+});

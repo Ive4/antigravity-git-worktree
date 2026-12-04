@@ -327,6 +327,70 @@ export const createWorkspaceBootstrapController = ({
   };
 };
 
+/**
+ * 协调首屏打开、切仓与切回窗口时的后台静默 `fetch` 触发与同仓并发去重。
+ * 冷却时间与写锁冲突由后端按 `gitCommonDir` 统一维护，前端仅跳过无效场景与同仓并发请求，
+ * 静默忽略网络/鉴权异常，且不触发进度条或弹窗。
+ *
+ * @param {{
+ *   fetchRemotes: (params: { worktreePath?: string | null, repoId?: string | null, background: boolean }) => Promise<any>,
+ *   onRemoteUpdated?: (result: { revision?: number }, repo: object) => void,
+ *   isBusy?: () => boolean,
+ *   isHidden?: () => boolean,
+ *   isDisabled?: () => boolean,
+ *   getActiveRepo?: () => object | null
+ * }} options 远端提取接口、状态检查回调与更新通知回调
+ * @returns {{
+ *   trigger: (repo: object | null | undefined) => Promise<{ fetched?: boolean, updated?: boolean, skipped?: string | null, errorCode?: string, revision?: number | null } | null>
+ * }} 自动提取控制器
+ */
+export const createAutoFetchController = ({
+  fetchRemotes,
+  onRemoteUpdated = null,
+  isBusy = () => false,
+  isHidden = () => false,
+  isDisabled = () => false,
+  getActiveRepo = () => null,
+}) => {
+  const inFlightKeys = new Set();
+
+  const trigger = async (repo) => {
+    if (isDisabled() || isHidden() || isBusy()) {
+      return null;
+    }
+    if (!repo || !Array.isArray(repo.remotes) || repo.remotes.length === 0) {
+      return null;
+    }
+    const repoKey = repo.id || repo.worktreePath;
+    if (!repoKey || inFlightKeys.has(repoKey)) {
+      return null;
+    }
+
+    inFlightKeys.add(repoKey);
+    try {
+      const result = await fetchRemotes({
+        worktreePath: repo.worktreePath ?? null,
+        repoId: repo.id ?? null,
+        background: true,
+      });
+      if (result?.updated && !isHidden() && !isBusy()) {
+        const currentRepo = getActiveRepo();
+        if (currentRepo && currentRepo.id === repo.id) {
+          onRemoteUpdated?.(result, repo);
+        }
+      }
+      return result ?? null;
+    } catch {
+      // 后台检测远端更新失败时静默忽略，避免断网或未配非交互凭据时弹出打扰提示
+      return null;
+    } finally {
+      inFlightKeys.delete(repoKey);
+    }
+  };
+
+  return { trigger };
+};
+
 const bootstrapPanel = () => {
   const appEl = document.getElementById('app');
   if (!appEl || window.__agGitGraphPanelInstalled) {
@@ -1240,7 +1304,7 @@ const bootstrapPanel = () => {
     return true;
   };
 
-  const loadSnapshot = async ({ forceRefresh = false, toastAnchor = null } = {}) => {
+  const loadSnapshot = async ({ forceRefresh = false, toastAnchor = null, autoFetch = false } = {}) => {
     snapshotRequestSeq += 1;
     const reqSeq = snapshotRequestSeq;
     abortEventsWait();
@@ -1299,7 +1363,9 @@ const bootstrapPanel = () => {
     const nextRepo = nextSnapshot?.activeRepo;
     const nextRepoId = nextRepo?.id ?? null;
     // 同一仓库的各个 Worktree 共用 id，但提交详情里的文件链接与更改列表都按 Worktree 区分；裸仓库没有 worktreePath，所以连同 id 一起比较
-    if (prevRepo?.id !== nextRepo?.id || prevRepo?.worktreePath !== nextRepo?.worktreePath) {
+    const repoOrWorktreeChanged = prevRepo?.id !== nextRepo?.id || prevRepo?.worktreePath !== nextRepo?.worktreePath;
+    const shouldAutoFetch = !forceRefresh && (autoFetch || (Boolean(nextRepo) && repoOrWorktreeChanged));
+    if (repoOrWorktreeChanged) {
       graphView.handleWorktreeSwitch();
       changesView.handleWorktreeSwitch();
       state.graphLimit = INITIAL_GRAPH_LIMIT;
@@ -1329,7 +1395,7 @@ const bootstrapPanel = () => {
         if (persistedScope && returnedScope && persistedScope !== returnedScope) {
           state.graphScope = persistedScope;
           renderAll();
-          void loadSnapshot({ forceRefresh: false });
+          void loadSnapshot({ forceRefresh: false, autoFetch: shouldAutoFetch });
           return true;
         }
       }
@@ -1339,8 +1405,31 @@ const bootstrapPanel = () => {
 
     renderAll();
     restartEventsWaitLoop();
+    if (shouldAutoFetch && nextRepo) {
+      void autoFetchController.trigger(nextRepo);
+    }
     return true;
   };
+
+  const autoFetchController = createAutoFetchController({
+    fetchRemotes: (params) => apiClient.fetchRemotes(params),
+    isBusy: () => Boolean(state.pendingOp) || isSwitchPending(),
+    isHidden: () => document.hidden,
+    isDisabled: () => readQueryParam('fixture') === 'mock',
+    getActiveRepo: () => state.snapshot?.activeRepo ?? null,
+    onRemoteUpdated: (result) => {
+      const nextRevision = Number(result?.revision ?? 0);
+      // 正常情况下事件长轮询会自动触发完整快照；仅当长轮询尚未恢复且存在更新版本号时在此兜底
+      if (
+        Number.isFinite(nextRevision) &&
+        nextRevision > state.revision &&
+        !eventsLoopActive &&
+        !snapshotAbortController
+      ) {
+        void loadSnapshot({ forceRefresh: false });
+      }
+    },
+  });
 
   // --- 宿主工作区跟随与页面可见性联动 ---
   const hasHostWorkspaceBridge = typeof window.sidecar?.onWorkspaceChange === 'function';
@@ -1360,20 +1449,24 @@ const bootstrapPanel = () => {
     if (document.hidden) {
       abortEventsWait();
     } else if (state.hasLoadedInitial) {
-      void loadSnapshot({ forceRefresh: false });
+      void loadSnapshot({ forceRefresh: false, autoFetch: true });
     }
   });
 
   window.addEventListener('focus', () => {
+    if (document.hidden || !state.hasLoadedInitial) {
+      return;
+    }
     if (
-      !document.hidden &&
-      state.hasLoadedInitial &&
       state.snapshot?.workspaceKey &&
       !eventsLoopActive &&
       !snapshotAbortController &&
       eventsRestartTimer === null
     ) {
       restartEventsWaitLoop();
+    }
+    if (!snapshotAbortController && state.snapshot?.activeRepo && !isSwitchPending()) {
+      void autoFetchController.trigger(state.snapshot.activeRepo);
     }
   });
 

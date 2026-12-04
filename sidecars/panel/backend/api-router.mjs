@@ -24,6 +24,7 @@ import {
 import {
   AppError,
   ERROR_CODES,
+  hasPendingRepositoryWrite,
   toAppError,
 } from './git-runner.mjs';
 
@@ -49,6 +50,9 @@ const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
 const MAX_AUTHORIZED_REPOS = 64;
 const MAX_SNAPSHOT_CACHE_ENTRIES = 8;
 const DEFAULT_SNAPSHOT_CACHE_TTL_MS = 15_000;
+const MAX_FETCH_COOLDOWN_ENTRIES = 64;
+const DEFAULT_AUTO_FETCH_COOLDOWN_MS = 60_000;
+const DEFAULT_AUTO_FETCH_TIMEOUT_MS = 15_000;
 
 function buildSnapshotCacheKey({ effectiveUris, selectedRepoId, graphScope, graphLimit }) {
   const uriKeys = effectiveUris.map((uri) => {
@@ -56,6 +60,18 @@ function buildSnapshotCacheKey({ effectiveUris, selectedRepoId, graphScope, grap
     return fsPath ? (toPathKey(fsPath, { resolveRealpath: false }) ?? fsPath) : uri.trim();
   });
   return JSON.stringify([uriKeys, selectedRepoId ?? '', graphScope, graphLimit]);
+}
+
+function setLruMapEntry(map, key, value, maxEntries) {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
 }
 
 function isPlainObject(value) {
@@ -147,8 +163,12 @@ function assertWorkspaceUris(value) {
  *   defaultWorkspaceUris?: string[],
  *   isStandalone?: boolean,
  *   snapshotCacheTtlMs?: number,
+ *   autoFetchCooldownMs?: number,
+ *   autoFetchTimeoutMs?: number,
  *   nowFn?: () => number,
- *   discoverAndBuildSnapshot?: typeof discoverAndBuildSnapshotBase
+ *   discoverAndBuildSnapshot?: typeof discoverAndBuildSnapshotBase,
+ *   fetchRepositoryFn?: typeof fetchRepository,
+ *   hasPendingRepositoryWriteFn?: typeof hasPendingRepositoryWrite
  * }} deps 后端核心组件依赖
  * @returns {{
  *   dispatch: (pathname: string, rawBody: unknown, context?: { fixture?: string | null, signal?: AbortSignal }) => Promise<{ statusCode: number, body: { ok: boolean, data?: unknown, error?: object } }>
@@ -163,8 +183,12 @@ export function createApiRouter(deps) {
     defaultWorkspaceUris = [],
     isStandalone = false,
     snapshotCacheTtlMs = DEFAULT_SNAPSHOT_CACHE_TTL_MS,
+    autoFetchCooldownMs = DEFAULT_AUTO_FETCH_COOLDOWN_MS,
+    autoFetchTimeoutMs = DEFAULT_AUTO_FETCH_TIMEOUT_MS,
     nowFn = Date.now,
     discoverAndBuildSnapshot = discoverAndBuildSnapshotBase,
+    fetchRepositoryFn = fetchRepository,
+    hasPendingRepositoryWriteFn = hasPendingRepositoryWrite,
   } = deps;
 
   let currentActiveRepo = null;
@@ -173,6 +197,8 @@ export function createApiRouter(deps) {
   let snapshotSeq = 0;
   const knownWorkspaces = new Map();
   const snapshotCache = new Map();
+  const lastFetchAtByRepo = new Map();
+  const inFlightFetchCounts = new Map();
   const authorizedEntries = new Map();
   const authorizedById = new Map();
   const authorizedByWorktreeKey = new Map();
@@ -182,19 +208,11 @@ export function createApiRouter(deps) {
     if (!workspaceKey) {
       return;
     }
-    if (knownWorkspaces.has(workspaceKey)) {
-      knownWorkspaces.delete(workspaceKey);
-    }
-    knownWorkspaces.set(workspaceKey, {
+    setLruMapEntry(knownWorkspaces, workspaceKey, {
       repoTarget: repoTarget ?? null,
       gitCommonDirKey: repoTarget?.gitCommonDir ? toPathKey(repoTarget.gitCommonDir) : null,
       worktreeKey: repoTarget?.worktreePath ? toPathKey(repoTarget.worktreePath) : null,
-    });
-    while (knownWorkspaces.size > MAX_AUTHORIZED_REPOS) {
-      const oldestKey = knownWorkspaces.keys().next().value;
-      if (oldestKey === undefined) break;
-      knownWorkspaces.delete(oldestKey);
-    }
+    }, MAX_AUTHORIZED_REPOS);
   };
 
   const resolveAffectedWorkspaceKeys = (info) => {
@@ -395,15 +413,7 @@ export function createApiRouter(deps) {
   };
 
   const writeCachedSnapshot = (cacheKey, entry) => {
-    if (snapshotCache.has(cacheKey)) {
-      snapshotCache.delete(cacheKey);
-    }
-    snapshotCache.set(cacheKey, entry);
-    while (snapshotCache.size > MAX_SNAPSHOT_CACHE_ENTRIES) {
-      const oldestKey = snapshotCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      snapshotCache.delete(oldestKey);
-    }
+    setLruMapEntry(snapshotCache, cacheKey, entry, MAX_SNAPSHOT_CACHE_ENTRIES);
   };
 
   const handleSnapshot = async (rawBody, context) => {
@@ -760,20 +770,123 @@ export function createApiRouter(deps) {
     };
   };
 
+  const resolveCommonDirKey = (repo) => (repo.gitCommonDir ? (toPathKey(repo.gitCommonDir) ?? repo.id) : repo.id);
+
+  const getRepoRevision = (repo) => {
+    const scopeKeys = resolveAffectedWorkspaceKeys({ channel: 'metadata', target: repo });
+    if (scopeKeys.length === 0) {
+      return eventBus.revision;
+    }
+    let latest = 0;
+    for (const key of scopeKeys) {
+      latest = Math.max(latest, eventBus.getRevision(key));
+    }
+    return latest;
+  };
+
+  const recordFetchAttempt = (commonDirKey, timestamp) => {
+    setLruMapEntry(lastFetchAtByRepo, commonDirKey, timestamp, MAX_FETCH_COOLDOWN_ENTRIES);
+  };
+
+  const trackInFlightFetch = async (commonDirKey, task) => {
+    inFlightFetchCounts.set(commonDirKey, (inFlightFetchCounts.get(commonDirKey) ?? 0) + 1);
+    try {
+      return await task();
+    } finally {
+      const next = (inFlightFetchCounts.get(commonDirKey) ?? 0) - 1;
+      if (next <= 0) {
+        inFlightFetchCounts.delete(commonDirKey);
+      } else {
+        inFlightFetchCounts.set(commonDirKey, next);
+      }
+    }
+  };
+
+  const runBackgroundFetch = async ({ worktreePath, repoId, workspaceUris }) => {
+    let repo;
+    try {
+      repo = await resolveAuthorizedRepo({ worktreePath, repoId, workspaceUris, allowBare: true });
+    } catch (error) {
+      const appError = toAppError(error);
+      return {
+        fetched: false,
+        updated: false,
+        skipped: 'error',
+        errorCode: appError.code,
+        revision: null,
+      };
+    }
+
+    const commonDirKey = resolveCommonDirKey(repo);
+    const baseRevision = getRepoRevision(repo);
+
+    if ((inFlightFetchCounts.get(commonDirKey) ?? 0) > 0) {
+      return { fetched: false, updated: false, skipped: 'in_flight', revision: baseRevision };
+    }
+
+    const lastAttemptAt = lastFetchAtByRepo.get(commonDirKey);
+    if (lastAttemptAt !== undefined && nowFn() - lastAttemptAt < autoFetchCooldownMs) {
+      return { fetched: false, updated: false, skipped: 'cooldown', revision: baseRevision };
+    }
+
+    if (hasPendingRepositoryWriteFn(repo.gitCommonDir)) {
+      return { fetched: false, updated: false, skipped: 'busy', revision: baseRevision };
+    }
+
+    return trackInFlightFetch(commonDirKey, async () => {
+      try {
+        const { updated } = await fetchRepositoryFn({
+          worktreePath: repo.worktreePath,
+          gitCommonDir: repo.gitCommonDir,
+          timeoutMs: autoFetchTimeoutMs,
+          detectChanges: true,
+        });
+        recordFetchAttempt(commonDirKey, nowFn());
+        if (!updated) {
+          return { fetched: true, updated: false, skipped: null, revision: getRepoRevision(repo) };
+        }
+        const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
+        return { fetched: true, updated: true, skipped: null, revision };
+      } catch (error) {
+        recordFetchAttempt(commonDirKey, nowFn());
+        const appError = toAppError(error);
+        return {
+          fetched: false,
+          updated: false,
+          skipped: 'error',
+          errorCode: appError.code,
+          revision: getRepoRevision(repo),
+        };
+      }
+    });
+  };
+
   const handleRemoteFetch = async (rawBody, context) => {
     const body = assertPlainObject(rawBody);
     const worktreePath = body.worktreePath == null ? null : assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
     const repoId = assertOptionalNonEmptyString(body.repoId, 'repoId');
     const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+    const background = assertOptionalBoolean(body.background, 'background') ?? false;
 
     if (context?.fixture === 'mock') {
+      if (background) {
+        return { fetched: false, updated: false, skipped: 'mock', revision: null };
+      }
       return mockFixture.fetch({ worktreePath, repoId });
     }
 
+    if (background) {
+      return runBackgroundFetch({ worktreePath, repoId, workspaceUris });
+    }
+
     const repo = await resolveAuthorizedRepo({ worktreePath, repoId, workspaceUris, allowBare: true });
-    await fetchRepository({
-      worktreePath: repo.worktreePath,
-      gitCommonDir: repo.gitCommonDir,
+    const commonDirKey = resolveCommonDirKey(repo);
+    await trackInFlightFetch(commonDirKey, async () => {
+      await fetchRepositoryFn({
+        worktreePath: repo.worktreePath,
+        gitCommonDir: repo.gitCommonDir,
+      });
+      recordFetchAttempt(commonDirKey, nowFn());
     });
     const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
     return { revision };

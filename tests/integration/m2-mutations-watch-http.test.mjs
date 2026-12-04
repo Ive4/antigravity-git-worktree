@@ -17,6 +17,9 @@ import {
   discoverAndBuildSnapshotBase,
 } from '../../sidecars/panel/backend/git-queries.mjs';
 import {
+  fetchRepository,
+} from '../../sidecars/panel/backend/git-mutations.mjs';
+import {
   AppError,
   ERROR_CODES,
 } from '../../sidecars/panel/backend/git-runner.mjs';
@@ -2135,4 +2138,266 @@ test('集成测试：/api/snapshot 短期缓存仅在 allowCached 且监听活�
   });
   assert.equal(afterTtl.statusCode, 200);
   assert.equal(queryCount, 9, '超过 TTL 后缓存应自动失效');
+});
+
+test('集成测试：后台静默 fetch 支持远端引用变化检测、按仓库冷却去重、队列让路及错误静默返回', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'm2-int-autofetch-'));
+  const remoteBare = path.join(root, 'remote.git');
+  const cloneA = path.join(root, 'clone-a');
+  const cloneB = path.join(root, 'clone-b');
+  const cloneAWorktree = path.join(root, 'clone-a-wt');
+  const localNoRemote = path.join(root, 'no-remote');
+  const prefsPath = path.join(root, 'prefs.json');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  await execGit(['init', '--bare', '-b', 'main', remoteBare], root);
+  await initConfiguredRepo(cloneA, 'main');
+  await execGit(['remote', 'add', 'origin', remoteBare], cloneA);
+  fs.writeFileSync(path.join(cloneA, 'base.txt'), 'base\n');
+  await execGit(['add', '--', 'base.txt'], cloneA);
+  await execGit(['commit', '-m', 'base commit'], cloneA);
+  await execGit(['push', '-u', 'origin', 'main'], cloneA);
+  await execGit(['worktree', 'add', '-b', 'feat/wt', cloneAWorktree, 'HEAD'], cloneA);
+
+  await execGit(['clone', '-b', 'main', remoteBare, cloneB], root);
+  await execGit(['config', 'user.name', 'Clone B'], cloneB);
+  await execGit(['config', 'user.email', 'b@example.com'], cloneB);
+
+  await initConfiguredRepo(localNoRemote, 'main');
+  fs.writeFileSync(path.join(localNoRemote, 'local.txt'), 'local\n');
+  await execGit(['add', '--', 'local.txt'], localNoRemote);
+  await execGit(['commit', '-m', 'local init'], localNoRemote);
+
+  // 1) fetchRepository 带 detectChanges: true 能准确区分远端无变化与有新提交
+  const noChangeFetch = await fetchRepository({
+    worktreePath: cloneA,
+    gitCommonDir: path.join(cloneA, '.git'),
+    detectChanges: true,
+  });
+  assert.equal(noChangeFetch.updated, false);
+
+  fs.writeFileSync(path.join(cloneB, 'remote-1.txt'), 'r1\n');
+  await execGit(['add', '--', 'remote-1.txt'], cloneB);
+  await execGit(['commit', '-m', 'remote advance 1'], cloneB);
+  await execGit(['push'], cloneB);
+
+  const changedFetch = await fetchRepository({
+    worktreePath: cloneA,
+    gitCommonDir: path.join(cloneA, '.git'),
+    detectChanges: true,
+  });
+  assert.equal(changedFetch.updated, true);
+
+  // 快进拉齐 cloneA，使后续测试起点与远端同步
+  await execGit(['pull', '--ff-only'], cloneA);
+
+  // 2) api-router 后台静默 fetch 的缓存保留、冷却、同仓多 Worktree 共享、忙态让路、错误静默与事件唤醒
+  let fakeNow = 10_000;
+  let snapshotQueries = 0;
+  let repoWriteBusy = false;
+  let injectedError = null;
+  let fetchInvocationCount = 0;
+  let inFlightGate = null;
+
+  const eventBus = createEventBus();
+  const watcher = createWatcherPool({
+    existsFn: () => true,
+    watchFn: () => ({ close() {}, on() {} }),
+  });
+  const preferencesStore = createPreferencesStore({ filePath: prefsPath });
+  const router = createApiRouter({
+    eventBus,
+    watcher,
+    preferencesStore,
+    mockFixture: createMockFixtureStore({ eventBus }),
+    defaultWorkspaceUris: [],
+    isStandalone: false,
+    snapshotCacheTtlMs: 30_000,
+    autoFetchCooldownMs: 60_000,
+    autoFetchTimeoutMs: 12_345,
+    nowFn: () => fakeNow,
+    hasPendingRepositoryWriteFn: () => repoWriteBusy,
+    discoverAndBuildSnapshot: async (params) => {
+      snapshotQueries += 1;
+      return discoverAndBuildSnapshotBase(params);
+    },
+    fetchRepositoryFn: async (params) => {
+      fetchInvocationCount += 1;
+      if (inFlightGate) {
+        await inFlightGate.promise;
+      }
+      if (injectedError) {
+        throw injectedError;
+      }
+      return fetchRepository(params);
+    },
+  });
+  t.after(() => {
+    watcher.close();
+    eventBus.dispose();
+  });
+
+  // 非法 background 入参走边界校验返回 400
+  const invalidBackgroundRes = await router.dispatch('/api/remote/fetch', {
+    worktreePath: cloneA,
+    background: 'yes',
+  });
+  assert.equal(invalidBackgroundRes.statusCode, 400);
+  assert.equal(invalidBackgroundRes.body.error.code, ERROR_CODES.INVALID_REQUEST);
+
+  // mock 夹具下 background: true 直接跳过且不递增版本号
+  const mockSnapBefore = await router.dispatch('/api/snapshot', {}, { fixture: 'mock' });
+  const mockBackgroundFetch = await router.dispatch('/api/remote/fetch', {
+    worktreePath: mockSnapBefore.body.data.activeRepo.worktreePath,
+    background: true,
+  }, { fixture: 'mock' });
+  assert.equal(mockBackgroundFetch.statusCode, 200);
+  assert.equal(mockBackgroundFetch.body.data.skipped, 'mock');
+  const mockSnapAfter = await router.dispatch('/api/snapshot', {}, { fixture: 'mock' });
+  assert.equal(mockSnapAfter.body.data.revision, mockSnapBefore.body.data.revision);
+
+  // 先拉取 cloneA 快照并写入短期缓存
+  const snapInit = await router.dispatch('/api/snapshot', {
+    workspaceUris: [toFileUri(cloneA)],
+  });
+  assert.equal(snapInit.statusCode, 200);
+  assert.equal(snapInit.body.data.activeRepo.behind, 0);
+  const initialRevision = snapInit.body.data.revision;
+  const workspaceKeyA = snapInit.body.data.workspaceKey;
+
+  // 写队列正忙时跳过且不记入冷却，空闲后仍可立即执行
+  repoWriteBusy = true;
+  const busySkip = await router.dispatch('/api/remote/fetch', {
+    worktreePath: cloneA,
+    background: true,
+  });
+  assert.equal(busySkip.statusCode, 200);
+  assert.equal(busySkip.body.data.skipped, 'busy');
+  assert.equal(fetchInvocationCount, 0);
+  repoWriteBusy = false;
+
+  // 远端无更新：background fetch 返回 updated: false，不递增 revision，且不破坏首屏短期快照缓存
+  const backgroundNoChange = await router.dispatch('/api/remote/fetch', {
+    worktreePath: cloneA,
+    background: true,
+  });
+  assert.equal(backgroundNoChange.statusCode, 200);
+  assert.deepEqual(backgroundNoChange.body.data, {
+    fetched: true,
+    updated: false,
+    skipped: null,
+    revision: initialRevision,
+  });
+  assert.equal(fetchInvocationCount, 1);
+
+  const cachedSnap = await router.dispatch('/api/snapshot', {
+    workspaceUris: [toFileUri(cloneA)],
+    allowCached: true,
+  });
+  assert.equal(cachedSnap.statusCode, 200);
+  assert.equal(snapshotQueries, 1, '无远端引用更新时短期快照缓存仍可命中');
+
+  // 冷却期内经同仓另一个 Worktree 触发，直接按 gitCommonDir 共享冷却跳过
+  fakeNow += 30_000;
+  const worktreeSnap = await router.dispatch('/api/snapshot', {
+    workspaceUris: [toFileUri(cloneAWorktree)],
+  });
+  assert.equal(worktreeSnap.statusCode, 200);
+  const cooldownSkip = await router.dispatch('/api/remote/fetch', {
+    worktreePath: cloneAWorktree,
+    background: true,
+  });
+  assert.equal(cooldownSkip.statusCode, 200);
+  assert.equal(cooldownSkip.body.data.skipped, 'cooldown');
+  assert.equal(fetchInvocationCount, 1);
+
+  // 超过冷却期且远端有新提交：唤醒挂起长轮询，返回 full 并使快照出现 behind === 1
+  fakeNow += 35_000;
+  fs.writeFileSync(path.join(cloneB, 'remote-2.txt'), 'remote content 2\n');
+  await execGit(['add', '--', 'remote-2.txt'], cloneB);
+  await execGit(['commit', '-m', 'remote advance 2'], cloneB);
+  await execGit(['push'], cloneB);
+
+  const waitPromise = router.dispatch('/api/events/wait', {
+    workspaceKey: workspaceKeyA,
+    sinceRevision: initialRevision,
+    timeoutMs: 5000,
+  });
+  const backgroundWithUpdate = await router.dispatch('/api/remote/fetch', {
+    worktreePath: cloneA,
+    background: true,
+  });
+  assert.equal(backgroundWithUpdate.statusCode, 200);
+  assert.equal(backgroundWithUpdate.body.data.fetched, true);
+  assert.equal(backgroundWithUpdate.body.data.updated, true);
+  assert.ok(backgroundWithUpdate.body.data.revision > initialRevision);
+  assert.equal(fetchInvocationCount, 2);
+
+  const waitRes = await waitPromise;
+  assert.equal(waitRes.body.data.refresh, 'full');
+
+  const snapAfterUpdate = await router.dispatch('/api/snapshot', {
+    workspaceUris: [toFileUri(cloneA)],
+  });
+  assert.equal(snapAfterUpdate.body.data.activeRepo.behind, 1);
+  assert.ok(snapAfterUpdate.body.data.graph.mergeBase);
+
+  // 并发去重：前一个后台 fetch 在途时，第二个立即返回 skipped: 'in_flight'
+  fakeNow += 65_000;
+  let releaseGate;
+  inFlightGate = {
+    promise: new Promise((resolve) => {
+      releaseGate = resolve;
+    }),
+  };
+  const firstInFlight = router.dispatch('/api/remote/fetch', {
+    worktreePath: cloneA,
+    background: true,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const secondInFlight = await router.dispatch('/api/remote/fetch', {
+    worktreePath: cloneA,
+    background: true,
+  });
+  assert.equal(secondInFlight.statusCode, 200);
+  assert.equal(secondInFlight.body.data.skipped, 'in_flight');
+  releaseGate();
+  inFlightGate = null;
+  await firstInFlight;
+  assert.equal(fetchInvocationCount, 3);
+
+  // 手动 fetch（background: false）无视冷却立即执行；失败时后台静默返回 200 并记入冷却
+  const manualDuringCooldown = await router.dispatch('/api/remote/fetch', {
+    worktreePath: cloneA,
+  });
+  assert.equal(manualDuringCooldown.statusCode, 200);
+  assert.equal(fetchInvocationCount, 4);
+
+  fakeNow += 65_000;
+  injectedError = new AppError(ERROR_CODES.AUTH_REQUIRED, 'auth required');
+  const silentError = await router.dispatch('/api/remote/fetch', {
+    worktreePath: cloneA,
+    background: true,
+  });
+  assert.equal(silentError.statusCode, 200);
+  assert.equal(silentError.body.data.fetched, false);
+  assert.equal(silentError.body.data.skipped, 'error');
+  assert.equal(silentError.body.data.errorCode, ERROR_CODES.AUTH_REQUIRED);
+  injectedError = null;
+
+  const afterErrorCooldown = await router.dispatch('/api/remote/fetch', {
+    worktreePath: cloneA,
+    background: true,
+  });
+  assert.equal(afterErrorCooldown.body.data.skipped, 'cooldown');
+
+  // 无远端仓库以 background: true 调用也返回 200 skipped: 'error'
+  await router.dispatch('/api/snapshot', { workspaceUris: [toFileUri(localNoRemote)] });
+  const noRemoteSilent = await router.dispatch('/api/remote/fetch', {
+    worktreePath: localNoRemote,
+    background: true,
+  });
+  assert.equal(noRemoteSilent.statusCode, 200);
+  assert.equal(noRemoteSilent.body.data.skipped, 'error');
+  assert.equal(noRemoteSilent.body.data.errorCode, ERROR_CODES.NO_REMOTE);
 });

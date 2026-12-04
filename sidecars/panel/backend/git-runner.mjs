@@ -209,6 +209,16 @@ export class KeyedSerialQueue {
   }
 
   /**
+   * 检查指定键当前是否有活跃或排队中的任务。
+   *
+   * @param {string} key 队列键
+   * @returns {boolean} 是否正被占用
+   */
+  hasPending(key) {
+    return this.#tails.has(key);
+  }
+
+  /**
    * 将任务排入指定键对应的串行队列。
    *
    * @template T
@@ -277,6 +287,16 @@ export function enqueueWorktreeWrite(worktreePath, task) {
  */
 export function enqueueRepositoryWrite(gitCommonDir, task) {
   return repositoryWriteQueue.enqueue(normalizeQueueKey(gitCommonDir), task);
+}
+
+/**
+ * 检查指定 Repository 的写队列当前是否已有活跃或排队中的任务。
+ *
+ * @param {string} gitCommonDir Repository 公共 .git 目录路径
+ * @returns {boolean} 是否正被写任务占用
+ */
+export function hasPendingRepositoryWrite(gitCommonDir) {
+  return repositoryWriteQueue.hasPending(normalizeQueueKey(gitCommonDir));
 }
 
 /**

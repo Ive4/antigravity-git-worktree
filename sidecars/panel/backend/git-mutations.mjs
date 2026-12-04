@@ -506,42 +506,69 @@ export async function commitChanges(params) {
   return { sha: createdSha };
 }
 
+async function snapshotRemoteRefs(cwd, runReadFn, timeoutMs) {
+  const result = await runReadFn(
+    ['for-each-ref', '--format=%(refname) %(objectname)', 'refs/remotes', 'refs/tags'],
+    {
+      cwd,
+      timeoutMs,
+    },
+  );
+  // 忽略 git fetch 首次自动补齐的远端默认分支符号指针（如 refs/remotes/origin/HEAD 或含斜杠远端），避免远端无实际更新时误触发完整快照
+  return result.stdoutText
+    .split(/\r?\n/)
+    .filter((line) => line && !/^refs\/remotes\/.+\/HEAD\s/.test(line))
+    .join('\n');
+}
+
 /**
- * 执行仓库级远端提取与分支修剪（`git fetch --all --prune`），兼容 bare 仓库。
+ * 在 Repository 级串行写队列内执行远端提取与分支修剪（`git fetch --all --prune`），兼容 bare 仓库。
+ * 指定 `detectChanges` 时会在队列内拉取前后读取并比对远端与标签引用快照，判断是否有实际引用变化。
  *
  * @param {{
  *   worktreePath?: string | null,
  *   gitCommonDir: string,
+ *   detectChanges?: boolean,
  *   runGitNetwork?: typeof runGitNetwork,
+ *   runGitRead?: typeof runGitRead,
  *   queryRemotes?: typeof queryRemotes,
  *   timeoutMs?: number,
  *   lockRetryDelaysMs?: number[],
  *   sleepFn?: (ms: number) => Promise<void>
  * }} params 提取操作参数
- * @returns {Promise<{ remotes: string[] }>} 已提取的远端列表
+ * @returns {Promise<{ remotes: string[], updated: boolean }>} 已提取的远端列表及是否产生引用更新
  */
 export async function fetchRepository(params) {
   const gitCommonDir = resolveCommonDir(params?.worktreePath ?? params?.gitCommonDir, params?.gitCommonDir);
   const cwd = params?.worktreePath ? assertValidWorktreePath(params.worktreePath) : gitCommonDir;
 
   const runNetworkFn = params?.runGitNetwork ?? runGitNetwork;
+  const runReadFn = params?.runGitRead ?? runGitRead;
   const queryRemotesFn = params?.queryRemotes ?? queryRemotes;
   const writeOpts = extractWriteRunnerOptions(params ?? {});
+  const detectChanges = Boolean(params?.detectChanges);
+  const readTimeoutMs = Number.isFinite(params?.timeoutMs) ? Math.min(params.timeoutMs, 10_000) : undefined;
 
   let remotes = [];
+  let updated = !detectChanges;
   await enqueueRepositoryWrite(gitCommonDir, async () => {
-    remotes = await queryRemotesFn(cwd, { timeoutMs: params?.timeoutMs });
+    remotes = await queryRemotesFn(cwd, { timeoutMs: readTimeoutMs });
     if (remotes.length === 0) {
       throw new AppError(ERROR_CODES.NO_REMOTE, '当前仓库未配置任何远端，无法执行提取（Fetch）。');
     }
+    const beforeRefs = detectChanges ? await snapshotRemoteRefs(cwd, runReadFn, readTimeoutMs) : null;
     await runNetworkFn(buildGitArgs('fetch', { flags: ['--all', '--prune'] }), {
       cwd,
       lockMode: 'none',
       ...writeOpts,
     });
+    if (detectChanges) {
+      const afterRefs = await snapshotRemoteRefs(cwd, runReadFn, readTimeoutMs);
+      updated = beforeRefs !== afterRefs;
+    }
   });
 
-  return { remotes };
+  return { remotes, updated };
 }
 
 /**

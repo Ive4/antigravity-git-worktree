@@ -74,6 +74,7 @@ import {
   normalizeWorkspaceUriKey,
   areWorkspaceUriListsEqual,
   createWorkspaceBootstrapController,
+  createAutoFetchController,
 } from '../../sidecars/panel/public/app.js';
 import fs from 'node:fs';
 
@@ -883,6 +884,7 @@ test('api-client: 仓库级请求自动透传非空 workspaceUris，且不污染
   });
 
   await client.pushBranch({ worktreePath: 'D:/repo-a' });
+  await client.fetchRemotes({ worktreePath: 'D:/repo-a', background: true });
   await client.commitChanges({ worktreePath: 'D:/repo-a', message: 'test', autoStageAll: true });
   await client.fetchCommitDetail({ worktreePath: 'D:/repo-a', sha: '1234567' });
   await client.pushBranch({ worktreePath: 'D:/repo-a', workspaceUris: ['file:///D:/explicit'] });
@@ -897,20 +899,24 @@ test('api-client: 仓库级请求自动透传非空 workspaceUris，且不污染
     body: { worktreePath: 'D:/repo-a', workspaceUris: ['file:///D:/repo-a'] },
   });
   assert.deepEqual(captured[1], {
+    url: '/api/remote/fetch',
+    body: { worktreePath: 'D:/repo-a', background: true, workspaceUris: ['file:///D:/repo-a'] },
+  });
+  assert.deepEqual(captured[2], {
     url: '/api/commit',
     body: { worktreePath: 'D:/repo-a', message: 'test', autoStageAll: true, workspaceUris: ['file:///D:/repo-a'] },
   });
-  assert.deepEqual(captured[2], {
+  assert.deepEqual(captured[3], {
     url: '/api/commit/detail',
     body: { worktreePath: 'D:/repo-a', sha: '1234567', workspaceUris: ['file:///D:/repo-a'] },
   });
-  assert.deepEqual(captured[3], {
+  assert.deepEqual(captured[4], {
     url: '/api/remote/push',
     body: { worktreePath: 'D:/repo-a', workspaceUris: ['file:///D:/explicit'] },
   });
-  assert.equal('workspaceUris' in captured[4].body, false);
   assert.equal('workspaceUris' in captured[5].body, false);
   assert.equal('workspaceUris' in captured[6].body, false);
+  assert.equal('workspaceUris' in captured[7].body, false);
 });
 
 test('file-icons: 按 VS Code 图标主题顺序解析：完整文件名 > 最长扩展名 > 默认图标，大小写不敏感', () => {
@@ -1328,4 +1334,69 @@ test('app: createWorkspaceBootstrapController 暂缓过渡性空工作区、去�
   assert.deepEqual(loads3, [[]]);
   assert.equal(clock3.pendingCount(), 0);
   ctrl3.dispose();
+});
+
+test('app: createAutoFetchController 拦截无效状态与同仓并发、静默吞并异常且仅在停留同仓并有更新时通知刷新', async () => {
+  let busy = false;
+  let hidden = false;
+  let disabled = false;
+  let activeRepo = { id: 'repo-a', worktreePath: 'D:/repo-a', remotes: ['origin'] };
+  const calls = [];
+  const updates = [];
+  let deferred = null;
+
+  const controller = createAutoFetchController({
+    fetchRemotes: (params) => {
+      calls.push(params);
+      return new Promise((resolve, reject) => {
+        deferred = { resolve, reject };
+      });
+    },
+    isBusy: () => busy,
+    isHidden: () => hidden,
+    isDisabled: () => disabled,
+    getActiveRepo: () => activeRepo,
+    onRemoteUpdated: (result, repo) => updates.push({ revision: result.revision, repoId: repo.id }),
+  });
+
+  // 1) 无远端、隐藏、忙态与禁用状态一律跳过
+  assert.equal(await controller.trigger(null), null);
+  assert.equal(await controller.trigger({ id: 'no-remote', worktreePath: 'D:/no-remote', remotes: [] }), null);
+  hidden = true;
+  assert.equal(await controller.trigger(activeRepo), null);
+  hidden = false;
+  busy = true;
+  assert.equal(await controller.trigger(activeRepo), null);
+  busy = false;
+  disabled = true;
+  assert.equal(await controller.trigger(activeRepo), null);
+  disabled = false;
+  assert.equal(calls.length, 0);
+
+  // 2) 同仓在途并发去重，返回 updated: true 且仍停留在同仓时通知刷新
+  const firstTrigger = controller.trigger(activeRepo);
+  const duplicateTrigger = controller.trigger(activeRepo);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], { worktreePath: 'D:/repo-a', repoId: 'repo-a', background: true });
+  assert.equal(await duplicateTrigger, null);
+  deferred.resolve({ fetched: true, updated: true, revision: 9 });
+  assert.deepEqual(await firstTrigger, { fetched: true, updated: true, revision: 9 });
+  assert.deepEqual(updates, [{ revision: 9, repoId: 'repo-a' }]);
+
+  // 3) 响应晚到时若已切到其他仓库，不触发更新通知
+  const switchedRepoTrigger = controller.trigger(activeRepo);
+  activeRepo = { id: 'repo-b', worktreePath: 'D:/repo-b', remotes: ['origin'] };
+  deferred.resolve({ fetched: true, updated: true, revision: 10 });
+  await switchedRepoTrigger;
+  assert.equal(updates.length, 1);
+
+  // 4) 网络或鉴权异常静默吞掉并解除在途锁定
+  const failedTrigger = controller.trigger(activeRepo);
+  deferred.reject(new Error('network error'));
+  assert.equal(await failedTrigger, null);
+  const retryTrigger = controller.trigger(activeRepo);
+  assert.equal(calls.length, 4);
+  deferred.resolve({ fetched: true, updated: false, revision: 10 });
+  await retryTrigger;
+  assert.equal(updates.length, 1);
 });
