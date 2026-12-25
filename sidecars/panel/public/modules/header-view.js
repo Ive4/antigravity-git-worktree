@@ -697,7 +697,11 @@ export const createHeaderView = (elements, deps = {}) => {
     subRight.append(fetchBtn, settingsBtn);
     subRow.append(subLeft, subRight);
 
-    headerEl.replaceChildren(topRow, subRow);
+    // 仅替换两行内容，保留挂载在 headerEl 上的持久进度条（.gw-progress）不被移除
+    for (const oldRow of headerEl.querySelectorAll('.gw-header-row')) {
+      oldRow.remove();
+    }
+    headerEl.prepend(topRow, subRow);
     if (ownMenu && menuEl.parentNode !== headerEl.parentNode) {
       headerEl.after(menuEl);
     }
