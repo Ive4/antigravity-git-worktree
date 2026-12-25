@@ -5,9 +5,11 @@
  */
 
 import { formatSyncTitle } from './i18n.js';
+import { createIcon } from './icons.js';
+import { createFileIcon } from './file-icons.js';
 
 // 与 styles.css 中 .gw-file-row 的固定行高一致，虚拟列表按它换算滚动位置
-const FILE_ROW_HEIGHT_PX = 22;
+export const FILE_ROW_HEIGHT_PX = 26;
 // 单个分组不超过这么多行时整表渲染；超过后只渲染可视区附近的行
 const FULL_RENDER_ROW_LIMIT = 500;
 const OVERSCAN_ROWS = 10;
@@ -147,16 +149,19 @@ export const computePrimaryButtonState = ({ activeRepo, changes, pendingOp, t })
   return { ...idle, disabled: true };
 };
 
+/** 兼容 V2 命名的主按钮状态描述导出（与 `computePrimaryButtonState` 等价） */
+export const describePrimaryAction = computePrimaryButtonState;
+
 /**
  * 创建上区「源代码管理」视图控制器，管理草稿输入、智能提交、分组列表与确认弹窗。
  *
  * @param {{
  *   bodyEl: HTMLElement,
- *   sectionTitleEl: HTMLElement
+ *   sectionTitleEl?: HTMLElement
  * }} elements DOM 容器节点集合
  * @param {{
- *   createIcon: (name: string, className?: string) => SVGElement,
- *   createFileIcon: (filePath: string) => HTMLImageElement,
+ *   createIcon?: (docOrName: any, nameOrClass?: string, className?: string) => SVGElement,
+ *   createFileIcon?: (docOrPath: any, filePath?: string) => Element,
  *   createSplitPath: (filePath: string, origPath?: string | null) => HTMLElement,
  *   captureFocus: (container: HTMLElement) => { focusId: string | null, wasFocusVisible: boolean, group?: string, index?: number } | null,
  *   restoreFocus: (container: HTMLElement, savedFocus: { focusId: string | null, wasFocusVisible: boolean, group?: string, index?: number } | null) => void,
@@ -176,7 +181,7 @@ export const computePrimaryButtonState = ({ activeRepo, changes, pendingOp, t })
  * }} 上区视图控制接口（有 DOM 读写与事件监听副作用）
  */
 export const createChangesView = (elements, deps) => {
-  const { bodyEl, sectionTitleEl } = elements;
+  const { bodyEl } = elements;
   const doc = bodyEl.ownerDocument;
   const commitShortcut = /Mac|iPhone|iPad/.test(doc.defaultView.navigator.platform) ? 'Cmd+Enter' : 'Ctrl+Enter';
 
@@ -327,7 +332,7 @@ export const createChangesView = (elements, deps) => {
     btn.title = title;
     btn.setAttribute('aria-label', title);
     if (focusId) btn.dataset.focusId = focusId;
-    btn.append(deps.createIcon(iconName));
+    btn.append(createIcon(doc, iconName));
     btn.addEventListener('click', (event) => {
       event.stopPropagation();
       onClick();
@@ -370,7 +375,7 @@ export const createChangesView = (elements, deps) => {
       const iconWrap = doc.createElement('span');
       iconWrap.className = 'gw-banner-icon';
       iconWrap.setAttribute('aria-hidden', 'true');
-      iconWrap.append(deps.createIcon(item.icon));
+      iconWrap.append(createIcon(doc, item.icon));
 
       const textSpan = doc.createElement('span');
       textSpan.className = 'gw-banner-text';
@@ -400,7 +405,7 @@ export const createChangesView = (elements, deps) => {
 
     const statusMeta = normalizeStatusMeta(file, isConflicted, t);
     rowEl.classList.add(statusMeta.className);
-    rowEl.append(deps.createFileIcon(file.path), deps.createSplitPath(file.path, file.origPath));
+    rowEl.append(createFileIcon(doc, file.path), deps.createSplitPath(file.path, file.origPath));
 
     const rowActions = doc.createElement('div');
     rowActions.className = 'gw-row-actions';
@@ -414,7 +419,27 @@ export const createChangesView = (elements, deps) => {
       }),
     );
 
-    if (groupKey === 'staged') {
+    if (isConflicted || groupKey === 'conflicted') {
+      const resolveBtn = doc.createElement('button');
+      resolveBtn.type = 'button';
+      resolveBtn.className = 'gw-row-text-btn is-resolve';
+      resolveBtn.dataset.testid = 'file-mark-resolved-btn';
+      resolveBtn.dataset.focusId = `file-act:${groupKey}:resolve:${file.path}`;
+      resolveBtn.title = t('conflict.markResolvedTitle');
+      resolveBtn.disabled = Boolean(latestRenderState?.pendingOp);
+      const resolveLabel = doc.createElement('span');
+      resolveLabel.textContent = t('conflict.markResolved');
+      resolveBtn.append(createIcon(doc, 'check'), resolveLabel);
+      resolveBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        void deps.onStage({
+          worktreePath: activeRepo.worktreePath,
+          all: false,
+          paths: [file.path],
+        });
+      });
+      rowActions.append(resolveBtn);
+    } else if (groupKey === 'staged') {
       const unstageBtn = createActionButton({
         iconName: 'remove',
         title: t('action.unstage'),
@@ -597,7 +622,7 @@ export const createChangesView = (elements, deps) => {
     const chevron = doc.createElement('span');
     chevron.className = 'gw-chevron';
     chevron.setAttribute('aria-hidden', 'true');
-    chevron.append(deps.createIcon(isCollapsed ? 'chevronRight' : 'chevronDown'));
+    chevron.append(createIcon(doc, isCollapsed ? 'chevronRight' : 'chevronDown'));
 
     const titleSpan = doc.createElement('span');
     titleSpan.className = 'gw-group-title';
@@ -722,8 +747,6 @@ export const createChangesView = (elements, deps) => {
     latestRenderState = state;
     const { activeRepo, changes, pendingOp, t } = state;
 
-    sectionTitleEl.textContent = t('section.changes');
-
     groupViews = [];
     if (!activeRepo) {
       bannersEl.classList.add('hidden');
@@ -759,10 +782,10 @@ export const createChangesView = (elements, deps) => {
     const countEls = btnState.counts.map(({ value, icon }) => {
       const countEl = doc.createElement('span');
       countEl.className = 'gw-primary-btn-count';
-      countEl.append(String(value), deps.createIcon(icon));
+      countEl.append(String(value), createIcon(doc, icon));
       return countEl;
     });
-    primaryBtnEl.replaceChildren(...(primaryIcon ? [deps.createIcon(primaryIcon)] : []), primaryLabelEl, ...countEls);
+    primaryBtnEl.replaceChildren(...(primaryIcon ? [createIcon(doc, primaryIcon)] : []), primaryLabelEl, ...countEls);
     primaryBtnEl.title = btnState.title;
     primaryBtnEl.disabled = btnState.disabled;
     primaryBtnEl.dataset.actionState = btnState.action;

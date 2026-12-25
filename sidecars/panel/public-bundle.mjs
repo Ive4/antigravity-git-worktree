@@ -16,13 +16,17 @@ export const PANEL_APP_MODULES = Object.freeze([
   'modules/popover.js',
   'modules/markdown.js',
   'modules/api-client.js',
-  'modules/changes-view.js',
-  'modules/graph-view.js',
-  'modules/repos-view.js',
-  'modules/progress-bar.js',
   'modules/icons.js',
   'modules/codicons.js', // TODO(Wave 3): remove after app.js migrates to modules/icons.js
   'modules/file-icons.js',
+  'modules/header-view.js',
+  'modules/conflict-banner.js',
+  'modules/worktrees-view.js',
+  'modules/branches-view.js',
+  'modules/changes-view.js',
+  'modules/graph-view.js',
+  'modules/repos-view.js', // TODO(Wave 3): remove after app.js migrates to V2 views
+  'modules/progress-bar.js',
   'modules/toast.js',
   'app.js',
 ]);

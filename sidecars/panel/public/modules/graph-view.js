@@ -6,6 +6,8 @@
 
 import {
   SWIMLANE_HEIGHT,
+  INCOMING_CHANGES_ID,
+  OUTGOING_CHANGES_ID,
   buildRefColorMap,
   toHistoryItemViewModels,
   computeHistoryItemGraph,
@@ -16,6 +18,8 @@ import {
 import { computeMinOcclusionPopoverStyle } from './popover.js';
 import { renderCommitMarkdown } from './markdown.js';
 import { formatRelativeTime, formatAbsoluteTime } from './i18n.js';
+import { createIcon } from './icons.js';
+import { createFileIcon } from './file-icons.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const GRAPH_HARD_SOFT_LIMIT = 2000;
@@ -116,11 +120,45 @@ const formatFileStatus = (status) => {
 };
 
 /**
- * 创建下区「图表」视图控制器，协调顶栏工具、提交拓扑图、原地文件展开、分页与详情悬浮卡。
+ * 纯函数：判定指定提交在当前仓库状态下是否允许执行 Cherry-pick。
+ * 拦截虚拟传入/传出节点、游离/裸仓/unborn、冲突或进行中操作、当前 HEAD 以及多父合并提交。
+ *
+ * @param {{ sha?: string, parents?: string[] } | null | undefined} commit 目标提交
+ * @param {Record<string, any> | null | undefined} activeRepo 当前仓库状态
+ * @returns {{ allowed: boolean, reasonKey: string | null }} 是否允许及禁用原因词典键（无副作用）
+ */
+export const canCherryPickCommit = (commit, activeRepo) => {
+  if (!commit || !activeRepo) {
+    return { allowed: false, reasonKey: 'cherryPick.disabledUnborn' };
+  }
+  if (commit.sha === INCOMING_CHANGES_ID || commit.sha === OUTGOING_CHANGES_ID) {
+    return { allowed: false, reasonKey: 'cherryPick.disabledHead' };
+  }
+  if (activeRepo.isBare || activeRepo.isDetached) {
+    return { allowed: false, reasonKey: 'cherryPick.disabledDetached' };
+  }
+  if (activeRepo.isUnborn) {
+    return { allowed: false, reasonKey: 'cherryPick.disabledUnborn' };
+  }
+  const conflictedCount = Number(activeRepo.conflictedCount ?? activeRepo.conflicted?.length ?? 0);
+  if (conflictedCount > 0 || Boolean(activeRepo.inProgressOp)) {
+    return { allowed: false, reasonKey: 'cherryPick.disabledConflict' };
+  }
+  if (commit.sha && activeRepo.headOid && commit.sha === activeRepo.headOid) {
+    return { allowed: false, reasonKey: 'cherryPick.disabledHead' };
+  }
+  if (Array.isArray(commit.parents) && commit.parents.length > 1) {
+    return { allowed: false, reasonKey: 'cherryPick.disabledMergeCommit' };
+  }
+  return { allowed: true, reasonKey: null };
+};
+
+/**
+ * 创建下区「图表」视图控制器，协调顶栏工具、提交拓扑图、原地文件展开、分页、Cherry-pick 与详情悬浮卡。
  *
  * @param {{
  *   headerEl: HTMLElement,
- *   sectionTitleEl: HTMLElement,
+ *   sectionTitleEl?: HTMLElement,
  *   toolbarActionsEl: HTMLElement,
  *   searchBarEl: HTMLElement,
  *   bodyEl: HTMLElement,
@@ -128,13 +166,14 @@ const formatFileStatus = (status) => {
  *   popoverEl: HTMLElement
  * }} elements DOM 容器节点集合
  * @param {{
- *   createIcon: (name: string, className?: string) => SVGElement,
- *   createFileIcon: (filePath: string) => HTMLImageElement,
+ *   createIcon?: (docOrName: any, nameOrClass?: string, className?: string) => SVGElement,
+ *   createFileIcon?: (docOrPath: any, filePath?: string) => Element,
  *   createSplitPath: (filePath: string, origPath?: string | null) => HTMLElement,
  *   captureFocus: (container: HTMLElement) => { focusId: string | null, wasFocusVisible: boolean } | null,
  *   restoreFocus: (container: HTMLElement, savedFocus: { focusId: string | null, wasFocusVisible: boolean } | null) => void,
  *   showToast: (message: string, variant?: 'info' | 'success' | 'warning' | 'error', options?: { detail?: string, anchor?: Element | null }) => void,
  *   onOpenFile: (file: Record<string, any>, anchorEl: Element) => void,
+ *   onCherryPick?: (commit: Record<string, any>) => void,
  *   onToggleScope: (nextScope: 'auto' | 'all') => void,
  *   onFetch: (repo: Record<string, any>) => Promise<void>,
  *   onPull: (repo: Record<string, any>) => Promise<void>,
@@ -146,7 +185,7 @@ const formatFileStatus = (status) => {
  *   onLoadCommitStats: (worktreePath: string | null, sha: string, repoId?: string | null) => Promise<{ files: number, insertions: number, deletions: number }>
  * }} deps 外部服务与交互回调
  * @returns {{
- *   render: (state: { activeRepo: Record<string, any> | null, graph: Record<string, any> | null, graphScope: 'auto' | 'all', pendingOp: string | null, loadingMore: boolean, locale: 'zh-CN' | 'en', t: (key: string, params?: Record<string, unknown>) => string }) => void,
+ *   render: (state: { activeRepo: Record<string, any> | null, changes?: Record<string, any> | null, graph: Record<string, any> | null, graphScope: 'auto' | 'all', pendingOp: string | null, loadingMore: boolean, locale: 'zh-CN' | 'en', t: (key: string, params?: Record<string, unknown>) => string }) => void,
  *   clearDetailCache: () => void,
  *   handleWorktreeSwitch: () => void,
  *   closeOverlays: () => void
@@ -198,7 +237,7 @@ export const createGraphView = (elements, deps) => {
   const searchIconEl = doc.createElement('span');
   searchIconEl.className = 'gw-search-icon';
   searchIconEl.setAttribute('aria-hidden', 'true');
-  searchIconEl.append(deps.createIcon('search'));
+  searchIconEl.append(createIcon(doc, 'search'));
 
   const searchInputEl = doc.createElement('input');
   searchInputEl.id = 'graph-search-input';
@@ -211,7 +250,7 @@ export const createGraphView = (elements, deps) => {
   searchClearBtn.type = 'button';
   searchClearBtn.className = 'gw-icon-btn hidden';
   searchClearBtn.dataset.testid = 'graph-search-clear';
-  searchClearBtn.append(deps.createIcon('close'));
+  searchClearBtn.append(createIcon(doc, 'close'));
 
   searchFieldEl.append(searchIconEl, searchInputEl, searchClearBtn);
   searchBarEl.replaceChildren(searchFieldEl);
@@ -240,7 +279,7 @@ export const createGraphView = (elements, deps) => {
       countEl.textContent = String(count);
       badgeEl.append(countEl);
     }
-    badgeEl.append(deps.createIcon(icon, `gw-ref-badge-icon is-${icon}`));
+    badgeEl.append(createIcon(doc, icon, `gw-ref-badge-icon is-${icon}`));
     if (name) {
       const nameEl = doc.createElement('span');
       nameEl.className = 'gw-ref-badge-name';
@@ -257,7 +296,7 @@ export const createGraphView = (elements, deps) => {
     nameEl.className = 'gw-popover-person-name';
     nameEl.textContent = name;
     if (email) nameEl.title = email;
-    lineEl.append(deps.createIcon('account'), ' ', nameEl);
+    lineEl.append(createIcon(doc, 'account'), ' ', nameEl);
     if (suffix) {
       const suffixEl = doc.createElement('em');
       suffixEl.textContent = ` (${suffix})`;
@@ -290,8 +329,8 @@ export const createGraphView = (elements, deps) => {
     return statsEl;
   };
 
-  // 卡片分区与 VS Code Git 扩展的提交悬浮卡一致：作者与提交说明、改动统计、引用、SHA 操作
-  const buildPopoverSections = (viewModel, { t, locale }) => {
+  // 卡片分区与 VS Code Git 扩展的提交悬浮卡一致：作者与提交说明、改动统计、引用、SHA 与 Cherry-pick 操作
+  const buildPopoverSections = (viewModel, { t, locale, activeRepo, pendingOp }) => {
     const { commit } = viewModel;
     const detail = detailStore.details.get(commit.sha);
     const stats = detailStore.stats.get(commit.sha);
@@ -300,7 +339,7 @@ export const createGraphView = (elements, deps) => {
     const authorEl = createPopoverPerson(commit.authorName || '', commit.authorEmail);
     const absTime = formatAbsoluteTime(commit.timestamp, locale);
     if (absTime) {
-      authorEl.append(', ', deps.createIcon('history'), ` ${formatRelativeTime(commit.timestamp, locale)} (${absTime})`);
+      authorEl.append(', ', createIcon(doc, 'history'), ` ${formatRelativeTime(commit.timestamp, locale)} (${absTime})`);
     }
     const contentChildren = [authorEl];
     for (const coAuthor of detail?.coAuthors ?? []) {
@@ -328,7 +367,7 @@ export const createGraphView = (elements, deps) => {
         refEl.title = ref.name;
         const refNameEl = doc.createElement('span');
         refNameEl.textContent = ref.name;
-        refEl.append(deps.createIcon(ref.icon), refNameEl);
+        refEl.append(createIcon(doc, ref.icon), refNameEl);
         return refEl;
       });
       sections.push(createPopoverSection('gw-popover-refs', refEls));
@@ -344,7 +383,7 @@ export const createGraphView = (elements, deps) => {
     copyBtn.dataset.testid = 'popover-copy-sha-btn';
     copyBtn.title = t('popover.copySha');
     copyBtn.setAttribute('aria-label', t('popover.copySha'));
-    copyBtn.append(deps.createIcon('copy'));
+    copyBtn.append(createIcon(doc, 'copy'));
     copyBtn.addEventListener('click', () => {
       void copyTextWithFallback(commit.sha).then((copied) => {
         if (copied) {
@@ -352,7 +391,31 @@ export const createGraphView = (elements, deps) => {
         }
       });
     });
-    sections.push(createPopoverSection('gw-popover-footer', [deps.createIcon('gitCommit'), shaSpan, copyBtn]));
+    const effectiveRepo = activeRepo && latestRenderState?.changes
+      ? {
+        ...activeRepo,
+        conflictedCount: Math.max(
+          Number(activeRepo.conflictedCount ?? 0),
+          Number(latestRenderState.changes?.conflicted?.length ?? 0),
+        ),
+      }
+      : activeRepo;
+    const cpState = canCherryPickCommit(commit, effectiveRepo);
+    const cherryPickBtn = doc.createElement('button');
+    cherryPickBtn.type = 'button';
+    cherryPickBtn.className = 'gw-popover-action-btn';
+    cherryPickBtn.dataset.testid = 'popover-cherry-pick-btn';
+    cherryPickBtn.disabled = !cpState.allowed || Boolean(pendingOp);
+    cherryPickBtn.title = cpState.allowed ? t('cherryPick.actionDetail') : t(cpState.reasonKey);
+    const cherryPickLabel = doc.createElement('span');
+    cherryPickLabel.textContent = t('cherryPick.action');
+    cherryPickBtn.append(createIcon(doc, 'cherryPick'), cherryPickLabel);
+    cherryPickBtn.addEventListener('click', () => {
+      if (!cpState.allowed || Boolean(pendingOp)) return;
+      deps.onCherryPick?.(commit);
+    });
+
+    sections.push(createPopoverSection('gw-popover-footer', [createIcon(doc, 'gitCommit'), shaSpan, copyBtn, cherryPickBtn]));
     return sections;
   };
 
@@ -411,7 +474,7 @@ export const createGraphView = (elements, deps) => {
     closeBtn.dataset.testid = 'popover-close-btn';
     closeBtn.title = t('popover.close');
     closeBtn.setAttribute('aria-label', t('popover.close'));
-    closeBtn.append(deps.createIcon('close'));
+    closeBtn.append(createIcon(doc, 'close'));
     closeBtn.addEventListener('click', () => closePopover());
     return closeBtn;
   };
@@ -432,6 +495,12 @@ export const createGraphView = (elements, deps) => {
       detailStore.details.has(sha),
       detailStore.loadingDetails.has(sha),
       detailStore.stats.has(sha),
+      Boolean(latestRenderState.pendingOp),
+      latestRenderState.activeRepo?.headOid ?? null,
+      latestRenderState.activeRepo?.inProgressOp?.type ?? null,
+      latestRenderState.changes?.conflicted?.length ?? latestRenderState.activeRepo?.conflictedCount ?? 0,
+      Boolean(latestRenderState.activeRepo?.isDetached),
+      Boolean(latestRenderState.activeRepo?.isUnborn),
     ]);
     if (contentKey !== renderedPopoverKey) {
       renderedPopoverKey = contentKey;
@@ -727,7 +796,7 @@ export const createGraphView = (elements, deps) => {
     const scopeTextEl = doc.createElement('span');
     scopeTextEl.className = 'gw-scope-name';
     scopeTextEl.textContent = graphScope === 'all' ? t('graph.scopeAll') : t('graph.scopeAuto');
-    scopeBtn.append(deps.createIcon('gitBranch'), scopeTextEl);
+    scopeBtn.append(createIcon(doc, 'gitBranch'), scopeTextEl);
     scopeBtn.addEventListener('click', () => {
       deps.onToggleScope(graphScope === 'all' ? 'auto' : 'all');
     });
@@ -742,7 +811,7 @@ export const createGraphView = (elements, deps) => {
       btn.title = title;
       btn.setAttribute('aria-label', title);
       btn.disabled = disabled;
-      btn.append(deps.createIcon(icon));
+      btn.append(createIcon(doc, icon));
       btn.addEventListener('click', onClick);
       return btn;
     };
@@ -899,7 +968,7 @@ export const createGraphView = (elements, deps) => {
       fileBtn.append(
         renderGraphSvg(placeholder, 'gw-graph-placeholder'),
         indentEl,
-        deps.createFileIcon(file.path),
+        createFileIcon(doc, file.path),
         deps.createSplitPath(file.path, file.origPath),
         badge,
       );
@@ -915,7 +984,7 @@ export const createGraphView = (elements, deps) => {
     return { subject: viewModel.commit.subject || '', author: viewModel.commit.authorName || '' };
   };
 
-  const renderCommitRow = (viewModel, activeRepo, t) => {
+  const renderCommitRow = (viewModel, activeRepo, t, { pendingOp = null, changes = null } = {}) => {
     const { commit } = viewModel;
     const isExpanded = expandedCommits.has(commit.sha);
     const isCurrent = viewModel.kind === 'HEAD';
@@ -968,8 +1037,36 @@ export const createGraphView = (elements, deps) => {
       void toggleCommitExpand(commit.sha);
     });
 
-    // 虚拟行没有提交详情，同 VS Code 不提供悬浮卡
+    // 虚拟行没有提交详情与 Cherry-pick，同 VS Code 不提供悬浮卡
     if (isChangesNode(viewModel)) return rowEl;
+
+    const actionsWrap = doc.createElement('div');
+    actionsWrap.className = 'gw-commit-row-actions';
+
+    const effectiveRepo = activeRepo && changes
+      ? {
+        ...activeRepo,
+        conflictedCount: Math.max(
+          Number(activeRepo.conflictedCount ?? 0),
+          Number(changes?.conflicted?.length ?? 0),
+        ),
+      }
+      : activeRepo;
+    const cpState = canCherryPickCommit(commit, effectiveRepo);
+    const cherryPickBtn = doc.createElement('button');
+    cherryPickBtn.type = 'button';
+    cherryPickBtn.className = 'gw-icon-btn gw-commit-cherry-pick-btn';
+    cherryPickBtn.dataset.testid = 'commit-cherry-pick-btn';
+    cherryPickBtn.dataset.focusId = `commit-cherry-pick:${commit.sha}`;
+    cherryPickBtn.disabled = !cpState.allowed || Boolean(pendingOp);
+    cherryPickBtn.title = cpState.allowed ? t('cherryPick.actionDetail') : t(cpState.reasonKey);
+    cherryPickBtn.setAttribute('aria-label', cherryPickBtn.title);
+    cherryPickBtn.append(createIcon(doc, 'cherryPick'));
+    cherryPickBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (!cpState.allowed || Boolean(pendingOp)) return;
+      deps.onCherryPick?.(commit);
+    });
 
     const detailBtn = doc.createElement('button');
     detailBtn.type = 'button';
@@ -979,12 +1076,14 @@ export const createGraphView = (elements, deps) => {
     detailBtn.dataset.focusId = `commit-detail:${commit.sha}`;
     detailBtn.title = t('graph.openDetailCard');
     detailBtn.setAttribute('aria-label', t('graph.openDetailCard'));
-    detailBtn.append(deps.createIcon('info'));
+    detailBtn.append(createIcon(doc, 'info'));
     detailBtn.addEventListener('click', (event) => {
       event.stopPropagation();
       togglePopover(commit.sha);
     });
-    rowEl.append(detailBtn);
+
+    actionsWrap.append(cherryPickBtn, detailBtn);
+    rowEl.append(actionsWrap);
     return rowEl;
   };
 
@@ -1011,7 +1110,7 @@ export const createGraphView = (elements, deps) => {
     loadMoreBtn.disabled = Boolean(loadingMore);
     const labelEl = doc.createElement('span');
     labelEl.textContent = loadingMore ? t('graph.loadingMore') : t('graph.loadMore');
-    loadMoreBtn.append(deps.createIcon('foldDown'), labelEl);
+    loadMoreBtn.append(createIcon(doc, 'foldDown'), labelEl);
     loadMoreBtn.addEventListener('click', () => {
       void deps.onLoadMore().then((loaded) => {
         if (loaded) failedAutoLoadKey = null;
@@ -1089,7 +1188,7 @@ export const createGraphView = (elements, deps) => {
     listEl.setAttribute('role', 'list');
 
     for (const viewModel of viewModels) {
-      listEl.append(renderCommitRow(viewModel, activeRepo, t));
+      listEl.append(renderCommitRow(viewModel, activeRepo, t, { pendingOp: state.pendingOp, changes: state.changes }));
       if (expandedCommits.has(viewModel.commit.sha)) {
         listEl.append(renderCommitFiles(viewModel, t));
       }
@@ -1115,7 +1214,7 @@ export const createGraphView = (elements, deps) => {
     latestRenderState = state;
     const { t } = state;
 
-    sectionTitleEl.textContent = t('section.graph');
+    if (sectionTitleEl) sectionTitleEl.textContent = t('section.graph');
     searchInputEl.placeholder = t('graph.search.placeholder');
     searchInputEl.setAttribute('aria-label', t('graph.search.inputAria'));
     searchClearBtn.title = t('graph.search.clear');

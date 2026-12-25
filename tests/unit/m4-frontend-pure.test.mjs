@@ -53,7 +53,12 @@ import {
   formatAbsoluteTime,
   formatSyncTitle,
 } from '../../sidecars/panel/public/modules/i18n.js';
-import { computePrimaryButtonState } from '../../sidecars/panel/public/modules/changes-view.js';
+import {
+  computePrimaryButtonState,
+  describePrimaryAction,
+  FILE_ROW_HEIGHT_PX,
+} from '../../sidecars/panel/public/modules/changes-view.js';
+import { canCherryPickCommit } from '../../sidecars/panel/public/modules/graph-view.js';
 import { describeRepoStatus } from '../../sidecars/panel/public/modules/repos-view.js';
 
 import { FILE_CATEGORIES, resolveFileCategory } from '../../sidecars/panel/public/modules/file-icons.js';
@@ -770,6 +775,31 @@ test('changes-view: 工作区干净时按 VS Code 顺序显示发布分支、同
     'commit',
     '有改动时提交优先于同步',
   );
+  assert.equal(FILE_ROW_HEIGHT_PX, 26, 'V2 列表行高常量必须为 26px');
+  assert.equal(describePrimaryAction, computePrimaryButtonState, 'describePrimaryAction 兼容导出须指向主按钮计算函数');
+});
+
+test('graph-view: canCherryPickCommit 正确拦截 HEAD、合并提交、虚拟行与特殊仓库状态', () => {
+  const normalRepo = {
+    isBare: false,
+    isDetached: false,
+    isUnborn: false,
+    headOid: 'head1111',
+    conflictedCount: 0,
+    inProgressOp: null,
+  };
+  const normalCommit = { sha: 'feat2222', parents: ['base0000'] };
+
+  assert.deepEqual(canCherryPickCommit(normalCommit, normalRepo), { allowed: true, reasonKey: null });
+  assert.deepEqual(canCherryPickCommit({ sha: 'head1111', parents: ['base0000'] }, normalRepo), { allowed: false, reasonKey: 'cherryPick.disabledHead' });
+  assert.deepEqual(canCherryPickCommit({ sha: 'merge333', parents: ['p1', 'p2'] }, normalRepo), { allowed: false, reasonKey: 'cherryPick.disabledMergeCommit' });
+  assert.deepEqual(canCherryPickCommit({ sha: INCOMING_CHANGES_ID, parents: ['base0000'] }, normalRepo), { allowed: false, reasonKey: 'cherryPick.disabledHead' });
+  assert.deepEqual(canCherryPickCommit({ sha: OUTGOING_CHANGES_ID, parents: ['head1111'] }, normalRepo), { allowed: false, reasonKey: 'cherryPick.disabledHead' });
+  assert.deepEqual(canCherryPickCommit(normalCommit, { ...normalRepo, isDetached: true }), { allowed: false, reasonKey: 'cherryPick.disabledDetached' });
+  assert.deepEqual(canCherryPickCommit(normalCommit, { ...normalRepo, isBare: true }), { allowed: false, reasonKey: 'cherryPick.disabledDetached' });
+  assert.deepEqual(canCherryPickCommit(normalCommit, { ...normalRepo, isUnborn: true }), { allowed: false, reasonKey: 'cherryPick.disabledUnborn' });
+  assert.deepEqual(canCherryPickCommit(normalCommit, { ...normalRepo, conflictedCount: 1 }), { allowed: false, reasonKey: 'cherryPick.disabledConflict' });
+  assert.deepEqual(canCherryPickCommit(normalCommit, { ...normalRepo, inProgressOp: { type: 'rebase' } }), { allowed: false, reasonKey: 'cherryPick.disabledConflict' });
 });
 
 test('repos-view: 存储库行按 VS Code 状态栏规则显示分支与同步状态，同步状态只在当前仓库那一行显示', () => {

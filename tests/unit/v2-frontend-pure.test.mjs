@@ -24,6 +24,7 @@ import {
 } from '../../sidecars/panel/public/modules/theme.js';
 import {
   MESSAGES,
+  createTranslator,
   translateApiError,
 } from '../../sidecars/panel/public/modules/i18n.js';
 import { createApiClient } from '../../sidecars/panel/public/modules/api-client.js';
@@ -37,6 +38,16 @@ import {
   computeHistoryItemGraph,
   computeCommitFilesPlaceholder,
 } from '../../sidecars/panel/public/modules/graph-layout.js';
+import { describeHeaderState } from '../../sidecars/panel/public/modules/header-view.js';
+import { describeConflictBanner } from '../../sidecars/panel/public/modules/conflict-banner.js';
+import {
+  describeWorktreeSummaryBar,
+  describeWorktreeRow,
+} from '../../sidecars/panel/public/modules/worktrees-view.js';
+import {
+  filterBranches,
+  resolveRemoteCheckoutAction,
+} from '../../sidecars/panel/public/modules/branches-view.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ALLOWED_SVG_TAGS = new Set(['path', 'circle', 'rect', 'line', 'polyline', 'polygon']);
@@ -447,8 +458,395 @@ test('graph-layout: 26px swimlane height keeps midpoint 13 and continuous geomet
   assert.ok(placeholder.shapes.every((s) => s.d.endsWith('V 26')));
 });
 
-test('public-bundle: registers icons.js, removes file-icon-map.js, and compiles cleanly as classic script', () => {
-  assert.ok(PANEL_APP_MODULES.includes('modules/icons.js'));
+test('header-view: describeHeaderState handles repo modes, role badges, sync chips, update disabling, publish, and fetch label', () => {
+  const t = createTranslator('zh-CN');
+  const nowMs = 1_800_000_000_000;
+  const twoMinAgoMs = nowMs - 120_000;
+  const baseRepo = {
+    id: 'repo-a',
+    name: 'my-app',
+    worktreePath: '/repo/main',
+    conversationWorktreePath: '/repo/main',
+    isMainWorktree: true,
+    isBare: false,
+    isDetached: false,
+    isUnborn: false,
+    branch: 'main',
+    headOid: '0123456789abcdef',
+    upstream: 'origin/main',
+    remotes: ['origin'],
+    ahead: 2,
+    behind: 3,
+    inProgressOp: null,
+    lastFetchedAt: twoMinAgoMs,
+  };
+
+  // Single repo, main + conversation worktree
+  const single = describeHeaderState({
+    repositories: [baseRepo],
+    activeRepo: baseRepo,
+    selectedWorktreePath: null,
+    preferences: { defaultUpdateStrategy: 'rebase', autoStashOnUpdate: false, autoFetchIntervalSec: 300, locale: 'zh-CN' },
+    isFetching: false,
+    isSyncing: false,
+    pendingOp: null,
+    nowMs,
+    t,
+  });
+  assert.equal(single.repoMode, 'single');
+  assert.equal(single.showReturnToConversation, false);
+  assert.equal(single.roleBadge.kind, 'main-conversation');
+  assert.equal(single.behindChip.count, 3);
+  assert.equal(single.behindChip.disabled, false);
+  assert.equal(single.aheadChip.count, 2);
+  assert.equal(single.aheadChip.disabled, false);
+  assert.equal(single.updateButton.disabled, false);
+  assert.equal(single.updateButton.strategy, 'rebase');
+  assert.equal(single.updateButton.autoStash, false);
+  assert.equal(single.lastFetchedLabel, '2 分钟前');
+  assert.equal(single.showPublish, false);
+  assert.equal(single.autoFetchIntervalSec, 300);
+
+  // Multi repo + inspecting another worktree + Unix seconds timestamp
+  const inspecting = describeHeaderState({
+    repositories: [baseRepo, { id: 'repo-b', name: 'other' }],
+    activeRepo: { ...baseRepo, worktreePath: '/repo/wt-feat', isMainWorktree: false, lastFetchedAt: Math.floor(twoMinAgoMs / 1000) },
+    selectedWorktreePath: '/repo/wt-feat',
+    preferences: {},
+    isFetching: true,
+    isSyncing: false,
+    pendingOp: null,
+    nowMs,
+    t,
+  });
+  assert.equal(inspecting.repoMode, 'multi');
+  assert.equal(inspecting.roleBadge.kind, 'inspecting');
+  assert.equal(inspecting.showReturnToConversation, true);
+  assert.equal(inspecting.isFetching, true);
+  assert.equal(inspecting.lastFetchedLabel, '2 分钟前');
+  assert.equal(inspecting.updateButton.strategy, 'merge');
+  assert.equal(inspecting.updateButton.autoStash, true);
+
+  // Non-main conversation worktree (not inspecting)
+  const convWt = describeHeaderState({
+    repositories: [baseRepo],
+    activeRepo: { ...baseRepo, worktreePath: '/repo/wt-chat', conversationWorktreePath: '/repo/wt-chat', isMainWorktree: false, lastFetchedAt: null },
+    selectedWorktreePath: null,
+    preferences: {},
+    nowMs,
+    t,
+  });
+  assert.equal(convWt.roleBadge.kind, 'conversation');
+  assert.equal(convWt.showReturnToConversation, false);
+  assert.equal(convWt.lastFetchedLabel, t('header.lastFetchedNever'));
+
+  // No upstream with remotes -> showPublish: true, update disabled
+  const noUpstream = describeHeaderState({
+    repositories: [baseRepo],
+    activeRepo: { ...baseRepo, upstream: null, ahead: 0, behind: 0 },
+    preferences: {},
+    nowMs,
+    t,
+  });
+  assert.equal(noUpstream.showPublish, true);
+  assert.equal(noUpstream.publishDisabled, false);
+  assert.equal(noUpstream.updateButton.disabled, true);
+  assert.equal(noUpstream.behindChip, null);
+  assert.equal(noUpstream.aheadChip, null);
+
+  // Conflict disables update, chips, and publish
+  const conflicted = describeHeaderState({
+    repositories: [baseRepo],
+    activeRepo: { ...baseRepo, inProgressOp: { type: 'merge' } },
+    changes: { conflicted: [{ path: 'a.txt' }] },
+    preferences: {},
+    nowMs,
+    t,
+  });
+  assert.equal(conflicted.updateButton.disabled, true);
+  assert.equal(conflicted.updateButton.title, t('header.updateDisabledConflict'));
+  assert.equal(conflicted.behindChip.disabled, true);
+  assert.equal(conflicted.aheadChip.disabled, true);
+
+  // Detached and unborn
+  const detached = describeHeaderState({
+    repositories: [baseRepo],
+    activeRepo: { ...baseRepo, isDetached: true, branch: null },
+    preferences: {},
+    nowMs,
+    t,
+  });
+  assert.equal(detached.branchLabel, '01234567');
+  assert.equal(detached.branchIsDetached, true);
+  assert.equal(detached.updateButton.disabled, true);
+  assert.equal(detached.updateButton.title, t('header.updateDisabledDetached'));
+
+  const unborn = describeHeaderState({
+    repositories: [baseRepo],
+    activeRepo: { ...baseRepo, isUnborn: true, upstream: null },
+    preferences: {},
+    nowMs,
+    t,
+  });
+  assert.equal(unborn.updateButton.disabled, true);
+  assert.equal(unborn.updateButton.title, t('header.updateDisabledUnborn'));
+  assert.equal(unborn.showPublish, false);
+
+  // None
+  const none = describeHeaderState({ repositories: [], activeRepo: null, preferences: {}, nowMs, t });
+  assert.equal(none.repoMode, 'none');
+  assert.equal(none.roleBadge, null);
+  assert.equal(none.updateButton.disabled, true);
+});
+
+test('conflict-banner: describeConflictBanner covers merge, cherry-pick, rebase, stash-pop, stash-only, and clean states', () => {
+  const t = createTranslator('zh-CN');
+
+  const mergeConflict = describeConflictBanner({
+    conflictedCount: 2,
+    inProgressOp: { type: 'merge' },
+    hasAutoStash: true,
+    t,
+  });
+  assert.equal(mergeConflict.visible, true);
+  assert.equal(mergeConflict.variant, 'conflict');
+  assert.equal(mergeConflict.showAiResolve, true);
+  assert.equal(mergeConflict.showContinue, true);
+  assert.equal(mergeConflict.continueEnabled, false);
+  assert.equal(mergeConflict.showAbort, true);
+  assert.equal(mergeConflict.showDismiss, false);
+  assert.ok(mergeConflict.message.includes('2'));
+  assert.ok(mergeConflict.subMessage.includes('Stash'));
+
+  for (const opType of ['merge', 'cherry-pick', 'rebase']) {
+    const resolved = describeConflictBanner({
+      conflictedCount: 0,
+      inProgressOp: { type: opType },
+      hasAutoStash: false,
+      t,
+    });
+    assert.equal(resolved.visible, true);
+    assert.equal(resolved.variant, 'resolved');
+    assert.equal(resolved.showAiResolve, false);
+    assert.equal(resolved.showContinue, true);
+    assert.equal(resolved.continueEnabled, true);
+    assert.equal(resolved.showAbort, true);
+    assert.equal(resolved.showDismiss, false);
+  }
+
+  const stashPopConflict = describeConflictBanner({
+    conflictedCount: 1,
+    inProgressOp: { type: 'stash-pop' },
+    hasAutoStash: true,
+    t,
+  });
+  assert.equal(stashPopConflict.visible, true);
+  assert.equal(stashPopConflict.variant, 'conflict');
+  assert.equal(stashPopConflict.showAiResolve, true);
+  assert.equal(stashPopConflict.showContinue, false);
+  assert.equal(stashPopConflict.continueEnabled, false);
+  assert.equal(stashPopConflict.showAbort, false);
+  assert.equal(stashPopConflict.showDismiss, false);
+
+  const stashPopResolved = describeConflictBanner({
+    conflictedCount: 0,
+    inProgressOp: { type: 'stash-pop' },
+    hasAutoStash: true,
+    t,
+  });
+  assert.equal(stashPopResolved.visible, true);
+  assert.equal(stashPopResolved.variant, 'stash');
+  assert.equal(stashPopResolved.showAiResolve, false);
+  assert.equal(stashPopResolved.showContinue, false);
+  assert.equal(stashPopResolved.showAbort, false);
+  assert.equal(stashPopResolved.showDismiss, true);
+
+  const stashOnly = describeConflictBanner({
+    conflictedCount: 0,
+    inProgressOp: null,
+    hasAutoStash: true,
+    t,
+  });
+  assert.equal(stashOnly.visible, true);
+  assert.equal(stashOnly.variant, 'stash');
+  assert.equal(stashOnly.showAiResolve, false);
+  assert.equal(stashOnly.showContinue, false);
+  assert.equal(stashOnly.showAbort, false);
+  assert.equal(stashOnly.showDismiss, true);
+
+  const clean = describeConflictBanner({
+    conflictedCount: 0,
+    inProgressOp: null,
+    hasAutoStash: false,
+    t,
+  });
+  assert.equal(clean.visible, false);
+  assert.equal(clean.showAiResolve, false);
+  assert.equal(clean.showContinue, false);
+  assert.equal(clean.showAbort, false);
+  assert.equal(clean.showDismiss, false);
+});
+
+test('worktrees-view: describeWorktreeSummaryBar and describeWorktreeRow handle all 8 statuses and dirty unmerged supplement', () => {
+  const t = createTranslator('zh-CN');
+
+  const mainWt = {
+    path: '/repo/main', name: 'main', branch: 'main', headOid: '11111111aaaa',
+    isMain: true, isConversation: true, isSelected: true, isLocked: false, prunable: false,
+    dirtyCount: 0, conflictedCount: 0, inProgressOp: null,
+    upstream: 'origin/main', ahead: 0, behind: 0, unmergedCommits: 0, isMergedIntoBase: true,
+    status: 'main', canRemove: false,
+  };
+  assert.equal(describeWorktreeSummaryBar([mainWt], t).visible, false);
+  assert.equal(describeWorktreeSummaryBar([], t).visible, false);
+
+  const dirtyUnmergedWt = {
+    path: '/repo/wt-auth', name: 'wt-auth', branch: 'feat/auth', headOid: '22222222bbbb',
+    isMain: false, isConversation: false, isSelected: false, isLocked: false, prunable: false,
+    dirtyCount: 2, conflictedCount: 0, inProgressOp: null,
+    upstream: 'origin/feat/auth', ahead: 1, behind: 2, unmergedCommits: 3, isMergedIntoBase: false,
+    status: 'active_dirty', canRemove: false,
+  };
+  const cleanableWt = {
+    path: '/repo/wt-gap', name: 'wt-gap', branch: 'fix/gap', headOid: '33333333cccc',
+    isMain: false, isConversation: false, isSelected: false, isLocked: false, prunable: false,
+    dirtyCount: 0, conflictedCount: 0, inProgressOp: null,
+    upstream: 'origin/fix/gap', ahead: 0, behind: 0, unmergedCommits: 0, isMergedIntoBase: true,
+    status: 'safe_to_clean', canRemove: true,
+  };
+  const prunableWt = {
+    path: '/repo/wt-gone', name: 'wt-gone', branch: 'chore/old', headOid: '44444444dddd',
+    isMain: false, isConversation: false, isSelected: false, isLocked: false, prunable: true,
+    dirtyCount: 0, conflictedCount: 0, inProgressOp: null,
+    upstream: null, ahead: 0, behind: 0, unmergedCommits: null, isMergedIntoBase: null,
+    status: 'prunable', canRemove: false,
+  };
+
+  const summary = describeWorktreeSummaryBar([mainWt, dirtyUnmergedWt, cleanableWt, prunableWt], t);
+  assert.equal(summary.visible, true);
+  assert.equal(summary.total, 4);
+  assert.equal(summary.unmergedCount, 1);
+  assert.equal(summary.cleanableCount, 1);
+  assert.equal(summary.prunableCount, 1);
+  assert.ok(summary.summaryText.includes('Worktrees (4)'));
+  assert.ok(summary.summaryText.includes('1 待合并'));
+  assert.ok(summary.summaryText.includes('1 可清理'));
+  assert.ok(summary.summaryText.includes('1 已失效'));
+
+  // active_dirty with unmergedCommits: 3 shows primary active_dirty pill AND +3 supplement + merge button
+  const dirtyRow = describeWorktreeRow(dirtyUnmergedWt, t);
+  assert.equal(dirtyRow.statusPill.status, 'active_dirty');
+  assert.equal(dirtyRow.unmergedSupplement, '+3 待合并');
+  assert.equal(dirtyRow.showMergeBtn, true);
+  assert.equal(dirtyRow.showCleanBtn, false);
+  assert.equal(dirtyRow.upstreamLabel, '↓2 ↑1');
+  assert.equal(dirtyRow.disabledRemoveReason, t('worktrees.cannotRemoveDirty'));
+
+  // Selected or detached worktree hides merge button
+  assert.equal(describeWorktreeRow({ ...dirtyUnmergedWt, isSelected: true }, t).showMergeBtn, false);
+  const detachedRow = describeWorktreeRow({ ...dirtyUnmergedWt, branch: null, isDetached: true }, t);
+  assert.equal(detachedRow.showMergeBtn, false);
+  assert.equal(detachedRow.displayName, '22222222');
+
+  // safe_to_clean
+  const cleanRow = describeWorktreeRow(cleanableWt, t);
+  assert.equal(cleanRow.statusPill.status, 'safe_to_clean');
+  assert.equal(cleanRow.showCleanBtn, true);
+  assert.equal(cleanRow.disabledRemoveReason, null);
+  assert.equal(cleanRow.unmergedSupplement, null);
+
+  // Check remaining statuses & disabledRemoveReason
+  assert.equal(describeWorktreeRow(mainWt, t).disabledRemoveReason, t('worktrees.cannotRemoveMain'));
+  assert.equal(describeWorktreeRow(prunableWt, t).statusPill.status, 'prunable');
+  assert.equal(describeWorktreeRow(prunableWt, t).disabledRemoveReason, t('worktrees.cannotRemovePrunable'));
+  assert.equal(describeWorktreeRow({ ...cleanableWt, canRemove: false, status: 'conflicted', conflictedCount: 1 }, t).statusPill.status, 'conflicted');
+  assert.equal(describeWorktreeRow({ ...cleanableWt, canRemove: false, status: 'unmerged', unmergedCommits: 2, isMergedIntoBase: false }, t).statusPill.status, 'unmerged');
+  assert.equal(describeWorktreeRow({ ...cleanableWt, canRemove: false, status: 'unmerged', unmergedCommits: 2, isMergedIntoBase: false }, t).unmergedSupplement, null);
+  assert.equal(describeWorktreeRow({ ...cleanableWt, canRemove: false, status: 'unpushed', ahead: 4 }, t).statusPill.status, 'unpushed');
+  assert.equal(describeWorktreeRow({ ...cleanableWt, canRemove: false, status: 'unpushed', ahead: 4 }, t).disabledRemoveReason, t('worktrees.cannotRemoveUnpushed'));
+  assert.equal(describeWorktreeRow({ ...cleanableWt, canRemove: false, status: 'clean_active', isConversation: true }, t).disabledRemoveReason, t('worktrees.cannotRemoveConversation'));
+  assert.equal(describeWorktreeRow({ ...cleanableWt, canRemove: false, status: 'clean_active', isLocked: true }, t).disabledRemoveReason, t('worktrees.cannotRemoveLocked'));
+  assert.equal(describeWorktreeRow({ ...cleanableWt, canRemove: false, status: 'clean_active', unmergedCommits: null, isMergedIntoBase: null }, t).disabledRemoveReason, t('worktrees.cannotRemoveNoBase'));
+});
+
+test('branches-view: filterBranches and resolveRemoteCheckoutAction cover slash branches and all 4 action kinds', () => {
+  const data = {
+    local: [
+      { name: 'main', upstream: 'origin/main', isCurrent: true, checkedOutWorktreePath: '/repo/main' },
+      { name: 'V1', upstream: 'origin/V1', isCurrent: false, checkedOutWorktreePath: null },
+      { name: 'feat/occupied', upstream: 'origin/feat/occupied', isCurrent: false, checkedOutWorktreePath: '/repo/wt-occ' },
+      { name: 'release/2.0', upstream: 'other/release/2.0', isCurrent: false, checkedOutWorktreePath: null },
+    ],
+    remote: [
+      { name: 'origin/feature/v1-auth', remote: 'origin', shortName: 'feature/v1-auth' },
+      { name: 'origin/V1', remote: 'origin', shortName: 'V1' },
+      { name: 'origin/feat/occupied', remote: 'origin', shortName: 'feat/occupied' },
+      { name: 'upstream/release/2.0', remote: 'upstream', shortName: 'release/2.0' },
+    ],
+  };
+
+  // Case-insensitive filtering
+  const empty = filterBranches(data, '   ');
+  assert.equal(empty.matchedCount, 8);
+  assert.equal(empty.totalLocal, 4);
+  assert.equal(empty.totalRemote, 4);
+
+  const filtered = filterBranches(data, 'v1');
+  assert.deepEqual(filtered.local.map((b) => b.name), ['V1']);
+  assert.deepEqual(filtered.remote.map((b) => b.name), ['origin/feature/v1-auth', 'origin/V1']);
+  assert.equal(filtered.totalLocal, 4);
+  assert.equal(filtered.totalRemote, 4);
+  assert.equal(filtered.matchedCount, 3);
+
+  const none = filterBranches(data, 'nope-xyz');
+  assert.equal(none.matchedCount, 0);
+  assert.equal(none.totalLocal, 4);
+  assert.equal(none.totalRemote, 4);
+
+  // Review Focus #1: slash branches preserve full suffix after <remote>/
+  assert.deepEqual(
+    resolveRemoteCheckoutAction(data.remote[0], data.local),
+    { kind: 'create_tracking', localName: 'feature/v1-auth', remoteRef: 'origin/feature/v1-auth' },
+  );
+  // Fallback when shortName omitted
+  assert.deepEqual(
+    resolveRemoteCheckoutAction({ name: 'upstream/release/2.0', remote: 'upstream' }, []),
+    { kind: 'create_tracking', localName: 'release/2.0', remoteRef: 'upstream/release/2.0' },
+  );
+  // Existing local branch tracking same remote and not occupied
+  assert.deepEqual(
+    resolveRemoteCheckoutAction(data.remote[1], data.local),
+    { kind: 'switch_existing', localName: 'V1', remoteRef: 'origin/V1' },
+  );
+  // Existing local branch occupied by another worktree
+  assert.deepEqual(
+    resolveRemoteCheckoutAction(data.remote[2], data.local),
+    { kind: 'view_worktree', localName: 'feat/occupied', remoteRef: 'origin/feat/occupied', worktreePath: '/repo/wt-occ' },
+  );
+  // Existing local branch tracking a different remote / untracked
+  assert.deepEqual(
+    resolveRemoteCheckoutAction(data.remote[3], data.local),
+    { kind: 'prompt_name', localName: 'release/2.0', remoteRef: 'upstream/release/2.0' },
+  );
+  assert.deepEqual(
+    resolveRemoteCheckoutAction({ name: 'origin/V1', remote: 'origin', shortName: 'V1' }, [{ name: 'V1', upstream: null, isCurrent: false, checkedOutWorktreePath: null }]),
+    { kind: 'prompt_name', localName: 'V1', remoteRef: 'origin/V1' },
+  );
+});
+
+test('public-bundle: registers icons.js and all Wave 2 view modules, keeps Wave 3 compat modules, and compiles cleanly', () => {
+  for (const mod of [
+    'modules/icons.js',
+    'modules/file-icons.js',
+    'modules/header-view.js',
+    'modules/conflict-banner.js',
+    'modules/worktrees-view.js',
+    'modules/branches-view.js',
+    'modules/repos-view.js',
+    'modules/codicons.js',
+  ]) {
+    assert.ok(PANEL_APP_MODULES.includes(mod), `Missing ${mod} in PANEL_APP_MODULES`);
+  }
   assert.ok(!PANEL_APP_MODULES.includes('modules/file-icon-map.js'));
   const publicDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../sidecars/panel/public');
   const bundle = buildPanelAppBundle(publicDir);
