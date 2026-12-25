@@ -23,6 +23,14 @@ import {
   classifyWorktreeStatus,
   parseRemoteBranchName,
 } from '../../sidecars/panel/backend/git-queries.mjs';
+import {
+  MIN_COMPOSER_GIT_BAR_VERSION,
+  POWERTOOLS_STATUSES,
+  comparePowertoolsVersion,
+  createPowertoolsDetector,
+  detectPowertoolsIntegration,
+  parsePowertoolsVersion,
+} from '../../sidecars/panel/backend/powertools-detect.mjs';
 
 test('V2 新增 4 个错误码均映射为 HTTP 409', () => {
   const newCodes = [
@@ -300,4 +308,201 @@ test('parseRemoteBranchName 按最长远端前缀精确剥离并兼容含斜杠�
     parseRemoteBranchName('origin/feature/nested/branch', []),
     { remote: 'origin', shortName: 'feature/nested/branch' },
   );
+});
+
+test('powertools-detect: SemVer 解析与预发布版本比较', () => {
+  assert.equal(MIN_COMPOSER_GIT_BAR_VERSION, '2.20.0-beta.14');
+  assert.deepEqual(POWERTOOLS_STATUSES, [
+    'active',
+    'feature_disabled',
+    'plugin_disabled',
+    'unsupported_version',
+    'not_installed',
+    'unavailable',
+  ]);
+  assert.deepEqual(parsePowertoolsVersion('v2.20.0-beta.14+build.1'), {
+    major: 2,
+    minor: 20,
+    patch: 0,
+    prerelease: ['beta', '14'],
+  });
+  assert.equal(parsePowertoolsVersion('invalid'), null);
+  assert.equal(comparePowertoolsVersion('2.20.0-beta.12', '2.20.0-beta.14'), -1);
+  assert.equal(comparePowertoolsVersion('2.20.0-beta.14', '2.20.0-beta.14'), 0);
+  assert.equal(comparePowertoolsVersion('2.20.0-beta.14', '2.20.0'), -1);
+  assert.equal(comparePowertoolsVersion('2.20.0', '2.20.23'), -1);
+  assert.equal(comparePowertoolsVersion('2.21.0', '2.20.23'), 1);
+  assert.equal(comparePowertoolsVersion('unknown', '2.20.0'), null);
+});
+
+test('powertools-detect: 覆盖全部 6 种只读检测状态、损坏配置与 bundled 布局回退', async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pt-detect-unit-'));
+  t.after(() => {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  const makeDirs = (name) => {
+    const pluginDir = path.join(tmpRoot, name, 'plugins', 'agy-powertools');
+    const dataDir = path.join(tmpRoot, name, 'plugin_data', 'agy-powertools');
+    fs.mkdirSync(pluginDir, { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+    return { pluginDir, dataDir };
+  };
+  const write = (filePath, content) => {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, content, 'utf8');
+  };
+
+  // 1) not_installed
+  const missingDirs = {
+    pluginDir: path.join(tmpRoot, 'missing-plugin'),
+    dataDir: path.join(tmpRoot, 'missing-data'),
+  };
+  const notInstalled = await detectPowertoolsIntegration({ ...missingDirs, nowFn: () => 100 });
+  assert.deepEqual(notInstalled, {
+    status: 'not_installed',
+    installed: false,
+    version: null,
+    supportsComposerGitBar: false,
+    pluginEnabled: null,
+    composerGitBarEnabled: false,
+    settingsReadable: false,
+    checkedAt: 100,
+  });
+
+  // 2) Wrong plugin name -> not_installed
+  const wrongName = makeDirs('wrong-name');
+  write(path.join(wrongName.pluginDir, 'plugin.json'), JSON.stringify({ name: 'other-plugin', version: '2.20.23' }));
+  assert.equal((await detectPowertoolsIntegration({ pluginDir: wrongName.pluginDir, dataDir: wrongName.dataDir })).status, 'not_installed');
+
+  // 3) Old settings.mjs without composerGitBar -> unsupported_version
+  const oldSrc = makeDirs('old-src');
+  write(path.join(oldSrc.pluginDir, 'plugin.json'), JSON.stringify({ name: 'agy-powertools', version: '2.19.5' }));
+  write(path.join(oldSrc.pluginDir, 'lib', 'settings.mjs'), 'export const DEFAULT_SETTINGS = { enabled: true };\n');
+  const oldRes = await detectPowertoolsIntegration({ pluginDir: oldSrc.pluginDir, dataDir: oldSrc.dataDir });
+  assert.equal(oldRes.status, 'unsupported_version');
+  assert.equal(oldRes.installed, true);
+  assert.equal(oldRes.version, '2.19.5');
+  assert.equal(oldRes.supportsComposerGitBar, false);
+
+  // 4) Future version that removed composerGitBar from settings.mjs -> unsupported_version
+  const removedFeature = makeDirs('removed-feature');
+  write(path.join(removedFeature.pluginDir, 'plugin.json'), JSON.stringify({ name: 'agy-powertools', version: '3.0.0' }));
+  write(path.join(removedFeature.pluginDir, 'lib', 'settings.mjs'), 'export const DEFAULT_SETTINGS = { enabled: true };\n');
+  assert.equal((await detectPowertoolsIntegration({ pluginDir: removedFeature.pluginDir, dataDir: removedFeature.dataDir })).status, 'unsupported_version');
+
+  // 5) Missing settings.json -> feature_disabled (defaults enabled:true, composerGitBar:false)
+  const noSettings = makeDirs('no-settings');
+  write(path.join(noSettings.pluginDir, 'plugin.json'), JSON.stringify({ name: 'agy-powertools', version: '2.20.23' }));
+  write(path.join(noSettings.pluginDir, 'lib', 'settings.mjs'), 'export const DEFAULT_SETTINGS = { enabled: true, composerGitBar: false };\n');
+  const noSettingsRes = await detectPowertoolsIntegration({ pluginDir: noSettings.pluginDir, dataDir: noSettings.dataDir });
+  assert.equal(noSettingsRes.status, 'feature_disabled');
+  assert.equal(noSettingsRes.pluginEnabled, true);
+  assert.equal(noSettingsRes.composerGitBarEnabled, false);
+  assert.equal(noSettingsRes.settingsReadable, false);
+
+  // 6) composerGitBar: false -> feature_disabled
+  const flagOff = makeDirs('flag-off');
+  write(path.join(flagOff.pluginDir, 'plugin.json'), JSON.stringify({ name: 'agy-powertools', version: '2.20.23' }));
+  write(path.join(flagOff.pluginDir, 'lib', 'settings.mjs'), 'export const DEFAULT_SETTINGS = { enabled: true, composerGitBar: false };\n');
+  write(path.join(flagOff.dataDir, 'settings.json'), JSON.stringify({ enabled: true, composerGitBar: false }));
+  const flagOffRes = await detectPowertoolsIntegration({ pluginDir: flagOff.pluginDir, dataDir: flagOff.dataDir });
+  assert.equal(flagOffRes.status, 'feature_disabled');
+  assert.equal(flagOffRes.settingsReadable, true);
+
+  // 7) enabled: false -> plugin_disabled
+  const pluginOff = makeDirs('plugin-off');
+  write(path.join(pluginOff.pluginDir, 'plugin.json'), JSON.stringify({ name: 'agy-powertools', version: '2.20.23' }));
+  write(path.join(pluginOff.pluginDir, 'lib', 'settings.mjs'), 'export const DEFAULT_SETTINGS = { composerGitBar: false };\n');
+  write(path.join(pluginOff.dataDir, 'settings.json'), JSON.stringify({ enabled: false, composerGitBar: true }));
+  const pluginOffRes = await detectPowertoolsIntegration({ pluginDir: pluginOff.pluginDir, dataDir: pluginOff.dataDir });
+  assert.equal(pluginOffRes.status, 'plugin_disabled');
+  assert.equal(pluginOffRes.pluginEnabled, false);
+  assert.equal(pluginOffRes.composerGitBarEnabled, false);
+
+  // 8) enabled: true, composerGitBar: true -> active
+  const active = makeDirs('active');
+  write(path.join(active.pluginDir, 'plugin.json'), JSON.stringify({ name: 'agy-powertools', version: '2.20.23' }));
+  write(path.join(active.pluginDir, 'lib', 'settings.mjs'), 'export const DEFAULT_SETTINGS = { composerGitBar: false };\n');
+  write(path.join(active.dataDir, 'settings.json'), JSON.stringify({ enabled: true, composerGitBar: true }));
+  const activeRes = await detectPowertoolsIntegration({ pluginDir: active.pluginDir, dataDir: active.dataDir });
+  assert.equal(activeRes.status, 'active');
+  assert.equal(activeRes.pluginEnabled, true);
+  assert.equal(activeRes.composerGitBarEnabled, true);
+  assert.equal(activeRes.supportsComposerGitBar, true);
+  assert.equal(activeRes.settingsReadable, true);
+
+  // 9) Corrupt plugin.json -> unavailable
+  const badManifest = makeDirs('bad-manifest');
+  write(path.join(badManifest.pluginDir, 'plugin.json'), '{not-json');
+  const badManifestRes = await detectPowertoolsIntegration({ pluginDir: badManifest.pluginDir, dataDir: badManifest.dataDir });
+  assert.equal(badManifestRes.status, 'unavailable');
+  assert.equal(badManifestRes.installed, false);
+
+  // 10) Corrupt settings.json -> unavailable (preserving installed + version)
+  const badSettings = makeDirs('bad-settings');
+  write(path.join(badSettings.pluginDir, 'plugin.json'), JSON.stringify({ name: 'agy-powertools', version: '2.20.23' }));
+  write(path.join(badSettings.pluginDir, 'lib', 'git-context.mjs'), 'export {};\n');
+  write(path.join(badSettings.dataDir, 'settings.json'), '[]');
+  const badSettingsRes = await detectPowertoolsIntegration({ pluginDir: badSettings.pluginDir, dataDir: badSettings.dataDir });
+  assert.equal(badSettingsRes.status, 'unavailable');
+  assert.equal(badSettingsRes.installed, true);
+  assert.equal(badSettingsRes.version, '2.20.23');
+  assert.equal(badSettingsRes.supportsComposerGitBar, true);
+
+  // 11) Bundled layout (no lib/) falls back to SemVer comparison
+  const bundledOk = makeDirs('bundled-ok');
+  write(path.join(bundledOk.pluginDir, 'plugin.json'), JSON.stringify({ name: 'agy-powertools', version: '2.20.0-beta.14' }));
+  write(path.join(bundledOk.dataDir, 'settings.json'), JSON.stringify({ composerGitBar: true }));
+  assert.equal((await detectPowertoolsIntegration({ pluginDir: bundledOk.pluginDir, dataDir: bundledOk.dataDir })).status, 'active');
+
+  const bundledOld = makeDirs('bundled-old');
+  write(path.join(bundledOld.pluginDir, 'plugin.json'), JSON.stringify({ name: 'agy-powertools', version: '2.20.0-beta.13' }));
+  assert.equal((await detectPowertoolsIntegration({ pluginDir: bundledOld.pluginDir, dataDir: bundledOld.dataDir })).status, 'unsupported_version');
+});
+
+test('powertools-detect: createPowertoolsDetector 支持 TTL 缓存、forceRefresh 与并发去重', async () => {
+  let now = 1_000;
+  let calls = 0;
+  const detector = createPowertoolsDetector({
+    cacheTtlMs: 5_000,
+    nowFn: () => now,
+    detectFn: async () => {
+      calls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return {
+        status: calls === 1 ? 'feature_disabled' : 'active',
+        installed: true,
+        version: '2.20.23',
+        supportsComposerGitBar: true,
+        pluginEnabled: true,
+        composerGitBarEnabled: calls > 1,
+        settingsReadable: true,
+        checkedAt: now,
+      };
+    },
+  });
+
+  // Concurrent calls coalesce into one detectFn invocation
+  const [first, second] = await Promise.all([detector.detect(), detector.detect()]);
+  assert.equal(calls, 1);
+  assert.equal(first.status, 'feature_disabled');
+  assert.equal(second.status, 'feature_disabled');
+
+  // Within TTL uses cache
+  now = 3_000;
+  const cached = await detector.detect();
+  assert.equal(calls, 1);
+  assert.equal(cached.status, 'feature_disabled');
+
+  // forceRefresh bypasses TTL
+  const forced = await detector.detect({ forceRefresh: true });
+  assert.equal(calls, 2);
+  assert.equal(forced.status, 'active');
+
+  // After TTL expires refreshes again
+  now = 10_000;
+  const refreshed = await detector.detect();
+  assert.equal(calls, 3);
+  assert.equal(refreshed.status, 'active');
 });

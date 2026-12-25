@@ -107,6 +107,7 @@ node sidecars/panel/main.mjs
 - **仓库与 Worktree 角色指示：** 单仓静态展示、多仓下拉切换；显示当前 `Worktree` 身份（`主` / `对话` / `查看中`），临时查看其他 Worktree 时出现 **`↩ 回对话`** 一键返回。
 - **GitToolBox 实时同步提醒与定时后台 Fetch：** 默认每 `3 分钟` 静默执行 `git fetch --all --prune`（可在右上角 `⚙` 菜单调整为 `1 / 3 / 5 / 10 分钟 / 关闭`），在顶栏实时展示 `↓N`（落后，点击更新）与 `↑M`（领先，点击推送）。
 - **真正可用的「更新 ▾」分体按钮：** 支持 **`Merge`**、**`Rebase`**、**`仅快进 (ff-only)`** 三种策略及 **`Auto-Stash` 自动暂存/恢复** 开关并持久化偏好；无上游或游离 HEAD 时提供快捷「发布」与清晰禁用原因。
+- **可选对话分支联动检测（Agy Powertools）：** 若本机已安装 [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools)（`>= v2.20.0-beta.14`）且希望在对话框上方常驻显示当前分支，可直接在 **Powertools → 设置** 中开启「输入框工作树与分支提示 (Beta)」与本面板互补使用。本插件仅以**只读方式**检测其安装状态、版本能力与开关（零 CDP、不修改对方任何文件），可在右上角 `⚙` 偏好设置菜单底部查看状态并点击「重新检测」；未安装、版本不支持或配置不可读时均安全独立运行。
 
 ### 智能 Worktree 态势条（A + C 融合）
 
@@ -151,12 +152,14 @@ node sidecars/panel/main.mjs /path/to/repo-a /path/to/repo-b
 | `theme=dark`、`theme=light` | 在独立预览模式中指定深色或浅色主题                                              |
 | `sdk=1`                     | 注入模拟的 `window.sidecar`，用于调试 `theme-change` 与 `workspace-change` 消息 |
 
-| 环境变量          | 说明                                                                 |
-| ----------------- | -------------------------------------------------------------------- |
-| `AG_GIT_PORT`     | 独立预览服务端口，默认 `17892`                                       |
-| `AG_GIT_PATHS`    | 指定显示的仓库目录（Windows 用 `;` 分隔，macOS / Linux 用 `:` 分隔） |
-| `AG_GIT_FIXTURE`  | 设为 `mock` 时默认返回内置演示数据                                   |
-| `AG_BROWSER_PATH` | 浏览器端到端测试中显式指定 `msedge.exe` 或 `chrome` 路径             |
+| 环境变量                   | 说明                                                                               |
+| -------------------------- | ---------------------------------------------------------------------------------- |
+| `AG_GIT_PORT`              | 独立预览服务端口，默认 `17892`                                                     |
+| `AG_GIT_PATHS`             | 指定显示的仓库目录（Windows 用 `;` 分隔，macOS / Linux 用 `:` 分隔）               |
+| `AG_GIT_FIXTURE`           | 设为 `mock` 时默认返回内置演示数据                                                 |
+| `AG_BROWSER_PATH`          | 浏览器端到端测试中显式指定 `msedge.exe` 或 `chrome` 路径                           |
+| `AG_POWERTOOLS_PLUGIN_DIR` | 可选覆盖只读检测的 Agy Powertools 插件安装目录（默认 `~/.gemini/config/plugins/agy-powertools`） |
+| `AG_POWERTOOLS_DATA_DIR`   | 可选覆盖只读检测的 Agy Powertools 数据目录（默认 `~/.gemini/antigravity/plugin_data/agy-powertools`） |
 
 ## 刻意不做的事
 

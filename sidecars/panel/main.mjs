@@ -403,6 +403,8 @@ function createCoreRuntime(options = {}) {
     mockFixture,
     defaultWorkspaceUris: options.defaultWorkspaceUris ?? [],
     isStandalone: Boolean(options.isStandalone),
+    pluginRootDir: options.pluginRootDir ?? REPO_ROOT_DIR,
+    detectPowertoolsFn: options.detectPowertoolsFn,
   });
 
   return {
@@ -428,7 +430,9 @@ function createCoreRuntime(options = {}) {
  *   publicDir?: string,
  *   fixture?: string | null,
  *   watcherOptions?: object,
- *   eventBusOptions?: object
+ *   eventBusOptions?: object,
+ *   pluginRootDir?: string,
+ *   detectPowertoolsFn?: (options?: { forceRefresh?: boolean }) => Promise<object>
  * }} [options] 启动与测试注入配置
  * @returns {Promise<{ mode: 'sidecar', app: object, server: http.Server, runtime: object, close: () => Promise<void> }>} 服务控制器
  */
@@ -442,6 +446,8 @@ export async function startSidecarServer(options = {}) {
     isStandalone: false,
     watcherOptions: options.watcherOptions,
     eventBusOptions: options.eventBusOptions,
+    pluginRootDir: options.pluginRootDir,
+    detectPowertoolsFn: options.detectPowertoolsFn,
   });
 
   const requestAbortStorage = new AsyncLocalStorage();
@@ -522,7 +528,9 @@ export async function startSidecarServer(options = {}) {
  *   publicDir?: string,
  *   fixture?: string | null,
  *   watcherOptions?: object,
- *   eventBusOptions?: object
+ *   eventBusOptions?: object,
+ *   pluginRootDir?: string,
+ *   detectPowertoolsFn?: (options?: { forceRefresh?: boolean }) => Promise<object>
  * }} [options] Standalone 启动配置
  * @returns {Promise<{ mode: 'standalone', port: number, url: string, server: http.Server, runtime: object, close: () => Promise<void> }>} 服务控制器
  */
@@ -539,6 +547,8 @@ export async function startStandaloneServer(options = {}) {
     isStandalone: true,
     watcherOptions: options.watcherOptions,
     eventBusOptions: options.eventBusOptions,
+    pluginRootDir: options.pluginRootDir,
+    detectPowertoolsFn: options.detectPowertoolsFn,
   });
 
   const server = http.createServer(async (req, res) => {

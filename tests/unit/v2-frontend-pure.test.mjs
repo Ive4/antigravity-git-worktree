@@ -971,3 +971,68 @@ test('public-bundle: registers V2 modules, excludes retired modules, and compile
   const bundle = buildPanelAppBundle(publicDir);
   assert.doesNotThrow(() => new vm.Script(bundle, { filename: 'v2-app.classic.js' }));
 });
+
+test('header-view: describeHeaderState normalizes all 6 Powertools statuses, malformed fallback, and checking flag', () => {
+  const tZh = createTranslator('zh-CN');
+  const tEn = createTranslator('en');
+  const baseRepo = {
+    id: 'repo-1',
+    name: 'demo',
+    worktreePath: '/tmp/demo',
+    conversationWorktreePath: '/tmp/demo',
+    isMainWorktree: true,
+    branch: 'main',
+    remotes: ['origin'],
+  };
+
+  const expectedCases = [
+    ['active', 'success', 'success', 'v2.20.23', tZh('powertools.settingsTitleActive')],
+    ['feature_disabled', 'info', 'info', 'v2.20.23', tZh('powertools.settingsTitleAvailable')],
+    ['plugin_disabled', 'warning', null, 'v2.20.23', tZh('header.settings')],
+    ['unsupported_version', 'warning', null, 'v2.19.0', tZh('header.settings')],
+    ['not_installed', 'neutral', null, '', tZh('header.settings')],
+    ['unavailable', 'warning', null, '', tZh('header.settings')],
+  ];
+
+  for (const [status, tone, badgeTone, expectedVer, expectedTitle] of expectedCases) {
+    const version = expectedVer ? expectedVer.slice(1) : null;
+    const desc = describeHeaderState({
+      repositories: [baseRepo],
+      activeRepo: baseRepo,
+      powertools: { status, version },
+      t: tZh,
+    });
+    assert.equal(desc.powertoolsCard.status, status);
+    assert.equal(desc.powertoolsCard.tone, tone);
+    assert.equal(desc.powertoolsCard.settingsBadgeTone, badgeTone);
+    assert.equal(desc.powertoolsCard.versionLabel, expectedVer);
+    assert.equal(desc.powertoolsCard.settingsTitle, expectedTitle);
+    assert.equal(desc.powertoolsCard.statusLabel, tZh(`powertools.status.${status}`));
+    assert.equal(desc.powertoolsCard.hintText, tZh(`powertools.hint.${status}`));
+    assert.equal(desc.powertoolsCard.checking, false);
+  }
+
+  // Missing/malformed input degrades cleanly to not_installed without throwing
+  const malformedDesc = describeHeaderState({
+    repositories: [],
+    activeRepo: null,
+    powertools: { status: 'bogus_state', version: '  v2.20.23  ' },
+    powertoolsChecking: true,
+    t: tEn,
+  });
+  assert.equal(malformedDesc.powertoolsCard.status, 'not_installed');
+  assert.equal(malformedDesc.powertoolsCard.tone, 'neutral');
+  assert.equal(malformedDesc.powertoolsCard.versionLabel, 'v2.20.23');
+  assert.equal(malformedDesc.powertoolsCard.settingsBadgeTone, null);
+  assert.equal(malformedDesc.powertoolsCard.checking, true);
+  assert.equal(malformedDesc.powertoolsCard.statusLabel, tEn('powertools.status.not_installed'));
+
+  const nullDesc = describeHeaderState({
+    repositories: [baseRepo],
+    activeRepo: baseRepo,
+    powertools: null,
+    t: tEn,
+  });
+  assert.equal(nullDesc.powertoolsCard.status, 'not_installed');
+  assert.equal(nullDesc.powertoolsCard.versionLabel, '');
+});

@@ -364,6 +364,26 @@ export const MESSAGES = Object.freeze({
     'update.upToDateToast': '已是最新，无需更新',
     'update.conflictToast': '更新产生冲突，请在顶部横幅处理',
     'update.stashPopConflictToast': '拉取已完成，但恢复 Stash 时产生冲突，请在顶部横幅处理',
+
+    // V2 Agy Powertools 可选联动检测
+    'powertools.sectionLabel': '对话分支联动 (Agy Powertools)',
+    'powertools.status.active': '已联动 · 分支提示已开启',
+    'powertools.status.feature_disabled': '已安装 · 分支提示未开启',
+    'powertools.status.plugin_disabled': '已安装 · 插件已停用',
+    'powertools.status.unsupported_version': '版本不支持分支提示',
+    'powertools.status.not_installed': '未检测到 · 独立运行',
+    'powertools.status.unavailable': '状态不可读 · 独立运行',
+    'powertools.hint.active': '对话输入框上方显示当前分支，右侧 Git Graph 负责完整工作台。',
+    'powertools.hint.feature_disabled': '在 Powertools → 设置中开启「输入框工作树与分支提示 (Beta)」即可联动。',
+    'powertools.hint.plugin_disabled': '请先在 Powertools → 设置中开启总开关及分支提示；不影响本插件独立使用。',
+    'powertools.hint.unsupported_version': '需要 Agy Powertools ≥ v2.20.0-beta.14；本插件已自动独立运行。',
+    'powertools.hint.not_installed': '未安装 Agy Powertools，全部功能独立运行；可右键本标签选择 Pin 固定。',
+    'powertools.hint.unavailable': '读取 Powertools 配置失败，已安全降级为独立运行模式。',
+    'powertools.recheck': '重新检测',
+    'powertools.rechecking': '检测中…',
+    'powertools.recheckTitle': '重新检测本机 Agy Powertools 安装与分支提示开关状态',
+    'powertools.settingsTitleActive': '偏好设置 · 已与 Agy Powertools 分支提示联动',
+    'powertools.settingsTitleAvailable': '偏好设置 · 检测到 Agy Powertools（可开启分支提示）',
   }),
   en: Object.freeze({
     // Panel empty state & repository list
@@ -721,6 +741,26 @@ export const MESSAGES = Object.freeze({
     'update.upToDateToast': 'Already up to date',
     'update.conflictToast': 'Update resulted in conflicts. Resolve them in the top banner',
     'update.stashPopConflictToast': 'Pull completed, but restoring Stash caused conflicts. Resolve them in the top banner',
+
+    // V2 Agy Powertools optional companion detection
+    'powertools.sectionLabel': 'Chat Branch Sync (Agy Powertools)',
+    'powertools.status.active': 'Active · Git Bar enabled',
+    'powertools.status.feature_disabled': 'Installed · Git Bar off',
+    'powertools.status.plugin_disabled': 'Installed · Plugin disabled',
+    'powertools.status.unsupported_version': 'Version lacks Git Bar',
+    'powertools.status.not_installed': 'Not installed · Standalone',
+    'powertools.status.unavailable': 'Unreadable · Standalone',
+    'powertools.hint.active': 'Composer shows the active branch; Git Graph handles the full workbench.',
+    'powertools.hint.feature_disabled': 'Enable "Composer Git Bar (Beta)" in Powertools → Settings to pair.',
+    'powertools.hint.plugin_disabled': 'Enable Powertools and its Composer Git Bar in Settings; standalone works normally.',
+    'powertools.hint.unsupported_version': 'Requires Agy Powertools ≥ v2.20.0-beta.14; running cleanly in standalone mode.',
+    'powertools.hint.not_installed': 'Agy Powertools not detected. All features work standalone; right-click tab to Pin.',
+    'powertools.hint.unavailable': 'Could not read Powertools config; safely running in standalone mode.',
+    'powertools.recheck': 'Re-check',
+    'powertools.rechecking': 'Checking…',
+    'powertools.recheckTitle': 'Re-check local Agy Powertools installation and Composer Git Bar setting',
+    'powertools.settingsTitleActive': 'Preferences · Paired with Agy Powertools Git Bar',
+    'powertools.settingsTitleAvailable': 'Preferences · Agy Powertools detected (Git Bar available)',
   }),
 });
 

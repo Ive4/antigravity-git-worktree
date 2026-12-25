@@ -107,6 +107,7 @@ Designed for the `320px–560px` Auxiliary Pane, V2 adopts the **A + C compact h
 - **Repository & Worktree role indicator:** Static display for single-repo workspaces, dropdown switcher for multi-repo; shows the active `Worktree` role (`Main` / `Chat` / `Viewing`), plus a one-click **`↩ Back to chat`** pill when inspecting another Worktree.
 - **GitToolBox sync indicators & periodic background Fetch:** Runs silent `git fetch --all --prune` every `3 min` by default (configurable in `⚙` settings: `1 / 3 / 5 / 10 min / Off`), surfacing live `↓N` (behind, click to update) and `↑M` (ahead, click to push) pills.
 - **Split `Update ▾` button:** Supports **`Merge`**, **`Rebase`**, and **`Fast-forward only (ff-only)`** with a persisted **`Auto-Stash`** toggle; offers a quick Publish chip and explicit disabled reasons when no upstream is set or `HEAD` is detached.
+- **Optional companion detection (Agy Powertools):** If you also use [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools) (`>= v2.20.0-beta.14`) and want the active branch shown persistently above the chat composer, enable **Composer Git Bar (Beta)** in **Powertools → Settings**. This plugin performs a strictly **read-only** check of installation, capability, and toggle state (zero CDP, never writes to Powertools files), surfaced at the bottom of the `⚙` Settings menu with a **Re-check** button; when absent, unsupported, or unreadable, Git Graph runs cleanly in standalone mode.
 
 ### Smart Worktree Dock (A + C Hybrid)
 
@@ -151,12 +152,14 @@ node sidecars/panel/main.mjs /path/to/repo-a /path/to/repo-b
 | `theme=dark` / `theme=light` | Override dark or light theme in Standalone mode                                              |
 | `sdk=1`                      | Inject a mock `window.sidecar` bridge to test `theme-change` and `workspace-change` messages |
 
-| Environment Variable | Description                                                                       |
-| -------------------- | --------------------------------------------------------------------------------- |
-| `AG_GIT_PORT`        | Standalone server port (default `17892`)                                          |
-| `AG_GIT_PATHS`       | Workspace directories to inspect (`;` separated on Windows, `:` on macOS / Linux) |
-| `AG_GIT_FIXTURE`     | Set to `mock` to default Standalone API responses to mock fixture data            |
-| `AG_BROWSER_PATH`    | Explicit `msedge.exe` or `chrome` binary path for browser E2E tests               |
+| Environment Variable       | Description                                                                                                       |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `AG_GIT_PORT`              | Standalone server port (default `17892`)                                                                          |
+| `AG_GIT_PATHS`             | Workspace directories to inspect (`;` separated on Windows, `:` on macOS / Linux)                                   |
+| `AG_GIT_FIXTURE`           | Set to `mock` to default Standalone API responses to mock fixture data                                            |
+| `AG_BROWSER_PATH`          | Explicit `msedge.exe` or `chrome` binary path for browser E2E tests                                               |
+| `AG_POWERTOOLS_PLUGIN_DIR` | Optional override for read-only Agy Powertools install dir (default `~/.gemini/config/plugins/agy-powertools`)    |
+| `AG_POWERTOOLS_DATA_DIR`   | Optional override for read-only Agy Powertools data dir (default `~/.gemini/antigravity/plugin_data/agy-powertools`) |
 
 ## Intentional Non-Goals
 

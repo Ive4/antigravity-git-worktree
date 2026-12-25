@@ -1072,3 +1072,67 @@ test('V2 E2E (real temp repos): single-worktree auto-hide and stale selectedWork
   assert.deepEqual(iframeErrors.failedRequests, [], `Iframe failed HTTP requests: ${JSON.stringify(iframeErrors.failedRequests)}`);
   await iframePage.close();
 });
+
+test('V2 E2E (mock): Powertools detection card renders cleanly in Settings popover at 320px and 460px with re-check', async (t) => {
+  const prefsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'v2-e2e-pt-prefs-'));
+  const server = await spawnPanelServer({
+    preferencesDir: prefsDir,
+    env: { AG_GIT_FIXTURE: 'mock' },
+  });
+  const browser = await launchHeadlessBrowser({ width: 460, height: 720 });
+  t.after(async () => {
+    await browser.close();
+    await server.close();
+    fs.rmSync(prefsDir, { recursive: true, force: true });
+  });
+
+  for (const width of [320, 460]) {
+    const page = await browser.newPage({ width, height: 720 });
+    await page.navigate(`${server.url}/?fixture=mock&theme=dark`);
+    await page.waitFor(
+      '!document.getElementById("workbench")?.classList.contains("hidden")',
+      { description: `mock workbench loaded at ${width}px` },
+    );
+
+    await page.clickSelector('[data-testid="header-settings-btn"]');
+    await page.waitFor(
+      'Boolean(document.querySelector("[data-testid=header-powertools-card]"))',
+      { description: `powertools card visible at ${width}px` },
+    );
+
+    const cardState = await page.evaluate(`(() => {
+      const card = document.querySelector('[data-testid="header-powertools-card"]');
+      const menu = document.getElementById('header-menu');
+      const recheck = document.querySelector('[data-testid="header-powertools-recheck-btn"]');
+      const settingsBtn = document.querySelector('[data-testid="header-settings-btn"]');
+      return {
+        status: card?.dataset?.status ?? null,
+        hasRecheck: Boolean(recheck),
+        settingsHasDot: settingsBtn?.classList.contains('is-companion-active') || settingsBtn?.classList.contains('is-companion-available'),
+        menuOverflowX: menu ? menu.scrollWidth - menu.clientWidth : -1,
+        docOverflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        menuRight: menu ? menu.getBoundingClientRect().right : 0,
+        viewportWidth: window.innerWidth,
+      };
+    })()`);
+
+    assert.equal(cardState.status, 'not_installed');
+    assert.equal(cardState.hasRecheck, true);
+    assert.equal(cardState.settingsHasDot, false, 'not_installed must not show dot on settings icon');
+    assert.ok(cardState.menuOverflowX <= 1, `Settings menu overflowX at ${width}px: ${cardState.menuOverflowX}`);
+    assert.ok(cardState.docOverflowX <= 1, `Document overflowX at ${width}px: ${cardState.docOverflowX}`);
+    assert.ok(cardState.menuRight <= cardState.viewportWidth + 1, `Settings menu clipped at ${width}px: ${cardState.menuRight} > ${cardState.viewportWidth}`);
+
+    await page.clickSelector('[data-testid="header-powertools-recheck-btn"]');
+    await page.waitFor(
+      'document.querySelector("[data-testid=header-powertools-recheck-btn]")?.disabled === false && document.querySelector("[data-testid=header-powertools-card]")?.dataset?.status === "not_installed"',
+      { description: `powertools re-check completed cleanly at ${width}px` },
+    );
+
+    const errors = page.getErrors();
+    assert.deepEqual(errors.consoleErrors, [], `Console errors at ${width}px: ${errors.consoleErrors.join('; ')}`);
+    assert.deepEqual(errors.pageErrors, [], `Page errors at ${width}px: ${errors.pageErrors.join('; ')}`);
+    assert.deepEqual(errors.failedRequests, [], `Failed HTTP requests at ${width}px: ${JSON.stringify(errors.failedRequests)}`);
+    await page.close();
+  }
+});

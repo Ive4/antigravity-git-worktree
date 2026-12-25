@@ -32,6 +32,41 @@ const VALID_INTERVAL_SET = new Set(AUTO_FETCH_INTERVALS.map((item) => item.value
 const VALID_STRATEGY_SET = new Set(UPDATE_STRATEGIES.map((item) => item.value));
 const VALID_LOCALE_SET = new Set(LOCALE_OPTIONS.map((item) => item.value));
 const SYNC_OPS = new Set(['sync', 'push', 'pull', 'publish', 'update']);
+const POWERTOOLS_STATUS_TONES = Object.freeze({
+  active: 'success',
+  feature_disabled: 'info',
+  plugin_disabled: 'warning',
+  unsupported_version: 'warning',
+  not_installed: 'neutral',
+  unavailable: 'warning',
+});
+
+const buildPowertoolsCardDesc = (powertools, powertoolsChecking, t) => {
+  const rawStatus = typeof powertools?.status === 'string' ? powertools.status : '';
+  const status = Object.hasOwn(POWERTOOLS_STATUS_TONES, rawStatus) ? rawStatus : 'not_installed';
+  const tone = POWERTOOLS_STATUS_TONES[status];
+  const rawVersion = typeof powertools?.version === 'string' ? powertools.version.trim() : '';
+  const versionLabel = rawVersion
+    ? (rawVersion.startsWith('v') ? rawVersion : `v${rawVersion}`)
+    : '';
+  const settingsBadgeTone = status === 'active'
+    ? 'success'
+    : (status === 'feature_disabled' ? 'info' : null);
+  const settingsTitle = status === 'active'
+    ? t('powertools.settingsTitleActive')
+    : (status === 'feature_disabled' ? t('powertools.settingsTitleAvailable') : t('header.settings'));
+
+  return {
+    status,
+    tone,
+    versionLabel,
+    statusLabel: t(`powertools.status.${status}`),
+    hintText: t(`powertools.hint.${status}`),
+    checking: Boolean(powertoolsChecking),
+    settingsBadgeTone,
+    settingsTitle,
+  };
+};
 
 const normalizeComparePath = (rawPath) => {
   if (typeof rawPath !== 'string') return '';
@@ -64,6 +99,8 @@ const strategyLabelOf = (strategy, t) => {
  *   selectedWorktreePath?: string | null,
  *   changes?: { conflicted?: any[] } | null,
  *   preferences?: Record<string, any>,
+ *   powertools?: Record<string, any> | null,
+ *   powertoolsChecking?: boolean,
  *   isFetching?: boolean,
  *   isSyncing?: boolean,
  *   pendingOp?: string | null,
@@ -88,7 +125,17 @@ const strategyLabelOf = (strategy, t) => {
  *   showPublish: boolean,
  *   publishDisabled: boolean,
  *   autoFetchIntervalSec: 0 | 60 | 180 | 300 | 600,
- *   locale: 'auto' | 'zh-CN' | 'en'
+ *   locale: 'auto' | 'zh-CN' | 'en',
+ *   powertoolsCard: {
+ *     status: 'active' | 'feature_disabled' | 'plugin_disabled' | 'unsupported_version' | 'not_installed' | 'unavailable',
+ *     tone: 'success' | 'info' | 'warning' | 'neutral',
+ *     versionLabel: string,
+ *     statusLabel: string,
+ *     hintText: string,
+ *     checking: boolean,
+ *     settingsBadgeTone: 'success' | 'info' | null,
+ *     settingsTitle: string
+ *   }
  * }} 顶栏渲染描述对象（无副作用）
  */
 export const describeHeaderState = ({
@@ -97,6 +144,8 @@ export const describeHeaderState = ({
   selectedWorktreePath = null,
   changes = null,
   preferences = {},
+  powertools = null,
+  powertoolsChecking = false,
   isFetching = false,
   isSyncing = false,
   pendingOp = null,
@@ -116,6 +165,7 @@ export const describeHeaderState = ({
     : 180;
   const prefLocale = VALID_LOCALE_SET.has(preferences?.locale) ? preferences.locale : 'auto';
   const effectiveLocale = locale ?? t.locale ?? 'en';
+  const powertoolsCard = buildPowertoolsCardDesc(powertools, powertoolsChecking, t);
 
   const busy = Boolean(pendingOp || isSyncing);
   const spinning = Boolean(isSyncing || (pendingOp && SYNC_OPS.has(pendingOp)));
@@ -146,6 +196,7 @@ export const describeHeaderState = ({
       publishDisabled: true,
       autoFetchIntervalSec,
       locale: prefLocale,
+      powertoolsCard,
     };
   }
 
@@ -261,6 +312,7 @@ export const describeHeaderState = ({
     publishDisabled: busy || hasConflict,
     autoFetchIntervalSec,
     locale: prefLocale,
+    powertoolsCard,
   };
 };
 
@@ -276,7 +328,8 @@ export const describeHeaderState = ({
  *   onPublish?: () => void,
  *   onFetch?: () => void,
  *   onOpenBranches?: () => void,
- *   onChangePreferences?: (patch: Record<string, any>) => void
+ *   onChangePreferences?: (patch: Record<string, any>) => void,
+ *   onRecheckPowertools?: () => void
  * }} [deps={}] 顶栏交互回调
  * @returns {{ render: (state: Record<string, any>) => void, closeMenus: () => void }} 顶栏控制接口
  */
@@ -436,7 +489,7 @@ export const createHeaderView = (elements, deps = {}) => {
     positionMenu(anchorEl);
   };
 
-  const openSettingsMenu = (anchorEl) => {
+  const populateSettingsMenu = () => {
     if (!latestState || !latestDesc) return;
     const { t } = latestState;
     const fragment = doc.createDocumentFragment();
@@ -493,7 +546,68 @@ export const createHeaderView = (elements, deps = {}) => {
       }));
     }
 
+    fragment.append(createMenuDivider());
+    fragment.append(createMenuSectionLabel(t('powertools.sectionLabel')));
+    const card = latestDesc.powertoolsCard;
+    const cardEl = doc.createElement('div');
+    cardEl.className = 'gw-menu-integration-card';
+    cardEl.dataset.testid = 'header-powertools-card';
+    cardEl.dataset.status = card.status;
+    cardEl.setAttribute('role', 'group');
+    cardEl.setAttribute('aria-label', t('powertools.sectionLabel'));
+
+    const cardHead = doc.createElement('div');
+    cardHead.className = 'gw-menu-integration-head';
+
+    const dotEl = doc.createElement('span');
+    dotEl.className = `gw-menu-integration-dot is-${card.tone}`;
+    dotEl.setAttribute('aria-hidden', 'true');
+
+    const statusEl = doc.createElement('span');
+    statusEl.className = 'gw-menu-integration-status';
+    statusEl.textContent = card.statusLabel;
+
+    cardHead.append(dotEl, statusEl);
+    if (card.versionLabel) {
+      const verEl = doc.createElement('span');
+      verEl.className = 'gw-menu-integration-ver';
+      verEl.textContent = card.versionLabel;
+      cardHead.append(verEl);
+    }
+
+    const hintEl = doc.createElement('p');
+    hintEl.className = 'gw-menu-integration-hint';
+    hintEl.textContent = card.hintText;
+
+    const actionsEl = doc.createElement('div');
+    actionsEl.className = 'gw-menu-integration-actions';
+
+    const recheckBtn = doc.createElement('button');
+    recheckBtn.type = 'button';
+    recheckBtn.className = 'gw-menu-integration-recheck';
+    recheckBtn.dataset.testid = 'header-powertools-recheck-btn';
+    recheckBtn.title = t('powertools.recheckTitle');
+    recheckBtn.disabled = card.checking;
+    const recheckLabel = doc.createElement('span');
+    recheckLabel.textContent = card.checking ? t('powertools.rechecking') : t('powertools.recheck');
+    recheckBtn.append(
+      createIcon(doc, 'refresh', card.checking ? 'is-spinning' : ''),
+      recheckLabel,
+    );
+    recheckBtn.addEventListener('click', () => {
+      deps.onRecheckPowertools?.();
+    });
+    actionsEl.append(recheckBtn);
+
+    cardEl.append(cardHead, hintEl, actionsEl);
+    fragment.append(cardEl);
+
     menuEl.replaceChildren(fragment);
+  };
+
+  const openSettingsMenu = (anchorEl) => {
+    if (!latestState || !latestDesc) return;
+    populateSettingsMenu();
     menuEl.classList.remove('hidden');
     menuEl.dataset.menu = 'settings';
     positionMenu(anchorEl);
@@ -685,9 +799,12 @@ export const createHeaderView = (elements, deps = {}) => {
 
     const settingsBtn = doc.createElement('button');
     settingsBtn.type = 'button';
-    settingsBtn.className = 'gw-icon-btn gw-header-settings-btn';
+    const companionClass = desc.powertoolsCard.settingsBadgeTone === 'success'
+      ? ' is-companion-active'
+      : (desc.powertoolsCard.settingsBadgeTone === 'info' ? ' is-companion-available' : '');
+    settingsBtn.className = `gw-icon-btn gw-header-settings-btn${companionClass}`;
     settingsBtn.dataset.testid = 'header-settings-btn';
-    settingsBtn.title = t('header.settings');
+    settingsBtn.title = desc.powertoolsCard.settingsTitle;
     settingsBtn.setAttribute('aria-label', t('header.settingsAria'));
     settingsBtn.setAttribute('aria-haspopup', 'menu');
     settingsBtn.setAttribute('aria-expanded', String(openMenuName === 'settings'));
@@ -704,6 +821,10 @@ export const createHeaderView = (elements, deps = {}) => {
     headerEl.prepend(topRow, subRow);
     if (ownMenu && menuEl.parentNode !== headerEl.parentNode) {
       headerEl.after(menuEl);
+    }
+    if (openMenuName === 'settings' && !menuEl.classList.contains('hidden')) {
+      populateSettingsMenu();
+      positionMenu(settingsBtn);
     }
   };
 

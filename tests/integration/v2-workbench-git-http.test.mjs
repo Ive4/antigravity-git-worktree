@@ -1010,3 +1010,83 @@ test('Wave 2 review regressions: rebase --autostash 退出码 0 冲突阻断推�
   assert.equal(badLocaleRes.json.error.code, ERROR_CODES.INVALID_REQUEST);
 });
 
+test('Powertools integration: /api/integrations/powertools route, forceRefresh, 400 validation, snapshot field, and fail-safe degradation', async (t) => {
+  assert.ok(API_ROUTES.includes('/api/integrations/powertools'));
+
+  const { root, mainRepo } = await createBaseFixture('v2-powertools-http-');
+  const calls = [];
+  let shouldThrow = false;
+  const detectPowertoolsFn = async ({ forceRefresh = false } = {}) => {
+    calls.push({ forceRefresh });
+    if (shouldThrow) {
+      throw new Error('boom fs failure');
+    }
+    return {
+      status: 'active',
+      installed: true,
+      version: '2.20.23',
+      supportsComposerGitBar: true,
+      pluginEnabled: true,
+      composerGitBarEnabled: true,
+      settingsReadable: true,
+      checkedAt: 1795251200000 + calls.length,
+    };
+  };
+
+  const server = await startStandaloneServer({
+    port: 0,
+    preferencesPath: path.join(root, 'prefs.json'),
+    detectPowertoolsFn,
+  });
+  t.after(async () => {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  // 1) /api/snapshot includes powertools field
+  const snapRes = await postApi(server.url, '/api/snapshot', {
+    workspaceUris: [toFileUri(mainRepo)],
+  });
+  assert.equal(snapRes.response.status, 200);
+  assert.equal(snapRes.json.data.powertools.status, 'active');
+  assert.equal(snapRes.json.data.powertools.version, '2.20.23');
+
+  // 2) /api/integrations/powertools forwards forceRefresh
+  const ptRes = await postApi(server.url, '/api/integrations/powertools', {
+    forceRefresh: true,
+  });
+  assert.equal(ptRes.response.status, 200);
+  assert.equal(ptRes.json.data.status, 'active');
+  assert.equal(calls.at(-1).forceRefresh, true);
+
+  // 3) Invalid forceRefresh type returns 400 INVALID_REQUEST
+  const badRes = await postApi(server.url, '/api/integrations/powertools', {
+    forceRefresh: 'yes',
+  });
+  assert.equal(badRes.response.status, 400);
+  assert.equal(badRes.json.error.code, ERROR_CODES.INVALID_REQUEST);
+
+  // 4) Detector failure degrades gracefully to HTTP 200 unavailable on both endpoints
+  shouldThrow = true;
+  const degradedPt = await postApi(server.url, '/api/integrations/powertools', {
+    forceRefresh: true,
+  });
+  assert.equal(degradedPt.response.status, 200);
+  assert.equal(degradedPt.json.data.status, 'unavailable');
+  assert.equal(degradedPt.json.data.composerGitBarEnabled, false);
+
+  const degradedSnap = await postApi(server.url, '/api/snapshot', {
+    workspaceUris: [toFileUri(mainRepo)],
+    forceRefresh: true,
+  });
+  assert.equal(degradedSnap.response.status, 200);
+  assert.equal(degradedSnap.json.data.powertools.status, 'unavailable');
+
+  // 5) Mock fixture returns deterministic not_installed without calling real detector
+  const beforeMockCalls = calls.length;
+  const mockPt = await postApi(server.url, '/api/integrations/powertools?fixture=mock', {});
+  assert.equal(mockPt.response.status, 200);
+  assert.equal(mockPt.json.data.status, 'not_installed');
+  assert.equal(calls.length, beforeMockCalls);
+});
+

@@ -50,6 +50,10 @@ import {
 import {
   ALLOWED_UPDATE_STRATEGIES,
 } from './preferences.mjs';
+import {
+  createPowertoolsDetector,
+  createUnavailablePowertoolsState,
+} from './powertools-detect.mjs';
 
 export const API_ROUTES = Object.freeze([
   '/api/snapshot',
@@ -79,6 +83,7 @@ export const API_ROUTES = Object.freeze([
   '/api/conflict/dismiss-stash',
   '/api/worktree/remove',
   '/api/worktree/prune',
+  '/api/integrations/powertools',
 ]);
 
 const SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
@@ -245,7 +250,9 @@ async function queryWorktreesSummary(worktreePath) {
  *   discoverAndBuildSnapshot?: typeof discoverAndBuildSnapshotBase,
  *   fetchRepositoryFn?: typeof fetchRepository,
  *   hasPendingRepositoryWriteFn?: typeof hasPendingRepositoryWrite,
- *   runAgentApiFn?: typeof import('./git-runner.mjs').runAgentApi
+ *   runAgentApiFn?: typeof import('./git-runner.mjs').runAgentApi,
+ *   pluginRootDir?: string,
+ *   detectPowertoolsFn?: (options?: { forceRefresh?: boolean }) => Promise<object>
  * }} deps 后端核心组件依赖
  * @returns {{
  *   dispatch: (pathname: string, rawBody: unknown, context?: { fixture?: string | null, signal?: AbortSignal }) => Promise<{ statusCode: number, body: { ok: boolean, data?: unknown, error?: object } }>,
@@ -268,7 +275,29 @@ export function createApiRouter(deps) {
     fetchRepositoryFn = fetchRepository,
     hasPendingRepositoryWriteFn = hasPendingRepositoryWrite,
     runAgentApiFn,
+    pluginRootDir,
+    detectPowertoolsFn,
   } = deps;
+
+  const powertoolsDetector = createPowertoolsDetector({
+    pluginRootDir,
+    nowFn,
+  });
+  const runDetectPowertools = typeof detectPowertoolsFn === 'function'
+    ? detectPowertoolsFn
+    : (opts) => powertoolsDetector.detect(opts);
+
+  const safeDetectPowertools = async ({ forceRefresh = false } = {}) => {
+    try {
+      const result = await runDetectPowertools({ forceRefresh });
+      if (result && typeof result === 'object' && !Array.isArray(result) && typeof result.status === 'string') {
+        return result;
+      }
+      return createUnavailablePowertoolsState(nowFn());
+    } catch {
+      return createUnavailablePowertoolsState(nowFn());
+    }
+  };
 
   let currentActiveRepo = null;
   let lastWorkspaceUris = [...defaultWorkspaceUris];
@@ -623,6 +652,7 @@ export function createApiRouter(deps) {
           ...entry.snapshotData,
           activeRepo: applyActiveRepoRuntimeFlags(entry.snapshotData.activeRepo),
           watchState,
+          powertools: await safeDetectPowertools({ forceRefresh: false }),
           preferences,
         };
       }
@@ -632,6 +662,7 @@ export function createApiRouter(deps) {
     // 防止冷启动/切仓期间 git status 与 watcher 挂载之间的盲区漏掉文件变更。
     const snapshotStartRevision = eventBus.revision;
     let discoveredForCache = [];
+    const powertoolsPromise = safeDetectPowertools({ forceRefresh });
     const snapshotBase = await discoverAndBuildSnapshot({
       workspaceUris: effectiveUris,
       selectedRepoId,
@@ -648,6 +679,7 @@ export function createApiRouter(deps) {
         }
       },
     });
+    const powertools = await powertoolsPromise;
 
     const normalizedActiveRepo = applyActiveRepoRuntimeFlags(snapshotBase.activeRepo);
 
@@ -709,6 +741,7 @@ export function createApiRouter(deps) {
     return {
       ...snapshotData,
       watchState,
+      powertools,
       preferences,
     };
   };
@@ -1480,6 +1513,17 @@ export function createApiRouter(deps) {
     return preferencesStore.update(allowedPatch);
   };
 
+  const handlePowertoolsStatus = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const forceRefresh = assertOptionalBoolean(body.forceRefresh, 'forceRefresh') ?? false;
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.getPowertoolsStatus();
+    }
+
+    return safeDetectPowertools({ forceRefresh });
+  };
+
   const routeMap = new Map([
     ['/api/snapshot', handleSnapshot],
     ['/api/status', handleStatus],
@@ -1508,6 +1552,7 @@ export function createApiRouter(deps) {
     ['/api/conflict/dismiss-stash', handleConflictDismissStash],
     ['/api/worktree/remove', handleWorktreeRemove],
     ['/api/worktree/prune', handleWorktreePrune],
+    ['/api/integrations/powertools', handlePowertoolsStatus],
   ]);
 
   const dispatch = async (pathname, rawBody, context = {}) => {

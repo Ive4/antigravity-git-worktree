@@ -536,6 +536,8 @@ const bootstrapPanel = () => {
       ? localPrefs.autoFetchIntervalSec
       : DEFAULT_AUTO_FETCH_INTERVAL_SEC,
     snapshot: null,
+    powertools: null,
+    powertoolsChecking: false,
     worktreesSummarySignature: null,
     branchesData: null,
     branchesCacheKey: null,
@@ -1652,6 +1654,34 @@ const bootstrapPanel = () => {
     switchTab(TAB_ORDER[nextIdx], { focusTabButton: true });
   });
 
+  // --- 可选伴生插件（Agy Powertools）只读复检 ---
+  const handleRecheckPowertools = async () => {
+    if (state.powertoolsChecking) return;
+    state.powertoolsChecking = true;
+    renderHeader();
+    try {
+      const nextStatus = await apiClient.fetchPowertoolsStatus({ forceRefresh: true });
+      state.powertools = nextStatus;
+      if (state.snapshot) {
+        state.snapshot = { ...state.snapshot, powertools: nextStatus };
+      }
+    } catch {
+      state.powertools = {
+        status: 'unavailable',
+        installed: false,
+        version: null,
+        supportsComposerGitBar: false,
+        pluginEnabled: null,
+        composerGitBarEnabled: false,
+        settingsReadable: false,
+        checkedAt: Date.now(),
+      };
+    } finally {
+      state.powertoolsChecking = false;
+      renderHeader();
+    }
+  };
+
   // --- 视图组件实例化 ---
   const headerView = createHeaderView(
     {
@@ -1673,6 +1703,9 @@ const bootstrapPanel = () => {
       },
       onOpenBranches: () => switchTab('branches', { focusSearch: true }),
       onChangePreferences: applyPreferenceChanges,
+      onRecheckPowertools: () => {
+        void handleRecheckPowertools();
+      },
     },
   );
 
@@ -1894,6 +1927,8 @@ const bootstrapPanel = () => {
       selectedWorktreePath: state.selectedWorktreePath,
       changes: snapshot?.changes ?? null,
       preferences: getPreferencesObj(),
+      powertools: state.powertools ?? snapshot?.powertools ?? null,
+      powertoolsChecking: state.powertoolsChecking,
       isFetching: state.isFetching,
       isSyncing: state.pendingOp === 'sync' || state.pendingOp === 'update',
       pendingOp: state.pendingOp,
@@ -2255,6 +2290,7 @@ const bootstrapPanel = () => {
     }
 
     state.snapshot = nextSnapshot;
+    state.powertools = nextSnapshot?.powertools ?? state.powertools;
     state.revision = Number(nextSnapshot?.revision ?? 0);
     state.selectedRepoId = nextRepoId;
     state.worktreeSwitchPending = false;

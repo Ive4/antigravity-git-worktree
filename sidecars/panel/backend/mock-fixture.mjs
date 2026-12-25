@@ -809,6 +809,7 @@ export function createMockFixtureStore(options = {}) {
         degraded: false,
         reason: null,
       },
+      powertools: getPowertoolsStatus(),
       preferences,
     };
   };
@@ -1461,6 +1462,17 @@ export function createMockFixtureStore(options = {}) {
     return { revision: bump(), pruned: true };
   };
 
+  const getPowertoolsStatus = () => ({
+    status: 'not_installed',
+    installed: false,
+    version: null,
+    supportsComposerGitBar: false,
+    pluginEnabled: null,
+    composerGitBarEnabled: false,
+    settingsReadable: false,
+    checkedAt: 1795251200000,
+  });
+
   return {
     reset,
     getSnapshot,
@@ -1487,5 +1499,6 @@ export function createMockFixtureStore(options = {}) {
     dismissStash,
     removeWorktree,
     pruneWorktrees,
+    getPowertoolsStatus,
   };
 }
