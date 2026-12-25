@@ -96,7 +96,7 @@ When running multiple Antigravity conversations across separate Git Worktrees of
 
 - **Zero manual repo picker:** Subscribes to the host `workspace-change` event, probes workspace folders in parallel, and groups multiple Worktrees belonging to the same Repository via `git rev-parse --git-common-dir`.
 - **Live filesystem sync:** Watches `.git` metadata and working tree files via `fs.watch`. Any Git command executed in a terminal updates the panel automatically.
-- **Persistent Repositories view:** Lists every Repository in the current Workspace with its active branch, plus live sync counters (for example `0↓ 2↑`) on the active row. Click any row to switch repositories; click the sync indicator to sync or publish without touching uncommitted files.
+- **Compact header & multi-repo switcher:** The two-row header includes a Repository dropdown (static for single-repo, dropdown for multi-repo), a Worktree role badge, and clickable `↓N / ↑M` sync pills so you can update or push without touching uncommitted files.
 
 ## What You Get (V2 Compact Workbench)
 
