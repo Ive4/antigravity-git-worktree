@@ -785,7 +785,7 @@ const bootstrapPanel = () => {
         return;
       }
       if (event.key === 'Tab') {
-        const focusables = [...modalDialogEl.querySelectorAll('button, select, input, [tabindex]')];
+        const focusables = [...modalDialogEl.querySelectorAll('button:not(:disabled), select:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])')];
         if (focusables.length === 0) return;
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
@@ -1373,7 +1373,7 @@ const bootstrapPanel = () => {
     const t = getT();
     const endProgress = headerProgress.begin();
     state.pendingOp = 'ai-resolve';
-    renderConflictBanner();
+    renderAll();
     try {
       const payload = {
         worktreePath: activeRepo.worktreePath,
@@ -1401,7 +1401,7 @@ const bootstrapPanel = () => {
     } finally {
       endProgress();
       state.pendingOp = null;
-      renderConflictBanner();
+      renderAll();
     }
   };
 
@@ -2259,9 +2259,8 @@ const bootstrapPanel = () => {
     state.selectedRepoId = nextRepoId;
     state.worktreeSwitchPending = false;
     state.hasLoadedInitial = true;
-    state.worktreesSummarySignature = Array.isArray(nextSnapshot?.worktrees)
-      ? nextSnapshot.worktrees.map((wt) => `${wt.path}|${wt.branch ?? ''}|${wt.status}`).join('\n')
-      : null;
+    // 由首次 /api/status 采纳后端原始 signature 作为基线，避免前后端字段格式不一致导致快速刷新路径失效
+    state.worktreesSummarySignature = null;
     eventsBackoffMs = 1200;
 
     if (!state.hasSyncedInitialPrefs) {
