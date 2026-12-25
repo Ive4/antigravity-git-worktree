@@ -98,16 +98,22 @@ When running multiple Antigravity conversations across separate Git Worktrees of
 - **Live filesystem sync:** Watches `.git` metadata and working tree files via `fs.watch`. Any Git command executed in a terminal updates the panel automatically.
 - **Compact header & multi-repo switcher:** The two-row header includes a Repository dropdown (static for single-repo, dropdown for multi-repo), a Worktree role badge, and clickable `↓N / ↑M` sync pills so you can update or push without touching uncommitted files.
 
-## What You Get (V2 Compact Workbench)
+## What You Get (V2.1 Compact Workbench)
 
-Designed for the `320px–560px` Auxiliary Pane, V2 adopts the **A + C compact hybrid layout**: a two-row compact header + on-demand conflict banner + smart collapsible Worktree dock + focused three-tab workspace (`Changes / Graph / Branches`).
+Designed for the `320px–560px` Auxiliary Pane, V2.1 adopts the **A + C compact hybrid layout**: a two-row compact header + on-demand conflict banner + **collapsible multi-repo dock (auto-hidden for single-repo)** + smart collapsible Worktree dock + **focused two-tab workspace (`Changes / Graph`, with Branches merged into Graph)**.
 
 ### Compact Header & Update Engine (IDEA / GitToolBox Style)
 
-- **Repository & Worktree role indicator:** Static display for single-repo workspaces, dropdown switcher for multi-repo; shows the active `Worktree` role (`Main` / `Chat` / `Viewing`), plus a one-click **`↩ Back to chat`** pill when inspecting another Worktree.
+- **Repository & Worktree role indicator:** Static display for single-repo workspaces, dropdown switcher for multi-repo; shows the active `Worktree` role (`Main` / `Chat` / `Viewing`), plus a one-click **`↩ Back to chat`** pill when inspecting another Worktree. Clicking the header branch pill opens an **inline searchable branch selector** for instant local/remote switching.
 - **GitToolBox sync indicators & periodic background Fetch:** Runs silent `git fetch --all --prune` every `3 min` by default (configurable in `⚙` settings: `1 / 3 / 5 / 10 min / Off`), surfacing live `↓N` (behind, click to update) and `↑M` (ahead, click to push) pills.
 - **Split `Update ▾` button:** Supports **`Merge`**, **`Rebase`**, and **`Fast-forward only (ff-only)`** with a persisted **`Auto-Stash`** toggle; offers a quick Publish chip and explicit disabled reasons when no upstream is set or `HEAD` is detached.
 - **Optional companion detection (Agy Powertools):** If you also use [Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools) (`>= v2.20.0-beta.14`) and want the active branch shown persistently above the chat composer, enable **Composer Git Bar (Beta)** in **Powertools → Settings**. This plugin performs a strictly **read-only** check of installation, capability, and toggle state (zero CDP, never writes to Powertools files), surfaced at the bottom of the `⚙` Settings menu with a **Re-check** button; when absent, unsupported, or unreadable, Git Graph runs cleanly in standalone mode.
+
+### Collapsible Multi-Repo Dock (V2.1)
+
+- **Auto-hides for single-repo workspaces (`0px`):** Lists all discovered repositories with persisted collapse preference; click any row to switch the active view.
+- **Per-repo inline branch selector (`[⎇ branch ▾]`):** Search and switch local or remote branches (such as `origin/V1`, auto-creating a tracking branch) directly on any repo row without switching the active view.
+- **Cross-repo batch actions:** Header actions offer **`Sync Branch`** (aggregates matching local/remote branch names across repos with per-repo error/occupancy isolation) and **`Update All`** (updates all eligible repos using the configured strategy and Auto-Stash preference, skipping conflicted or upstream-less repos).
 
 ### Smart Worktree Dock (A + C Hybrid)
 
@@ -115,11 +121,12 @@ Designed for the `320px–560px` Auxiliary Pane, V2 adopts the **A + C compact h
 - **8-tier lifecycle status & safe cleanup:** Distinguishes prunable, conflicted, main, active dirty (still surfacing extra `+N unmerged` and `↗ Merge`), unmerged, unpushed, safe-to-clean, and clean. Click rows to inspect; `✕ Clean` is offered only for clean, merged, non-main, non-conversation, unlocked Worktrees (with safe `git branch -d` checked by default); stale entries expose header **`Prune`**.
 - **Graceful stale fallback:** Refreshing after an inspected Worktree is removed externally automatically falls back to the conversation Worktree with a toast notice.
 
-### Three-Tab Focused Workspace
+### Two-Tab Focused Workspace (`Changes | Graph`)
 
 - **Changes:** Eliminates duplicate headings; pinned commit message box (`Ctrl/Cmd + Enter`) with smart primary action (Commit / confirm Stage All & Commit / Publish Branch / Sync Changes); pinned `Merge Conflicts` group with per-file **`Mark Resolved`** (`git add`); `26px` row height, `MM` dual-state protection, safe discard & danger untracked delete modals, virtual scrolling above `500` rows, and `5,000`-entry truncation guard.
-- **Graph:** Swimlane layout ported from VS Code's `scmHistory.ts`, updated to **`26px` row height**; **Auto / All** scope toggle, Incoming/Outgoing Changes virtual rows, inline expanded file lists, minimal-occlusion Markdown commit card (author, co-authors, diff stats, copy full SHA), and **`Cherry-pick` actions on both row hover and the commit detail card**.
-- **Branches:** Instant local search, **`+ New Branch`** modal, collapsible `Local Branches` / `Remote Branches` groups, and `wt:` occupancy badges; supports local switching, checking out remote branches (preserving full slashed names like `origin/feature/v1-auth` → `feature/v1-auth`), `Merge`, and safe delete (`-d`) with secondary confirmation for force delete (`-D`).
+- **Graph (with merged Branches):** Swimlane layout ported from VS Code's `scmHistory.ts`, updated to **`26px` row height**; **Auto / All** scope toggle, Incoming/Outgoing Changes virtual rows, inline expanded file lists, minimal-occlusion Markdown commit card (author, co-authors, diff stats, copy full SHA), and **`Cherry-pick` actions on both row hover and the commit detail card**.
+  - **Collapsible inline Branches drawer (collapsed by default, persisted):** Click **`Branches (N)`** in the Graph toolbar to open instant local search, **`+ New Branch`** modal, collapsible `Local Branches` / `Remote Branches` groups, and `wt:` occupancy badges; supports local switching, checking out remote branches (preserving full slashed names like `origin/feature/v1-auth` → `feature/v1-auth`), `Merge`, and safe delete (`-d`) with secondary confirmation for force delete (`-D`).
+  - **Clickable ref badges:** Click any branch or tag badge directly on a commit row to open a quick action menu (switch / checkout local / view Worktree / merge into current branch / new branch from ref / delete local branch).
 
 ### Conflict Loop & AI Resolution
 

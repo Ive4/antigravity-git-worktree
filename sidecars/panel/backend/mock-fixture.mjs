@@ -562,6 +562,15 @@ function createInitialMockRepositories() {
         lastCommitSubject: 'docs: sync upstream changelog',
         lastCommitTime: 1795250800,
       },
+      {
+        name: 'origin/V1',
+        remote: 'origin',
+        shortName: 'V1',
+        fullRef: 'refs/remotes/origin/V1',
+        oid: docsHeadSha,
+        lastCommitSubject: 'docs: V1 release baseline',
+        lastCommitTime: 1795240000,
+      },
     ],
     commits: [
       {
@@ -1473,6 +1482,154 @@ export function createMockFixtureStore(options = {}) {
     checkedAt: 1795251200000,
   });
 
+  const batchCheckout = (params = {}) => {
+    const branch = typeof params.branch === 'string' ? params.branch.trim() : '';
+    if (!branch) {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, 'branch must be a non-empty string.');
+    }
+    const targetPaths = Array.isArray(params.worktreePaths) && params.worktreePaths.length > 0
+      ? new Set(params.worktreePaths.map(normalizeMockKey))
+      : null;
+
+    const targetRepos = targetPaths
+      ? repositories.filter((r) => targetPaths.has(normalizeMockKey(r.worktreePath)))
+      : repositories;
+
+    const results = [];
+    const summary = { switched: 0, already: 0, skipped: 0, failed: 0 };
+
+    for (const repo of targetRepos) {
+      if (repo.isBare) {
+        results.push({ repoId: repo.id, repoName: repo.name, worktreePath: repo.worktreePath, outcome: 'skipped', reason: 'bare' });
+        summary.skipped += 1;
+        continue;
+      }
+      const convWt = repo.worktrees.find((wt) => wt.isConversation) ?? repo.worktrees[0];
+      if (convWt && (convWt.changes.conflicted.length > 0 || convWt.inProgressOp !== null)) {
+        results.push({
+          repoId: repo.id,
+          repoName: repo.name,
+          worktreePath: repo.worktreePath,
+          outcome: 'failed',
+          code: ERROR_CODES.CONFLICT_BLOCKED,
+          message: 'Conflict in progress.',
+        });
+        summary.failed += 1;
+        continue;
+      }
+      try {
+        const localMatch = repo.localBranches.find((b) => b.name === branch);
+        if (localMatch) {
+          if (repo.branch === branch) {
+            results.push({ repoId: repo.id, repoName: repo.name, worktreePath: repo.worktreePath, outcome: 'already' });
+            summary.already += 1;
+            continue;
+          }
+          const occupied = repo.worktrees.some((wt) => !wt.prunable && wt.branch === branch && normalizeMockKey(wt.path) !== normalizeMockKey(repo.worktreePath));
+          if (occupied) {
+            results.push({ repoId: repo.id, repoName: repo.name, worktreePath: repo.worktreePath, outcome: 'skipped', reason: 'occupied_in_worktree' });
+            summary.skipped += 1;
+            continue;
+          }
+          checkoutBranch({ worktreePath: repo.worktreePath, branch, isRemote: false });
+          results.push({ repoId: repo.id, repoName: repo.name, worktreePath: repo.worktreePath, outcome: 'switched' });
+          summary.switched += 1;
+          continue;
+        }
+        const remoteMatch = repo.remoteBranches.find((r) => r.shortName === branch);
+        if (!remoteMatch) {
+          results.push({ repoId: repo.id, repoName: repo.name, worktreePath: repo.worktreePath, outcome: 'skipped', reason: 'not_found' });
+          summary.skipped += 1;
+          continue;
+        }
+        checkoutBranch({
+          worktreePath: repo.worktreePath,
+          isRemote: true,
+          localName: branch,
+          remoteRef: remoteMatch.name,
+        });
+        results.push({ repoId: repo.id, repoName: repo.name, worktreePath: repo.worktreePath, outcome: 'switched', fromRemote: remoteMatch.name });
+        summary.switched += 1;
+      } catch (error) {
+        const code = error instanceof AppError ? error.code : ERROR_CODES.UNKNOWN_ERROR;
+        const message = error instanceof Error ? error.message : String(error);
+        results.push({
+          repoId: repo.id,
+          repoName: repo.name,
+          worktreePath: repo.worktreePath,
+          outcome: 'failed',
+          code,
+          message,
+        });
+        summary.failed += 1;
+      }
+    }
+
+    return { branch, results, summary, revision: currentRevision() };
+  };
+
+  const batchUpdate = (params = {}) => {
+    const strategy = params.strategy ?? 'merge';
+    const autoStash = params.autoStash !== false;
+    const targetPaths = Array.isArray(params.worktreePaths) && params.worktreePaths.length > 0
+      ? new Set(params.worktreePaths.map(normalizeMockKey))
+      : null;
+
+    const targetRepos = targetPaths
+      ? repositories.filter((r) => targetPaths.has(normalizeMockKey(r.worktreePath)))
+      : repositories;
+
+    const results = [];
+    const summary = { updated: 0, upToDate: 0, conflict: 0, skipped: 0, failed: 0 };
+
+    for (const repo of targetRepos) {
+      if (repo.isBare) {
+        results.push({ repoId: repo.id, repoName: repo.name, worktreePath: repo.worktreePath, outcome: 'skipped', reason: 'bare' });
+        summary.skipped += 1;
+        continue;
+      }
+      const convWt = repo.worktrees.find((wt) => wt.isConversation) ?? repo.worktrees[0];
+      if (convWt && (convWt.changes.conflicted.length > 0 || convWt.inProgressOp !== null)) {
+        results.push({ repoId: repo.id, repoName: repo.name, worktreePath: repo.worktreePath, outcome: 'skipped', reason: 'conflict' });
+        summary.skipped += 1;
+        continue;
+      }
+      if (!convWt?.upstream) {
+        results.push({ repoId: repo.id, repoName: repo.name, worktreePath: repo.worktreePath, outcome: 'skipped', reason: 'no_upstream' });
+        summary.skipped += 1;
+        continue;
+      }
+      try {
+        const res = update({ worktreePath: convWt.path, strategy, autoStash });
+        if (res.outcome === 'conflict') summary.conflict += 1;
+        else if (res.outcome === 'updated') summary.updated += 1;
+        else summary.upToDate += 1;
+        results.push({
+          repoId: repo.id,
+          repoName: repo.name,
+          worktreePath: repo.worktreePath,
+          outcome: res.outcome,
+          autoStashed: Boolean(res.autoStashed),
+          ...(res.operation ? { operation: res.operation } : {}),
+        });
+      } catch (error) {
+        const code = error instanceof AppError ? error.code : ERROR_CODES.UNKNOWN_ERROR;
+        const message = error instanceof Error ? error.message : String(error);
+        results.push({
+          repoId: repo.id,
+          repoName: repo.name,
+          worktreePath: repo.worktreePath,
+          outcome: 'failed',
+          code,
+          message,
+        });
+        summary.failed += 1;
+      }
+    }
+
+    return { results, summary, revision: currentRevision() };
+  };
+
   return {
     reset,
     getSnapshot,
@@ -1499,6 +1656,8 @@ export function createMockFixtureStore(options = {}) {
     dismissStash,
     removeWorktree,
     pruneWorktrees,
+    batchCheckout,
+    batchUpdate,
     getPowertoolsStatus,
   };
 }

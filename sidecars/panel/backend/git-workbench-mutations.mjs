@@ -10,6 +10,7 @@ import {
   detectBaseBranch,
   detectInProgressOp,
   parseRemoteBranchName,
+  queryBranches,
   queryRemotes,
   queryWorktreeStatus,
   queryWorktreesOverview,
@@ -24,6 +25,7 @@ import {
   runGitNetwork,
   runGitRead,
   runGitWrite,
+  toAppError,
 } from './git-runner.mjs';
 
 const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
@@ -1252,4 +1254,242 @@ export async function pruneWorktrees(params) {
     });
     return { pruned: true };
   });
+}
+
+/**
+ * 批量将多个 Repository 切换到指定同名本地或远端分支；单个仓库失败或不可切时隔离记录而不中断其余仓库。
+ *
+ * @param {{
+ *   repos: Array<{ id: string, name: string, worktreePath: string | null, gitCommonDir?: string | null, isBare?: boolean }>,
+ *   branch: string,
+ *   timeoutMs?: number,
+ *   runGitRead?: typeof runGitRead,
+ *   runGitWrite?: typeof runGitWrite,
+ *   lockRetryDelaysMs?: number[],
+ *   sleepFn?: (ms: number) => Promise<void>
+ * }} params 批量切换参数
+ * @returns {Promise<{
+ *   branch: string,
+ *   results: Array<{ repoId: string, repoName: string, worktreePath: string | null, outcome: 'switched' | 'already' | 'skipped' | 'failed', reason?: string, fromRemote?: string, code?: string, message?: string }>,
+ *   summary: { switched: number, already: number, skipped: number, failed: number }
+ * }>} 逐仓库执行明细与统计摘要
+ */
+export async function batchCheckoutRepos(params) {
+  const branch = assertValidRefToken(params?.branch, 'branch');
+  const repos = Array.isArray(params?.repos) ? params.repos : [];
+  const runReadFn = params?.runGitRead ?? runGitRead;
+  const runWriteFn = params?.runGitWrite ?? runGitWrite;
+
+  const results = [];
+  const summary = { switched: 0, already: 0, skipped: 0, failed: 0 };
+
+  for (const repo of repos) {
+    const repoId = repo?.id ?? '';
+    const repoName = repo?.name ?? repoId;
+    const wtPath = repo?.worktreePath ?? null;
+
+    if (!repo || repo.isBare || !wtPath) {
+      results.push({ repoId, repoName, worktreePath: wtPath, outcome: 'skipped', reason: 'bare' });
+      summary.skipped += 1;
+      continue;
+    }
+
+    try {
+      const commonDir = resolveCommonDir(wtPath, repo.gitCommonDir);
+      const discoveredWorktrees = await listDiscoveredWorktrees(wtPath, commonDir, runReadFn, params?.timeoutMs);
+      const branches = await queryBranches(wtPath, discoveredWorktrees, {
+        timeoutMs: params?.timeoutMs,
+        runGitRead: runReadFn,
+      });
+
+      const localMatch = branches.local.find((item) => item.name === branch);
+      if (localMatch) {
+        if (localMatch.isCurrent) {
+          results.push({ repoId, repoName, worktreePath: wtPath, outcome: 'already' });
+          summary.already += 1;
+          continue;
+        }
+        if (localMatch.checkedOutWorktreePath) {
+          results.push({
+            repoId,
+            repoName,
+            worktreePath: wtPath,
+            outcome: 'skipped',
+            reason: 'occupied_in_worktree',
+          });
+          summary.skipped += 1;
+          continue;
+        }
+        await checkoutBranch({
+          worktreePath: wtPath,
+          gitCommonDir: commonDir,
+          discoveredWorktrees,
+          branch,
+          isRemote: false,
+          timeoutMs: params?.timeoutMs,
+          runGitRead: runReadFn,
+          runGitWrite: runWriteFn,
+          lockRetryDelaysMs: params?.lockRetryDelaysMs,
+          sleepFn: params?.sleepFn,
+        });
+        results.push({ repoId, repoName, worktreePath: wtPath, outcome: 'switched' });
+        summary.switched += 1;
+        continue;
+      }
+
+      const remoteCandidates = branches.remote.filter((item) => item.shortName === branch);
+      const remoteMatch = remoteCandidates.find((item) => item.remote === 'origin') ?? remoteCandidates[0] ?? null;
+      if (!remoteMatch) {
+        results.push({ repoId, repoName, worktreePath: wtPath, outcome: 'skipped', reason: 'not_found' });
+        summary.skipped += 1;
+        continue;
+      }
+
+      await checkoutBranch({
+        worktreePath: wtPath,
+        gitCommonDir: commonDir,
+        discoveredWorktrees,
+        isRemote: true,
+        localName: branch,
+        remoteRef: remoteMatch.name,
+        timeoutMs: params?.timeoutMs,
+        runGitRead: runReadFn,
+        runGitWrite: runWriteFn,
+        lockRetryDelaysMs: params?.lockRetryDelaysMs,
+        sleepFn: params?.sleepFn,
+      });
+      results.push({
+        repoId,
+        repoName,
+        worktreePath: wtPath,
+        outcome: 'switched',
+        fromRemote: remoteMatch.name,
+      });
+      summary.switched += 1;
+    } catch (error) {
+      const appErr = toAppError(error);
+      results.push({
+        repoId,
+        repoName,
+        worktreePath: wtPath,
+        outcome: 'failed',
+        code: appErr.code,
+        message: appErr.message,
+      });
+      summary.failed += 1;
+    }
+  }
+
+  return { branch, results, summary };
+}
+
+/**
+ * 批量按统一策略更新多个 Repository（跳过裸仓、无上游、游离 HEAD 与冲突态仓库，单仓失败不中断其余仓库）。
+ *
+ * @param {{
+ *   repos: Array<{ id: string, name: string, worktreePath: string | null, gitCommonDir?: string | null, gitDir?: string | null, isBare?: boolean }>,
+ *   strategy?: 'merge' | 'rebase' | 'ff-only',
+ *   autoStash?: boolean,
+ *   timeoutMs?: number,
+ *   runGitRead?: typeof runGitRead,
+ *   runGitWrite?: typeof runGitWrite,
+ *   runGitNetwork?: typeof runGitNetwork,
+ *   lockRetryDelaysMs?: number[],
+ *   sleepFn?: (ms: number) => Promise<void>
+ * }} params 批量更新参数
+ * @returns {Promise<{
+ *   results: Array<{ repoId: string, repoName: string, worktreePath: string | null, outcome: 'updated' | 'up-to-date' | 'conflict' | 'skipped' | 'failed', reason?: string, autoStashed?: boolean, operation?: string, code?: string, message?: string }>,
+ *   summary: { updated: number, upToDate: number, conflict: number, skipped: number, failed: number }
+ * }>} 逐仓库更新明细与统计摘要
+ */
+export async function batchUpdateRepos(params) {
+  const repos = Array.isArray(params?.repos) ? params.repos : [];
+  const strategy = VALID_UPDATE_STRATEGIES.includes(params?.strategy) ? params.strategy : 'merge';
+  const autoStash = params?.autoStash !== false;
+  const runReadFn = params?.runGitRead ?? runGitRead;
+  const runWriteFn = params?.runGitWrite ?? runGitWrite;
+  const runNetworkFn = params?.runGitNetwork ?? runGitNetwork;
+
+  const results = [];
+  const summary = { updated: 0, upToDate: 0, conflict: 0, skipped: 0, failed: 0 };
+
+  for (const repo of repos) {
+    const repoId = repo?.id ?? '';
+    const repoName = repo?.name ?? repoId;
+    const wtPath = repo?.worktreePath ?? null;
+
+    if (!repo || repo.isBare || !wtPath) {
+      results.push({ repoId, repoName, worktreePath: wtPath, outcome: 'skipped', reason: 'bare' });
+      summary.skipped += 1;
+      continue;
+    }
+
+    try {
+      const commonDir = resolveCommonDir(wtPath, repo.gitCommonDir);
+      const gitDir = resolveWorktreeGitDir(wtPath, repo.gitDir, commonDir);
+      const [statusRes, op] = await Promise.all([
+        queryWorktreeStatus(wtPath, { timeoutMs: params?.timeoutMs, runGitRead: runReadFn }),
+        detectInProgressOp(gitDir),
+      ]);
+
+      if ((statusRes.changes?.conflicted?.length ?? 0) > 0 || op !== null) {
+        results.push({ repoId, repoName, worktreePath: wtPath, outcome: 'skipped', reason: 'conflict' });
+        summary.skipped += 1;
+        continue;
+      }
+
+      if (
+        statusRes.branchInfo.isDetached
+        || statusRes.branchInfo.isUnborn
+        || !statusRes.branchInfo.upstream
+      ) {
+        results.push({ repoId, repoName, worktreePath: wtPath, outcome: 'skipped', reason: 'no_upstream' });
+        summary.skipped += 1;
+        continue;
+      }
+
+      const res = await updateBranch({
+        worktreePath: wtPath,
+        gitCommonDir: commonDir,
+        gitDir,
+        strategy,
+        autoStash,
+        timeoutMs: params?.timeoutMs,
+        runGitRead: runReadFn,
+        runGitWrite: runWriteFn,
+        runGitNetwork: runNetworkFn,
+        lockRetryDelaysMs: params?.lockRetryDelaysMs,
+        sleepFn: params?.sleepFn,
+      });
+
+      if (res.outcome === 'conflict') {
+        summary.conflict += 1;
+      } else if (res.outcome === 'updated') {
+        summary.updated += 1;
+      } else {
+        summary.upToDate += 1;
+      }
+      results.push({
+        repoId,
+        repoName,
+        worktreePath: wtPath,
+        outcome: res.outcome,
+        autoStashed: Boolean(res.autoStashed),
+        ...(res.operation ? { operation: res.operation } : {}),
+      });
+    } catch (error) {
+      const appErr = toAppError(error);
+      results.push({
+        repoId,
+        repoName,
+        worktreePath: wtPath,
+        outcome: 'failed',
+        code: appErr.code,
+        message: appErr.message,
+      });
+      summary.failed += 1;
+    }
+  }
+
+  return { results, summary };
 }

@@ -113,7 +113,7 @@ test('runAgentApi 使用无 shell 参数数组调用 agentapi 并在 ENOENT/超�
 });
 
 test('V2 preferences 常量、白名单校验、非法值拒绝与旧文件默认值回填', async (t) => {
-  assert.deepEqual(ALLOWED_TABS, ['changes', 'graph', 'branches']);
+  assert.deepEqual(ALLOWED_TABS, ['changes', 'graph']);
   assert.deepEqual(ALLOWED_UPDATE_STRATEGIES, ['merge', 'rebase', 'ff-only']);
   assert.deepEqual(ALLOWED_AUTO_FETCH_INTERVALS, [0, 60, 180, 300, 600]);
   assert.deepEqual(DEFAULT_PREFERENCES, {
@@ -121,22 +121,28 @@ test('V2 preferences 常量、白名单校验、非法值拒绝与旧文件默�
     graphScope: 'auto',
     splitRatio: 0.42,
     activeTab: 'changes',
+    reposCollapsed: false,
     worktreesCollapsed: false,
+    graphBranchesOpen: false,
     defaultUpdateStrategy: 'merge',
     autoStashOnUpdate: true,
     autoFetchIntervalSec: 180,
   });
 
   const patch = validatePreferencesPatch({
-    activeTab: 'branches',
+    activeTab: 'graph',
+    reposCollapsed: true,
     worktreesCollapsed: true,
+    graphBranchesOpen: true,
     defaultUpdateStrategy: 'rebase',
     autoStashOnUpdate: false,
     autoFetchIntervalSec: 300,
   });
   assert.deepEqual(patch, {
-    activeTab: 'branches',
+    activeTab: 'graph',
+    reposCollapsed: true,
     worktreesCollapsed: true,
+    graphBranchesOpen: true,
     defaultUpdateStrategy: 'rebase',
     autoStashOnUpdate: false,
     autoFetchIntervalSec: 300,
@@ -145,8 +151,11 @@ test('V2 preferences 常量、白名单校验、非法值拒绝与旧文件默�
   assert.equal(validatePreferencesPatch({ autoFetchIntervalSec: 0 }).autoFetchIntervalSec, 0);
 
   for (const invalidPatch of [
+    { activeTab: 'branches' },
     { activeTab: 'stash' },
+    { reposCollapsed: 'yes' },
     { worktreesCollapsed: 'yes' },
+    { graphBranchesOpen: 1 },
     { defaultUpdateStrategy: 'squash' },
     { autoStashOnUpdate: 1 },
     { autoFetchIntervalSec: 45 },
@@ -163,7 +172,7 @@ test('V2 preferences 常量、白名单校验、非法值拒绝与旧文件默�
   t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
   const prefsPath = path.join(tempDir, 'prefs.json');
 
-  // 旧版偏好文件缺失全部 V2 字段时自动回填默认值
+  // 旧版偏好文件缺失全部 V2/V2.1 字段时自动回填默认值
   fs.writeFileSync(prefsPath, JSON.stringify({ locale: 'en', graphScope: 'all', splitRatio: 0.5 }), 'utf8');
   const store = createPreferencesStore({ filePath: prefsPath });
   assert.deepEqual(await store.load(), {
@@ -171,18 +180,31 @@ test('V2 preferences 常量、白名单校验、非法值拒绝与旧文件默�
     graphScope: 'all',
     splitRatio: 0.5,
     activeTab: 'changes',
+    reposCollapsed: false,
     worktreesCollapsed: false,
+    graphBranchesOpen: false,
     defaultUpdateStrategy: 'merge',
     autoStashOnUpdate: true,
     autoFetchIntervalSec: 180,
   });
 
-  // 磁盘上存在非法 V2 字段时回落为默认值
+  // 旧版 activeTab: 'branches' 自动迁移为 'graph'
+  fs.writeFileSync(prefsPath, JSON.stringify({ activeTab: 'branches' }), 'utf8');
+  assert.deepEqual(await store.load(), {
+    ...DEFAULT_PREFERENCES,
+    activeTab: 'graph',
+    reposCollapsed: false,
+    graphBranchesOpen: false,
+  });
+
+  // 磁盘上存在非法 V2/V2.1 字段时回落为默认值
   fs.writeFileSync(
     prefsPath,
     JSON.stringify({
       activeTab: 'invalid',
+      reposCollapsed: 'nope',
       worktreesCollapsed: 'nope',
+      graphBranchesOpen: 'open',
       defaultUpdateStrategy: 'ff',
       autoStashOnUpdate: 'true',
       autoFetchIntervalSec: 99,
@@ -193,7 +215,9 @@ test('V2 preferences 常量、白名单校验、非法值拒绝与旧文件默�
 
   const updated = await store.update({
     activeTab: 'graph',
+    reposCollapsed: true,
     worktreesCollapsed: true,
+    graphBranchesOpen: true,
     defaultUpdateStrategy: 'ff-only',
     autoStashOnUpdate: false,
     autoFetchIntervalSec: 60,
@@ -201,7 +225,9 @@ test('V2 preferences 常量、白名单校验、非法值拒绝与旧文件默�
   assert.deepEqual(updated, {
     ...DEFAULT_PREFERENCES,
     activeTab: 'graph',
+    reposCollapsed: true,
     worktreesCollapsed: true,
+    graphBranchesOpen: true,
     defaultUpdateStrategy: 'ff-only',
     autoStashOnUpdate: false,
     autoFetchIntervalSec: 60,

@@ -588,7 +588,7 @@ test('V2 E2E (mock fixture): responsive dark/light matrix, worktrees dock, branc
   })()`);
   assert.equal(stylesLoaded, true, 'styles.css must load with non-empty CSS rules');
 
-  // 1) 320 / 360 / 420 / 560 响应式 × Dark / Light 双主题零横向溢出（覆盖三个标签）
+  // 1) 320 / 360 / 420 / 560 响应式 × Dark / Light 双主题零横向溢出（覆盖变更、图谱及图谱内分支抽屉）
   for (const theme of ['dark', 'light']) {
     await page.evaluate(`(() => {
       document.documentElement.setAttribute('data-theme-mode', ${JSON.stringify(theme)});
@@ -603,15 +603,101 @@ test('V2 E2E (mock fixture): responsive dark/light matrix, worktrees dock, branc
     await page.waitFor('document.querySelectorAll("[data-testid=commit-row]").length > 0', { description: 'graph rows rendered' });
     await assertNoOverflow(page, `graph-${theme}`);
 
-    await page.clickSelector('[data-testid="tab-branches"]');
-    await page.waitFor('document.querySelectorAll("[data-testid=branch-row-remote]").length > 0', { description: 'branch rows rendered' });
-    await assertNoOverflow(page, `branches-${theme}`);
+    const drawerClosed = await page.evaluate(
+      'document.getElementById("graph-branches-drawer")?.classList.contains("hidden")',
+    );
+    if (drawerClosed) {
+      await page.clickSelector('[data-testid="graph-branches-toggle-btn"]');
+    }
+    await page.waitFor(
+      '!document.getElementById("graph-branches-drawer").classList.contains("hidden") && document.querySelectorAll("[data-testid=branch-row-remote]").length > 0',
+      { description: 'graph branches drawer opened with remote rows' },
+    );
+    await assertNoOverflow(page, `graph-branches-${theme}`);
+    await page.clickSelector('[data-testid="graph-branches-toggle-btn"]');
+    await page.waitFor(
+      'document.getElementById("graph-branches-drawer").classList.contains("hidden")',
+      { description: 'graph branches drawer collapsed again' },
+    );
   }
   await page.clickSelector('[data-testid="tab-changes"]');
   await page.evaluate(`(() => {
     document.documentElement.setAttribute('data-theme-mode', 'dark');
     document.documentElement.setAttribute('data-theme', 'dark');
   })()`);
+
+  // 1.5) V2.1 多仓库常驻折叠态势条：显示双仓、折叠持久化、免切仓行内分支选择器与批量操作入口
+  await page.waitFor(
+    '!document.getElementById("section-repos").classList.contains("hidden") && document.querySelectorAll("[data-testid=repos-dock-row]").length === 2',
+    { description: 'multi-repo dock visible with 2 mock repositories' },
+  );
+  const initialRepoNames = await page.evaluate(
+    '[...document.querySelectorAll("[data-testid=repos-dock-row] .gw-repo-dock-name")].map((el) => el.textContent)',
+  );
+  assert.deepEqual(initialRepoNames, ['antigravity-git-worktree', 'docs-portal']);
+
+  await page.clickSelector('[data-testid="repos-toggle-btn"]');
+  await page.waitFor(
+    'document.getElementById("section-repos").classList.contains("is-collapsed") && document.getElementById("section-repos-body").classList.contains("hidden")',
+    { description: 'repos dock collapsed' },
+  );
+  await sleep(260);
+  await page.navigate(`${server.url}/?fixture=mock&theme=dark`);
+  await page.waitFor(
+    '!document.getElementById("workbench")?.classList.contains("hidden") && document.getElementById("section-repos").classList.contains("is-collapsed")',
+    { description: 'repos collapsed preference persisted across reload' },
+  );
+  await page.clickSelector('[data-testid="repos-toggle-btn"]');
+  await page.waitFor(
+    'document.querySelectorAll("[data-testid=repos-dock-row]").length === 2',
+    { description: 'repos dock expanded again' },
+  );
+  await sleep(260);
+
+  // 非活跃仓库 docs-portal 行内切换至 origin/V1，不切换当前活跃仓库视图
+  const docsRepoId = 'd:/mock-workspace/docs-portal/.git';
+  await page.clickSelector(`[data-testid="repo-branch-select-btn"][data-repo-id="${docsRepoId}"]`);
+  await page.waitFor(
+    '!document.getElementById("branch-picker-menu").classList.contains("hidden") && document.querySelectorAll("[data-testid=branch-picker-remote-item]").length > 0',
+    { description: 'docs-portal inline branch picker opened' },
+  );
+  await page.waitFor(
+    'document.activeElement?.dataset?.testid === "branch-picker-search"',
+    { description: 'branch picker search auto-focused for docs-portal' },
+  );
+  await page.insertText('V1');
+  await page.waitFor(
+    'Boolean(document.querySelector(\'[data-testid="branch-picker-remote-item"][data-branch-name="origin/V1"]\'))',
+    { description: 'origin/V1 visible in docs-portal inline branch picker' },
+  );
+  await page.clickSelector('[data-testid="branch-picker-remote-item"][data-branch-name="origin/V1"]');
+  await page.waitFor(
+    `document.querySelector('[data-testid="repo-branch-select-btn"][data-repo-id="${docsRepoId}"] .gw-repo-branch-select-label')?.textContent?.trim() === "V1"`,
+    { description: 'docs-portal switched to V1 inline' },
+  );
+  const activeRepoAfterInlineSwitch = await page.evaluate(
+    'document.querySelector("[data-testid=header-repo-btn]")?.textContent?.trim() || ""',
+  );
+  assert.match(activeRepoAfterInlineSwitch, /antigravity-git-worktree/, 'Inline branch switch on non-active repo must not switch active view');
+
+  // 批量「同步切分支」弹出汇总候选列表
+  await page.clickSelector('[data-testid="repos-batch-checkout-btn"]');
+  await page.waitFor(
+    '!document.getElementById("branch-picker-menu").classList.contains("hidden") && document.querySelectorAll("[data-testid=branch-picker-batch-item]").length > 0',
+    { description: 'batch checkout picker opened with aggregated branches' },
+  );
+  await page.evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
+  await page.waitFor(
+    'document.getElementById("branch-picker-menu").classList.contains("hidden")',
+    { description: 'batch checkout picker closed via Escape' },
+  );
+
+  // 批量「全部更新」触发并展示结果提示
+  await page.clickSelector('[data-testid="repos-batch-update-btn"]');
+  await page.waitFor(
+    '[...document.querySelectorAll("[data-testid=toast-success], [data-testid=toast-warning]")].some((el) => /(全部更新完成|已更新|Update all:)/i.test(el.textContent || ""))',
+    { description: 'batch update toast displayed' },
+  );
 
   // 2) Worktree 态势条：默认显示 3 项（main, feat/auth, fix/gap），折叠为 28px 单行摘要且偏好持久化
   const initialWtNames = await page.evaluate(
@@ -670,31 +756,67 @@ test('V2 E2E (mock fixture): responsive dark/light matrix, worktrees dock, branc
     { description: 'fix/gap removed from worktrees dock' },
   );
 
-  // 4) 分支标签页：顶栏分支胶囊切换并聚焦搜索 -> 过滤 V1 -> 检出 origin/V1 -> 检出 origin/feature/v1-auth（Review Focus #1）-> 新建分支
+  // 4) 顶栏行内分支选择器 + 图谱内置分支抽屉：顶栏胶囊搜索检出 origin/V1 -> 图谱抽屉检出 origin/feature/v1-auth（Review Focus #1）-> 新建分支
   await page.clickSelector('[data-testid="header-branch-btn"]');
   await page.waitFor(
-    '!document.getElementById("tab-panel-branches").classList.contains("hidden") && document.querySelectorAll("[data-testid=branch-row-remote]").length >= 3',
-    { description: 'branches tab opened via header branch pill' },
+    '!document.getElementById("branch-picker-menu").classList.contains("hidden") && document.querySelectorAll("[data-testid=branch-picker-remote-item]").length >= 3',
+    { description: 'inline branch picker opened via header branch pill' },
   );
   await page.waitFor(
-    'document.activeElement?.dataset?.testid === "branches-search-input"',
-    { description: 'branch search input auto-focused' },
+    'document.activeElement?.dataset?.testid === "branch-picker-search"',
+    { description: 'header branch picker search auto-focused' },
   );
   await page.insertText('V1');
   await page.waitFor(
-    'document.querySelectorAll("[data-testid=branch-row-remote]").length === 2',
-    { description: 'filtered remote branches matching V1' },
+    'document.querySelectorAll("[data-testid=branch-picker-remote-item]").length === 2',
+    { description: 'filtered remote branches matching V1 in header picker' },
   );
 
   // 检出 origin/V1 -> 本地跟踪分支 V1 创建并激活
-  await page.clickSelector('[data-testid="branch-row-remote"][data-branch-name="origin/V1"] [data-testid="branch-remote-checkout-btn"]');
+  await page.clickSelector('[data-testid="branch-picker-remote-item"][data-branch-name="origin/V1"]');
   await page.waitFor(
     'document.querySelector("[data-testid=header-branch-btn]")?.textContent?.trim() === "V1"',
-    { description: 'origin/V1 checked out as local branch V1' },
+    { description: 'origin/V1 checked out as local branch V1 via header picker' },
   );
 
+  // 切到图谱标签页，打开内置分支抽屉测试含斜杠远端分支检出与新建分支
+  await page.clickSelector('[data-testid="tab-graph"]');
+  await page.waitFor('document.querySelectorAll("[data-testid=commit-row]").length >= 4', {
+    description: 'graph tab loaded',
+  });
+  // 验证点击提交图引用徽标弹出快捷操作菜单（当前位于 mock V1，切至 all 范围以着色全部引用徽标）
+  await page.clickSelector('[data-testid="graph-scope-btn"]');
+  await page.waitFor(
+    'document.querySelectorAll("[data-testid=graph-ref-badge]").length > 0',
+    { description: 'clickable graph ref badges rendered in all scope' },
+  );
+  await page.clickSelector('[data-testid="graph-ref-badge"]', { index: 0 });
+  await page.waitFor(
+    '!document.getElementById("graph-ref-menu").classList.contains("hidden") && document.querySelectorAll("#graph-ref-menu [role=menuitem]").length > 0',
+    { description: 'graph ref quick-action menu opened' },
+  );
+  await page.evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
+  await page.waitFor(
+    'document.getElementById("graph-ref-menu").classList.contains("hidden")',
+    { description: 'graph ref menu closed via Escape' },
+  );
+  await page.clickSelector('[data-testid="graph-scope-btn"]');
+  await page.waitFor(
+    'document.querySelector("[data-testid=graph-scope-btn]")?.textContent?.trim() !== "" && /(Auto|自动)/.test(document.querySelector("[data-testid=graph-scope-btn]")?.textContent || "")',
+    { description: 'restored graph scope to auto' },
+  );
+
+  await page.clickSelector('[data-testid="graph-branches-toggle-btn"]');
+  await page.waitFor(
+    '!document.getElementById("graph-branches-drawer").classList.contains("hidden") && document.querySelectorAll("[data-testid=branch-row-remote]").length >= 3',
+    { description: 'graph branches drawer opened' },
+  );
+  const drawerListHeight = await page.evaluate(
+    'document.querySelector("#graph-branches-drawer .gw-branches-list")?.clientHeight || 0',
+  );
+  assert.ok(drawerListHeight >= 40, `Expected graph branches drawer list clientHeight >= 40, got ${drawerListHeight}`);
+
   // Review Focus #1: 检出含斜杠的 origin/feature/v1-auth -> 本地分支必须为 feature/v1-auth 而非 feature
-  await page.clickSelector('[data-testid="branches-search-clear"]');
   await page.clickSelector('[data-testid="branches-search-input"]');
   await page.insertText('v1-auth');
   await page.waitFor(
@@ -725,11 +847,14 @@ test('V2 E2E (mock fixture): responsive dark/light matrix, worktrees dock, branc
     { description: 'newly created branch active' },
   );
 
+  // 收起分支抽屉以充分校验图谱行高与详情卡交互
+  await page.clickSelector('[data-testid="graph-branches-toggle-btn"]');
+  await page.waitFor(
+    'document.getElementById("graph-branches-drawer").classList.contains("hidden")',
+    { description: 'graph branches drawer collapsed before graph checks' },
+  );
+
   // 5) 图谱标签页：26px 行高对齐、SVG 连续无断口、行悬停与详情卡暴露 Cherry-pick 按钮
-  await page.clickSelector('[data-testid="tab-graph"]');
-  await page.waitFor('document.querySelectorAll("[data-testid=commit-row]").length >= 4', {
-    description: 'graph tab loaded',
-  });
   const graphMetrics = await page.evaluate(`(() => {
     const rows = [...document.querySelectorAll('[data-testid="commit-row"]')];
     const rowHeights = rows.map((r) => Math.round(r.getBoundingClientRect().height));
@@ -776,11 +901,11 @@ test('V2 E2E (mock fixture): responsive dark/light matrix, worktrees dock, branc
   );
   await page.clickSelector('[data-testid="popover-close-btn"]');
 
-  // 6) 冲突闭环：合并 origin/conflict-demo -> 冲突横幅 -> AI 解决（剪贴板降级提示）-> 逐文件标记为已解决 -> 继续解锁完成 -> 再次触发并中止恢复
-  await page.clickSelector('[data-testid="tab-branches"]');
+  // 6) 冲突闭环：在图谱内置分支抽屉合并 origin/conflict-demo -> 冲突横幅 -> AI 解决（剪贴板降级提示）-> 逐文件标记为已解决 -> 继续解锁完成 -> 再次触发并中止恢复
+  await page.clickSelector('[data-testid="graph-branches-toggle-btn"]');
   await page.waitFor(
-    'Boolean(document.querySelector(\'[data-testid="branch-row-remote"][data-branch-name="origin/conflict-demo"]\'))',
-    { description: 'origin/conflict-demo visible in branches tab' },
+    '!document.getElementById("graph-branches-drawer").classList.contains("hidden") && Boolean(document.querySelector(\'[data-testid="branch-row-remote"][data-branch-name="origin/conflict-demo"]\'))',
+    { description: 'origin/conflict-demo visible in graph branches drawer' },
   );
   await page.clickSelector('[data-testid="branch-row-remote"][data-branch-name="origin/conflict-demo"] [data-testid="branch-remote-merge-btn"]');
   await page.waitFor('!document.querySelector("[data-testid=modal-overlay]").classList.contains("hidden")', {
@@ -794,14 +919,14 @@ test('V2 E2E (mock fixture): responsive dark/light matrix, worktrees dock, branc
   // 冲突横幅显示时同样在 320px–560px 下零横向溢出
   await assertNoOverflow(page, 'conflict-banner-dark');
 
-  // 点击 AI 解决 -> 剪贴板降级轻提示
+  // 点击 AI 解决 -> 剪贴板降级轻提示（精确匹配提示文案，避免竞态命中上一条警告 toast）
   await page.clickSelector('[data-testid="conflict-ai-resolve-btn"]');
   await page.waitFor(
-    'Boolean(document.querySelector("[data-testid=toast-info], [data-testid=toast-warning]"))',
+    '[...document.querySelectorAll("[data-testid=toast-info], [data-testid=toast-warning]")].some((el) => /(已复制冲突解决提示词|复制提示词失败|Copied conflict prompt|Failed to copy prompt)/.test(el.textContent || ""))',
     { description: 'AI resolve clipboard fallback toast displayed' },
   );
   const aiToastText = await page.evaluate(
-    '(document.querySelector("[data-testid=toast-info]") || document.querySelector("[data-testid=toast-warning]"))?.textContent || ""',
+    '[...document.querySelectorAll("[data-testid=toast-info], [data-testid=toast-warning]")].map((el) => el.textContent || "").find((txt) => /(已复制冲突解决提示词|复制提示词失败|Copied conflict prompt|Failed to copy prompt)/.test(txt)) || ""',
   );
   assert.match(aiToastText, /(已复制冲突解决提示词|复制提示词失败|Copied conflict prompt|Failed to copy prompt)/);
 
@@ -832,7 +957,11 @@ test('V2 E2E (mock fixture): responsive dark/light matrix, worktrees dock, branc
   );
 
   // 再次触发冲突并演练中止确认弹窗
-  await page.clickSelector('[data-testid="tab-branches"]');
+  await page.clickSelector('[data-testid="tab-graph"]');
+  await page.waitFor(
+    '!document.getElementById("graph-branches-drawer").classList.contains("hidden") && Boolean(document.querySelector(\'[data-testid="branch-row-remote"][data-branch-name="origin/conflict-demo"]\'))',
+    { description: 'graph branches drawer still open for second merge' },
+  );
   await page.clickSelector('[data-testid="branch-row-remote"][data-branch-name="origin/conflict-demo"] [data-testid="branch-remote-merge-btn"]');
   await page.waitFor('!document.querySelector("[data-testid=modal-overlay]").classList.contains("hidden")', {
     description: 'second merge confirm modal',
@@ -1057,7 +1186,7 @@ test('V2 E2E (real temp repos): single-worktree auto-hide and stale selectedWork
     { sessionId: iframeSessionId },
   );
   await iframePage.waitFor(
-    '!document.querySelector("[data-testid=header-return-conversation-btn]") && document.querySelector("[data-testid=header-branch-btn]")?.textContent?.trim() === "main" && document.getElementById("section-worktrees").classList.contains("hidden")',
+    '!document.querySelector("[data-testid=header-return-conversation-btn]") && document.querySelector("[data-testid=header-branch-btn]")?.textContent?.trim() === "main" && document.getElementById("section-worktrees").classList.contains("hidden") && document.getElementById("section-repos").classList.contains("hidden")',
     { sessionId: iframeSessionId, description: 'gracefully fell back to main conversation worktree after stale removal', timeoutMs: 12_000 },
   );
   const fallbackToast = await iframePage.evaluate(

@@ -863,6 +863,220 @@ button:disabled {
 }
 
 /* =====================================================================
+ * 2.5 多仓库常驻折叠态势条（方案 2；单仓库自动隐藏为 0px）
+ * ===================================================================== */
+.gw-section-repos {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  min-width: 0;
+  border-bottom: 1px solid var(--gw-hairline);
+  background: var(--gw-bg);
+}
+
+.gw-repos-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px 0 6px;
+  user-select: none;
+}
+
+.gw-repos-toggle {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 24px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--gw-fg-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+}
+
+.gw-repos-toggle:hover {
+  background: var(--gw-list-hover);
+  color: var(--gw-fg);
+}
+
+.gw-repos-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gw-repos-batch-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.gw-repos-batch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--gw-hairline-strong);
+  border-radius: 5px;
+  background: var(--gw-card);
+  color: var(--gw-fg);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.gw-repos-batch-btn .gw-icon {
+  width: 11px;
+  height: 11px;
+  color: var(--gw-fg-muted);
+}
+
+.gw-repos-batch-btn .gw-icon.is-spinning {
+  animation: gw-spin 1s linear infinite;
+}
+
+.gw-repos-batch-btn:hover:not(:disabled) {
+  background: var(--gw-toolbar-hover);
+}
+
+.gw-repos-batch-btn:disabled {
+  opacity: 0.45;
+}
+
+.gw-repos-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 132px;
+  padding: 0 4px 4px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.gw-repo-dock-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  min-width: 0;
+  padding: 0 6px 0 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 120ms ease;
+}
+
+.gw-repo-dock-row:hover {
+  background: var(--gw-list-hover);
+}
+
+.gw-repo-dock-row.is-selected {
+  background: var(--gw-list-active);
+  box-shadow: inset 2px 0 0 var(--gw-primary);
+}
+
+.gw-repo-dock-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--gw-fg) 22%, transparent);
+}
+
+.gw-repo-dock-dot.is-selected {
+  background: var(--gw-primary);
+}
+
+.gw-repo-dock-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--gw-fg);
+}
+
+.gw-repo-dock-sync {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  font-family: var(--gw-font-mono-resolved);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.gw-repo-dock-behind {
+  color: var(--gw-status-info);
+}
+
+.gw-repo-dock-ahead {
+  color: var(--gw-status-success);
+}
+
+.gw-repo-branch-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 132px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--gw-hairline-strong);
+  border-radius: 5px;
+  background: var(--gw-card);
+  color: var(--gw-fg);
+  font-family: var(--gw-font-mono-resolved);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.gw-repo-branch-select .gw-icon {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  color: var(--gw-fg-muted);
+}
+
+.gw-repo-branch-select-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gw-repo-branch-select:hover:not(:disabled) {
+  background: var(--gw-toolbar-hover);
+}
+
+.gw-repo-branch-select.is-open {
+  border-color: var(--gw-focus-border);
+  background: var(--gw-list-active);
+}
+
+.gw-repo-branch-select:disabled {
+  opacity: 0.45;
+}
+
+/* =====================================================================
  * 3. 智能折叠 Worktree 态势条（A + C 融合核心）
  * ===================================================================== */
 .gw-section-worktrees {
@@ -1750,11 +1964,60 @@ button:disabled {
   min-width: 0;
 }
 
+.gw-graph-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-right: auto;
+}
+
+.gw-graph-branches-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--gw-hairline-strong);
+  border-radius: 5px;
+  background: var(--gw-card);
+  color: var(--gw-fg);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.gw-graph-branches-btn .gw-icon {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  color: var(--gw-fg-muted);
+}
+
+.gw-graph-branches-btn.is-active {
+  border-color: color-mix(in srgb, var(--gw-primary) 42%, transparent);
+  background: color-mix(in srgb, var(--gw-primary) 14%, var(--gw-card));
+  color: var(--gw-accent-text);
+}
+
+.gw-graph-branches-btn.is-active .gw-icon {
+  color: var(--gw-accent-text);
+}
+
+.gw-graph-branches-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .gw-scope-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  margin-right: auto;
+  flex: none;
   height: 22px;
   padding: 0 7px;
   border: 1px solid var(--gw-hairline-strong);
@@ -1776,6 +2039,32 @@ button:disabled {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.gw-graph-branches-drawer {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  max-height: 220px;
+  min-width: 0;
+  overflow: hidden;
+  border-bottom: 1px solid var(--gw-hairline);
+  background: var(--gw-card);
+}
+
+.gw-graph-branches-drawer .gw-branches-body {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 220px;
+}
+
+.gw-graph-branches-drawer .gw-branches-toolbar {
+  padding: 6px 8px;
+}
+
+.gw-graph-branches-drawer .gw-branches-list {
+  flex: 0 1 auto;
+  min-height: 0;
 }
 
 .gw-search-bar {
@@ -1967,6 +2256,21 @@ button:disabled {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+button.gw-ref-badge.is-clickable {
+  border: 0;
+  cursor: pointer;
+  transition: filter 120ms ease, box-shadow 120ms ease;
+}
+
+button.gw-ref-badge.is-clickable:hover {
+  filter: brightness(1.1);
+}
+
+button.gw-ref-badge.is-clickable:focus-visible {
+  outline: 1.5px solid var(--gw-focus-border);
+  outline-offset: 1px;
 }
 
 .gw-commit-row-actions {
@@ -2374,6 +2678,118 @@ button:disabled {
   background: var(--gw-list-active);
   color: var(--gw-fg);
   outline: none;
+}
+
+.gw-menu-item.is-danger {
+  color: var(--gw-status-error);
+}
+
+.gw-menu-item.is-danger:hover,
+.gw-menu-item.is-danger:focus-visible {
+  color: var(--gw-status-error);
+  background: color-mix(in srgb, var(--gw-status-error) 12%, var(--gw-widget-bg));
+}
+
+/* 可搜索浮动分支选择器 */
+.gw-branch-picker {
+  position: fixed;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  width: min(260px, calc(100vw - 16px));
+  max-height: min(320px, calc(100vh - 16px));
+  border: 1px solid var(--gw-widget-border);
+  border-radius: 8px;
+  background: var(--gw-widget-bg);
+  box-shadow: var(--gw-widget-shadow);
+  overflow: hidden;
+}
+
+.gw-branch-picker-search-wrap {
+  flex: 0 0 auto;
+  padding: 6px;
+  border-bottom: 1px solid var(--gw-hairline);
+}
+
+.gw-branch-picker-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 4px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.gw-branch-picker-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 26px;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--gw-fg);
+  font-size: 12px;
+  text-align: left;
+  overflow: hidden;
+}
+
+.gw-branch-picker-item:hover:not(:disabled) {
+  background: var(--gw-list-active);
+}
+
+.gw-branch-picker-item.is-current {
+  font-weight: 600;
+  background: var(--gw-list-active);
+}
+
+.gw-branch-picker-item:disabled {
+  opacity: 0.45;
+}
+
+.gw-branch-picker-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--gw-fg-muted);
+}
+
+.gw-branch-picker-item.is-current .gw-branch-picker-icon {
+  color: var(--gw-accent-text);
+}
+
+.gw-branch-picker-icon .gw-icon {
+  width: 12.5px;
+  height: 12.5px;
+}
+
+.gw-branch-picker-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--gw-font-mono-resolved);
+}
+
+.gw-branch-picker-tag {
+  flex: none;
+  height: 16px;
+  padding: 0 5px;
+  font-size: 10px;
+}
+
+.gw-branch-picker-empty {
+  padding: 12px 10px;
+  color: var(--gw-fg-muted);
+  font-size: 11.5px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.gw-branch-picker-empty.is-error {
+  color: var(--gw-status-error);
 }
 
 .gw-menu-integration-card {
@@ -2970,6 +3386,32 @@ button:disabled {
   }
   .gw-wt-action-btn {
     padding: 0 5px;
+  }
+  .gw-repos-header {
+    gap: 4px;
+    padding: 0 6px 0 4px;
+  }
+  .gw-repos-batch-btn {
+    padding: 0 5px;
+    font-size: 10.5px;
+  }
+  .gw-repo-dock-row {
+    gap: 4px;
+    padding: 0 4px 0 8px;
+  }
+  .gw-repo-branch-select {
+    max-width: 112px;
+    padding: 0 5px;
+  }
+  .gw-graph-toolbar {
+    padding: 0 6px;
+  }
+  .gw-graph-branches-btn,
+  .gw-scope-btn {
+    padding: 0 5px;
+  }
+  .gw-graph-branches-label {
+    max-width: 78px;
   }
   .gw-branch-row {
     gap: 4px;

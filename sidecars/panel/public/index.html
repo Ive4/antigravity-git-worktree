@@ -25,7 +25,50 @@
       data-testid="conflict-banner"
     ></div>
 
-    <!-- 3. 智能折叠 Worktree 态势条（单 Worktree 自动隐藏为 0px） -->
+    <!-- 3. 多仓库常驻折叠态势条（方案 2；单仓库自动隐藏为 0px） -->
+    <section
+      id="section-repos"
+      class="gw-section-repos hidden"
+      data-testid="section-repos"
+      aria-labelledby="repos-summary-text"
+    >
+      <div class="gw-repos-header" data-testid="repos-header">
+        <button
+          id="repos-toggle-btn"
+          type="button"
+          class="gw-repos-toggle gw-clip-focus"
+          data-testid="repos-toggle-btn"
+          aria-expanded="true"
+          aria-controls="section-repos-body"
+        >
+          <span id="repos-chevron" class="gw-chevron" aria-hidden="true"></span>
+          <span id="repos-summary-text" class="gw-repos-title" data-testid="repos-summary-text"></span>
+        </button>
+        <div class="gw-repos-batch-actions">
+          <button
+            id="repos-batch-checkout-btn"
+            type="button"
+            class="gw-repos-batch-btn"
+            data-testid="repos-batch-checkout-btn"
+            aria-haspopup="listbox"
+          ></button>
+          <button
+            id="repos-batch-update-btn"
+            type="button"
+            class="gw-repos-batch-btn"
+            data-testid="repos-batch-update-btn"
+          ></button>
+        </div>
+      </div>
+      <div
+        id="section-repos-body"
+        class="gw-repos-body"
+        data-testid="section-repos-body"
+        role="listbox"
+      ></div>
+    </section>
+
+    <!-- 4. 智能折叠 Worktree 态势条（单 Worktree 自动隐藏为 0px） -->
     <section
       id="section-worktrees"
       class="gw-section-worktrees hidden"
@@ -75,7 +118,7 @@
       <p id="empty-state-desc" class="gw-empty-desc"></p>
     </section>
 
-    <!-- 4. 三标签专注工作区（A + C 融合布局） -->
+    <!-- 5. 双标签专注工作区（变更 | 图谱，分支已合并进图谱） -->
     <div id="workbench" class="gw-workbench hidden" data-testid="workbench">
       <div class="gw-tabs-wrap">
         <div
@@ -112,20 +155,6 @@
           >
             <span id="tab-graph-label" class="gw-tab-label">图谱</span>
           </button>
-          <button
-            id="tab-branches"
-            type="button"
-            class="gw-tab"
-            role="tab"
-            data-tab="branches"
-            data-testid="tab-branches"
-            aria-selected="false"
-            aria-controls="tab-panel-branches"
-            tabindex="-1"
-          >
-            <span id="tab-branches-label" class="gw-tab-label">分支</span>
-            <span id="tab-branches-count" class="gw-tab-count hidden" data-testid="tab-branches-count"></span>
-          </button>
         </div>
       </div>
 
@@ -144,7 +173,7 @@
         ></div>
       </section>
 
-      <!-- 图谱标签面板 -->
+      <!-- 图谱标签面板（内置可折叠分支抽屉 + 提交图徽标菜单） -->
       <section
         id="tab-panel-graph"
         class="gw-tab-panel gw-panel-graph hidden"
@@ -155,6 +184,13 @@
         <div id="graph-section-header" class="gw-graph-toolbar" data-testid="graph-section-header">
           <div id="graph-toolbar-actions" class="gw-toolbar-actions" data-testid="graph-toolbar-actions"></div>
         </div>
+        <div id="graph-branches-drawer" class="gw-graph-branches-drawer hidden" data-testid="graph-branches-drawer">
+          <div
+            id="section-branches-body"
+            class="gw-branches-body"
+            data-testid="section-branches-body"
+          ></div>
+        </div>
         <div id="graph-search-bar" class="gw-search-bar hidden" data-testid="graph-search-bar"></div>
         <div
           id="section-graph-body"
@@ -163,26 +199,15 @@
           tabindex="0"
         ></div>
       </section>
-
-      <!-- 分支标签面板 -->
-      <section
-        id="tab-panel-branches"
-        class="gw-tab-panel gw-panel-branches hidden"
-        role="tabpanel"
-        aria-labelledby="tab-branches"
-        data-testid="tab-panel-branches"
-      >
-        <div
-          id="section-branches-body"
-          class="gw-branches-body"
-          data-testid="section-branches-body"
-        ></div>
-      </section>
     </div>
   </main>
 
   <!-- 浮层置于 container-type 容器外，保证 position: fixed 严格相对于 iframe 视口定位 -->
   <div id="header-menu" class="gw-popover-menu hidden" data-testid="header-menu" role="menu"></div>
+
+  <div id="branch-picker-menu" class="gw-branch-picker hidden" data-testid="branch-picker-menu" role="dialog"></div>
+
+  <div id="graph-ref-menu" class="gw-popover-menu hidden" data-testid="graph-ref-menu" role="menu"></div>
 
   <div id="graph-more-menu" class="gw-dropdown-menu hidden" data-testid="graph-more-menu" role="menu"></div>
 

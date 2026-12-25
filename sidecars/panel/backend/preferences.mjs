@@ -6,7 +6,7 @@ import { AppError, ERROR_CODES } from './git-runner.mjs';
 
 export const ALLOWED_LOCALES = Object.freeze(['auto', 'zh-CN', 'en']);
 export const ALLOWED_GRAPH_SCOPES = Object.freeze(['auto', 'all']);
-export const ALLOWED_TABS = Object.freeze(['changes', 'graph', 'branches']);
+export const ALLOWED_TABS = Object.freeze(['changes', 'graph']);
 export const ALLOWED_UPDATE_STRATEGIES = Object.freeze(['merge', 'rebase', 'ff-only']);
 export const ALLOWED_AUTO_FETCH_INTERVALS = Object.freeze([0, 60, 180, 300, 600]);
 export const MIN_SPLIT_RATIO = 0.15;
@@ -17,7 +17,9 @@ export const DEFAULT_PREFERENCES = Object.freeze({
   graphScope: 'auto',
   splitRatio: 0.42,
   activeTab: 'changes',
+  reposCollapsed: false,
   worktreesCollapsed: false,
+  graphBranchesOpen: false,
   defaultUpdateStrategy: 'merge',
   autoStashOnUpdate: true,
   autoFetchIntervalSec: 180,
@@ -49,16 +51,18 @@ export function resolvePreferencesPath(customPath) {
 /**
  * 按严格白名单校验并规范化偏好更新字段。
  * `locale` 限 `auto|zh-CN|en`、`graphScope` 限 `auto|all`、`splitRatio` 校验为有限数并钳制在 `0.15–0.85`，
- * `activeTab` 限 `changes|graph|branches`、`defaultUpdateStrategy` 限 `merge|rebase|ff-only`、
- * `autoFetchIntervalSec` 限 `0|60|180|300|600`、`worktreesCollapsed` 与 `autoStashOnUpdate` 为布尔值。
+ * `activeTab` 限 `changes|graph`、`defaultUpdateStrategy` 限 `merge|rebase|ff-only`、
+ * `autoFetchIntervalSec` 限 `0|60|180|300|600`，`reposCollapsed`、`worktreesCollapsed`、`graphBranchesOpen` 与 `autoStashOnUpdate` 为布尔值。
  *
  * @param {unknown} rawPatch 客户端提交的偏好部分或完整字段对象
  * @returns {{
  *   locale?: 'auto' | 'zh-CN' | 'en',
  *   graphScope?: 'auto' | 'all',
  *   splitRatio?: number,
- *   activeTab?: 'changes' | 'graph' | 'branches',
+ *   activeTab?: 'changes' | 'graph',
+ *   reposCollapsed?: boolean,
  *   worktreesCollapsed?: boolean,
+ *   graphBranchesOpen?: boolean,
  *   defaultUpdateStrategy?: 'merge' | 'rebase' | 'ff-only',
  *   autoStashOnUpdate?: boolean,
  *   autoFetchIntervalSec?: 0 | 60 | 180 | 300 | 600,
@@ -109,11 +113,25 @@ export function validatePreferencesPatch(rawPatch) {
     patch.activeTab = rawPatch.activeTab;
   }
 
+  if (rawPatch.reposCollapsed !== undefined) {
+    if (typeof rawPatch.reposCollapsed !== 'boolean') {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, 'reposCollapsed must be a boolean.');
+    }
+    patch.reposCollapsed = rawPatch.reposCollapsed;
+  }
+
   if (rawPatch.worktreesCollapsed !== undefined) {
     if (typeof rawPatch.worktreesCollapsed !== 'boolean') {
       throw new AppError(ERROR_CODES.INVALID_REQUEST, 'worktreesCollapsed must be a boolean.');
     }
     patch.worktreesCollapsed = rawPatch.worktreesCollapsed;
+  }
+
+  if (rawPatch.graphBranchesOpen !== undefined) {
+    if (typeof rawPatch.graphBranchesOpen !== 'boolean') {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, 'graphBranchesOpen must be a boolean.');
+    }
+    patch.graphBranchesOpen = rawPatch.graphBranchesOpen;
   }
 
   if (rawPatch.defaultUpdateStrategy !== undefined) {
@@ -167,11 +185,19 @@ function sanitizeStoredPreferences(rawStored) {
     const clamped = Math.min(MAX_SPLIT_RATIO, Math.max(MIN_SPLIT_RATIO, rawStored.splitRatio));
     result.splitRatio = Number(clamped.toFixed(4));
   }
-  if (typeof rawStored.activeTab === 'string' && ALLOWED_TABS.includes(rawStored.activeTab)) {
+  if (rawStored.activeTab === 'branches') {
+    result.activeTab = 'graph';
+  } else if (typeof rawStored.activeTab === 'string' && ALLOWED_TABS.includes(rawStored.activeTab)) {
     result.activeTab = rawStored.activeTab;
+  }
+  if (typeof rawStored.reposCollapsed === 'boolean') {
+    result.reposCollapsed = rawStored.reposCollapsed;
   }
   if (typeof rawStored.worktreesCollapsed === 'boolean') {
     result.worktreesCollapsed = rawStored.worktreesCollapsed;
+  }
+  if (typeof rawStored.graphBranchesOpen === 'boolean') {
+    result.graphBranchesOpen = rawStored.graphBranchesOpen;
   }
   if (
     typeof rawStored.defaultUpdateStrategy === 'string' &&

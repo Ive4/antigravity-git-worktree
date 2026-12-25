@@ -35,6 +35,8 @@ import {
 } from './git-runner.mjs';
 import {
   abortConflict,
+  batchCheckoutRepos,
+  batchUpdateRepos,
   checkoutBranch,
   cherryPickCommit,
   continueConflict,
@@ -83,6 +85,8 @@ export const API_ROUTES = Object.freeze([
   '/api/conflict/dismiss-stash',
   '/api/worktree/remove',
   '/api/worktree/prune',
+  '/api/repos/batch-checkout',
+  '/api/repos/batch-update',
   '/api/integrations/powertools',
 ]);
 
@@ -350,6 +354,9 @@ export function createApiRouter(deps) {
   };
 
   const bumpRepoRevision = (repo, { repositoryWide = false } = {}) => {
+    if (repositoryWide) {
+      snapshotCache.clear();
+    }
     const scopeKeys = resolveAffectedWorkspaceKeys({
       channel: repositoryWide ? 'metadata' : 'worktree',
       target: repo,
@@ -1501,7 +1508,9 @@ export function createApiRouter(deps) {
       'graphScope',
       'splitRatio',
       'activeTab',
+      'reposCollapsed',
       'worktreesCollapsed',
+      'graphBranchesOpen',
       'defaultUpdateStrategy',
       'autoStashOnUpdate',
       'autoFetchIntervalSec',
@@ -1511,6 +1520,110 @@ export function createApiRouter(deps) {
       }
     }
     return preferencesStore.update(allowedPatch);
+  };
+
+  const resolveAuthorizedBatchRepos = async ({ worktreePaths, workspaceUris }) => {
+    const seenIds = new Set();
+    const targets = [];
+
+    if (Array.isArray(worktreePaths) && worktreePaths.length > 0) {
+      for (const wtPath of worktreePaths) {
+        const repo = await resolveAuthorizedRepo({
+          worktreePath: wtPath,
+          workspaceUris,
+          allowBare: true,
+        });
+        if (seenIds.has(repo.id)) continue;
+        seenIds.add(repo.id);
+        targets.push(repo);
+      }
+      return targets;
+    }
+
+    const uris = Array.isArray(workspaceUris) && workspaceUris.length > 0
+      ? workspaceUris
+      : lastWorkspaceUris;
+    const discovered = uris.length > 0 ? await refreshAuthorizedDiscovery(uris) : [];
+    for (const repo of discovered) {
+      if (!repo?.id || seenIds.has(repo.id)) continue;
+      seenIds.add(repo.id);
+      targets.push(repo);
+    }
+    if (targets.length === 0) {
+      for (const summary of lastDiscoveredSummaries) {
+        const repo = await resolveAuthorizedRepo({
+          worktreePath: summary.worktreePath ?? undefined,
+          repoId: summary.id,
+          workspaceUris: uris,
+          allowBare: true,
+        }).catch(() => null);
+        if (!repo || seenIds.has(repo.id)) continue;
+        seenIds.add(repo.id);
+        targets.push(repo);
+      }
+    }
+    return targets;
+  };
+
+  const handleReposBatchCheckout = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const branch = assertRequiredNonEmptyString(body.branch, 'branch');
+    const worktreePaths = assertOptionalStringArray(body.worktreePaths, 'worktreePaths');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.batchCheckout({ branch, worktreePaths });
+    }
+
+    const repos = await resolveAuthorizedBatchRepos({ worktreePaths, workspaceUris });
+    const result = await batchCheckoutRepos({ repos, branch });
+    let lastRevision = eventBus.revision;
+    let mutated = false;
+    for (const item of result.results) {
+      if (item.outcome === 'switched') {
+        const matched = repos.find((r) => r.id === item.repoId);
+        if (matched) {
+          mutated = true;
+          lastRevision = bumpRepoRevision(matched, { repositoryWide: true }).revision;
+        }
+      }
+    }
+    if (mutated) {
+      snapshotCache.clear();
+    }
+    return { ...result, revision: lastRevision };
+  };
+
+  const handleReposBatchUpdate = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePaths = assertOptionalStringArray(body.worktreePaths, 'worktreePaths');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+    const prefs = await preferencesStore.load();
+    const strategy = assertOptionalUpdateStrategy(body.strategy) ?? prefs.defaultUpdateStrategy ?? 'merge';
+    const autoStash = assertOptionalBoolean(body.autoStash, 'autoStash') ?? prefs.autoStashOnUpdate ?? true;
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.batchUpdate({ strategy, autoStash, worktreePaths });
+    }
+
+    const repos = await resolveAuthorizedBatchRepos({ worktreePaths, workspaceUris });
+    const result = await batchUpdateRepos({ repos, strategy, autoStash });
+    let lastRevision = eventBus.revision;
+    let mutated = false;
+    for (const item of result.results) {
+      if (item.outcome === 'updated' || item.outcome === 'conflict') {
+        syncStashTrackingAfterOp(item.worktreePath, item);
+        const matched = repos.find((r) => r.id === item.repoId);
+        if (matched) {
+          mutated = true;
+          lastRevision = bumpRepoRevision(matched, { repositoryWide: true }).revision;
+        }
+      }
+    }
+    if (mutated) {
+      snapshotCache.clear();
+    }
+    return { ...result, revision: lastRevision };
   };
 
   const handlePowertoolsStatus = async (rawBody, context) => {
@@ -1552,6 +1665,8 @@ export function createApiRouter(deps) {
     ['/api/conflict/dismiss-stash', handleConflictDismissStash],
     ['/api/worktree/remove', handleWorktreeRemove],
     ['/api/worktree/prune', handleWorktreePrune],
+    ['/api/repos/batch-checkout', handleReposBatchCheckout],
+    ['/api/repos/batch-update', handleReposBatchUpdate],
     ['/api/integrations/powertools', handlePowertoolsStatus],
   ]);
 

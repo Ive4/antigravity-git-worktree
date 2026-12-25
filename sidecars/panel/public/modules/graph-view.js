@@ -20,9 +20,51 @@ import { renderCommitMarkdown } from './markdown.js';
 import { formatRelativeTime, formatAbsoluteTime } from './i18n.js';
 import { createIcon } from './icons.js';
 import { createFileIcon } from './file-icons.js';
+import { resolveRemoteCheckoutAction } from './branches-view.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const GRAPH_HARD_SOFT_LIMIT = 2000;
+
+/**
+ * 纯函数：将 `groupHistoryItemBadges` 输出的单个徽标映射回 `commit.refs` 对应的引用列表。
+ * 保持 `groupHistoryItemBadges` 渲染规则不变，同时为点击徽标菜单提供准确的分支与远端元信息。
+ *
+ * @param {{ color?: string, icon?: string, count?: number, name?: string | null }} badge 徽标描述符
+ * @param {Array<{ type?: string, name?: string, fullRef?: string }>} commitRefs 原始提交引用列表
+ * @param {Array<{ id?: string, name?: string, icon?: string, color?: string }>} viewModelReferences 视图引用列表
+ * @returns {Array<{ type: string, name: string, fullRef: string }>} 命中的原始引用列表（无副作用）
+ */
+export const resolveRefsForBadge = (badge, commitRefs = [], viewModelReferences = []) => {
+  const rawRefs = Array.isArray(commitRefs) ? commitRefs : [];
+  const vmRefs = Array.isArray(viewModelReferences) ? viewModelReferences : [];
+  if (!badge || rawRefs.length === 0) return [];
+
+  if (badge.name) {
+    const exact = rawRefs.find((r) => r?.name === badge.name);
+    if (exact) {
+      return [{ type: exact.type || 'branch', name: exact.name, fullRef: exact.fullRef || '' }];
+    }
+  }
+
+  const matchedNames = new Set();
+  for (const vmRef of vmRefs) {
+    if (!vmRef?.color || !vmRef?.name) continue;
+    if (vmRef.color === badge.color && vmRef.icon === badge.icon) {
+      if (!badge.name || vmRef.name === badge.name) {
+        matchedNames.add(vmRef.name);
+      }
+    }
+  }
+
+  const results = [];
+  const seen = new Set();
+  for (const raw of rawRefs) {
+    if (!raw?.name || !matchedNames.has(raw.name) || seen.has(`${raw.type}:${raw.name}`)) continue;
+    seen.add(`${raw.type}:${raw.name}`);
+    results.push({ type: raw.type || 'branch', name: raw.name, fullRef: raw.fullRef || '' });
+  }
+  return results;
+};
 
 const createSvgNode = (tagName, attrs = {}) => {
   const el = document.createElementNS(SVG_NS, tagName);
@@ -200,6 +242,7 @@ export const createGraphView = (elements, deps) => {
     bodyEl,
     moreMenuEl,
     popoverEl,
+    refMenuEl = null,
   } = elements;
   const doc = bodyEl.ownerDocument;
   const win = doc.defaultView ?? window;
@@ -221,6 +264,7 @@ export const createGraphView = (elements, deps) => {
   let searchVisible = false;
   let searchQuery = '';
   let moreMenuOpen = false;
+  let refMenuOpen = false;
   let latestRenderState = null;
   let latestViewModelBySha = new Map();
   // 当前打开详情卡的提交；详情卡只由行尾「查看提交详情」按钮打开
@@ -269,10 +313,204 @@ export const createGraphView = (elements, deps) => {
     return null;
   };
 
-  const createRefBadge = ({ color, icon, count, name }) => {
-    const badgeEl = doc.createElement('div');
-    badgeEl.className = 'gw-ref-badge';
+  const closeRefMenu = () => {
+    if (!refMenuOpen || !refMenuEl) return;
+    refMenuOpen = false;
+    refMenuEl.classList.add('hidden');
+    refMenuEl.replaceChildren();
+  };
+
+  const openRefMenu = (anchorEl, refs, commit, state) => {
+    if (!refMenuEl || !refs || refs.length === 0) return;
+    const { activeRepo, changes, branchesData, pendingOp, t } = state;
+    if (!activeRepo || activeRepo.isBare) return;
+
+    closeMoreMenu();
+    closePopover();
+
+    const conflictedCount = Math.max(
+      Number(changes?.conflicted?.length ?? 0),
+      Number(activeRepo.conflictedCount ?? 0),
+    );
+    const hasConflict = conflictedCount > 0 || Boolean(activeRepo.inProgressOp);
+    const busy = Boolean(pendingOp);
+    const allLocal = Array.isArray(branchesData?.local) ? branchesData.local : [];
+    const currentBranch = activeRepo.branch || '';
+
+    const fragment = doc.createDocumentFragment();
+    const createItem = ({ label, iconName, disabled = false, danger = false, onClick }) => {
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.className = danger ? 'gw-menu-item is-danger' : 'gw-menu-item';
+      btn.setAttribute('role', 'menuitem');
+      btn.disabled = disabled;
+      if (iconName) {
+        const icoWrap = doc.createElement('span');
+        icoWrap.className = 'gw-menu-item-check';
+        icoWrap.setAttribute('aria-hidden', 'true');
+        icoWrap.append(createIcon(doc, iconName));
+        btn.append(icoWrap);
+      }
+      const labelEl = doc.createElement('span');
+      labelEl.className = 'gw-menu-item-label';
+      labelEl.textContent = label;
+      btn.append(labelEl);
+      btn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        closeRefMenu();
+        onClick();
+      });
+      return btn;
+    };
+
+    refs.forEach((ref, idx) => {
+      if (idx > 0) {
+        const div = doc.createElement('div');
+        div.className = 'gw-menu-divider';
+        fragment.append(div);
+      }
+
+      const header = doc.createElement('div');
+      header.className = 'gw-menu-section-label';
+      header.textContent = ref.name;
+      fragment.append(header);
+
+      const isRemote = ref.type === 'remote';
+      const isTag = ref.type === 'tag';
+      const isHeadRef = ref.type === 'head' || (!isRemote && !isTag && ref.name === currentBranch);
+
+      if (isRemote) {
+        const remoteObj = {
+          name: ref.name,
+          remote: (Array.isArray(activeRepo.remotes) ? activeRepo.remotes : []).find((r) => ref.name.startsWith(`${r}/`)) || '',
+        };
+        const action = resolveRemoteCheckoutAction(remoteObj, allLocal);
+        if (action.kind === 'view_worktree' && action.worktreePath) {
+          fragment.append(createItem({
+            label: t('graph.refMenu.viewWorktree'),
+            iconName: 'worktree',
+            onClick: () => deps.onRefViewWorktree?.(action.worktreePath),
+          }));
+        } else {
+          fragment.append(createItem({
+            label: t('graph.refMenu.checkoutRemote', { branch: action.localName }),
+            iconName: 'cloud',
+            disabled: busy || hasConflict,
+            onClick: () => deps.onRefCheckoutRemote?.(remoteObj, action),
+          }));
+        }
+        if (ref.name !== activeRepo.upstream || activeRepo.behind > 0) {
+          fragment.append(createItem({
+            label: t('graph.refMenu.merge', { target: currentBranch || 'HEAD' }),
+            iconName: 'merge',
+            disabled: busy || hasConflict || Boolean(activeRepo.isDetached) || Boolean(activeRepo.isUnborn),
+            onClick: () => deps.onRefMerge?.(ref.name, { isRemote: true }),
+          }));
+        }
+        fragment.append(createItem({
+          label: t('graph.refMenu.createBranch'),
+          iconName: 'plus',
+          disabled: busy,
+          onClick: () => deps.onRefCreateBranch?.(ref.name),
+        }));
+      } else if (isTag) {
+        fragment.append(createItem({
+          label: t('graph.refMenu.createBranch'),
+          iconName: 'plus',
+          disabled: busy,
+          onClick: () => deps.onRefCreateBranch?.(ref.name),
+        }));
+      } else {
+        const localObj = allLocal.find((b) => b.name === ref.name) ?? { name: ref.name, isCurrent: isHeadRef };
+        if (isHeadRef) {
+          fragment.append(createItem({
+            label: t('graph.refMenu.current'),
+            iconName: 'check',
+            disabled: true,
+            onClick: () => {},
+          }));
+        } else if (localObj.checkedOutWorktreePath) {
+          fragment.append(createItem({
+            label: t('graph.refMenu.viewWorktree'),
+            iconName: 'worktree',
+            onClick: () => deps.onRefViewWorktree?.(localObj.checkedOutWorktreePath),
+          }));
+        } else {
+          fragment.append(createItem({
+            label: t('graph.refMenu.checkoutLocal', { branch: ref.name }),
+            iconName: 'gitBranch',
+            disabled: busy || hasConflict,
+            onClick: () => deps.onRefCheckoutLocal?.(localObj),
+          }));
+        }
+
+        if (!isHeadRef) {
+          fragment.append(createItem({
+            label: t('graph.refMenu.merge', { target: currentBranch || 'HEAD' }),
+            iconName: 'merge',
+            disabled: busy || hasConflict || Boolean(activeRepo.isDetached) || Boolean(activeRepo.isUnborn),
+            onClick: () => deps.onRefMerge?.(ref.name, { isRemote: false }),
+          }));
+        }
+        fragment.append(createItem({
+          label: t('graph.refMenu.createBranch'),
+          iconName: 'plus',
+          disabled: busy,
+          onClick: () => deps.onRefCreateBranch?.(ref.name),
+        }));
+        if (!isHeadRef && !localObj.checkedOutWorktreePath) {
+          fragment.append(createItem({
+            label: t('graph.refMenu.deleteBranch'),
+            iconName: 'trash',
+            disabled: busy,
+            danger: true,
+            onClick: () => deps.onRefDeleteBranch?.(localObj),
+          }));
+        }
+      }
+    });
+
+    if (fragment.childNodes.length === 0) return;
+
+    refMenuEl.replaceChildren(fragment);
+    refMenuEl.classList.remove('hidden');
+    refMenuOpen = true;
+
+    const anchorRect = anchorEl.getBoundingClientRect();
+    const vpWidth = win.innerWidth || 360;
+    const vpHeight = win.innerHeight || 600;
+    const menuWidth = refMenuEl.offsetWidth || 200;
+    const menuHeight = refMenuEl.offsetHeight || 140;
+    const left = Math.max(8, Math.min(anchorRect.left, vpWidth - menuWidth - 8));
+    let top = anchorRect.bottom + 4;
+    if (top + menuHeight > vpHeight - 8 && anchorRect.top - 4 - menuHeight >= 8) {
+      top = anchorRect.top - 4 - menuHeight;
+    } else {
+      top = Math.max(8, Math.min(top, vpHeight - menuHeight - 8));
+    }
+    refMenuEl.style.left = `${left}px`;
+    refMenuEl.style.top = `${top}px`;
+  };
+
+  const createRefBadge = (badge, { matchedRefs = [], commit = null, state = null } = {}) => {
+    const { color, icon, count, name } = badge;
+    const clickable = Boolean(refMenuEl && matchedRefs.length > 0 && state?.activeRepo && !state.activeRepo.isBare);
+    const badgeEl = doc.createElement(clickable ? 'button' : 'div');
+    badgeEl.className = clickable ? 'gw-ref-badge is-clickable' : 'gw-ref-badge';
     badgeEl.style.backgroundColor = color;
+    if (clickable) {
+      badgeEl.type = 'button';
+      badgeEl.dataset.testid = 'graph-ref-badge';
+      badgeEl.dataset.refName = matchedRefs[0].name;
+      badgeEl.setAttribute('aria-haspopup', 'menu');
+      badgeEl.setAttribute('aria-label', state.t('graph.refMenu.badgeTitle', {
+        name: matchedRefs.map((r) => r.name).join(', '),
+      }));
+      badgeEl.addEventListener('click', (event) => {
+        event.stopPropagation();
+        openRefMenu(badgeEl, matchedRefs, commit, state);
+      });
+    }
     if (count > 1) {
       const countEl = doc.createElement('span');
       countEl.className = 'gw-ref-badge-count';
@@ -735,6 +973,7 @@ export const createGraphView = (elements, deps) => {
   });
 
   bodyEl.addEventListener('scroll', () => {
+    closeRefMenu();
     repositionPopover();
   }, { passive: true });
 
@@ -757,6 +996,11 @@ export const createGraphView = (elements, deps) => {
       closeMoreMenu();
     }
 
+    if (refMenuOpen && refMenuEl && !refMenuEl.contains(target)) {
+      const refTrigger = target instanceof Element ? target.closest('.gw-ref-badge.is-clickable') : null;
+      if (!refTrigger) closeRefMenu();
+    }
+
     // 点详情按钮交给按钮自身切换，避免这里先关闭、按钮再打开
     const detailTrigger = target instanceof Element ? target.closest('.gw-commit-detail-btn') : null;
     if (!popoverEl.contains(target) && !detailTrigger) {
@@ -767,16 +1011,25 @@ export const createGraphView = (elements, deps) => {
   doc.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       closeMoreMenu();
+      closeRefMenu();
       closePopover();
     }
   });
 
   win.addEventListener('resize', () => {
     closeMoreMenu();
+    closeRefMenu();
     repositionPopover();
   });
 
-  const renderToolbar = ({ activeRepo, graphScope, pendingOp, t }) => {
+  const renderToolbar = ({
+    activeRepo,
+    graphScope,
+    branchesOpen = false,
+    branchesCount = 0,
+    pendingOp,
+    t,
+  }) => {
     const savedFocus = deps.captureFocus(toolbarActionsEl);
     const fragment = doc.createDocumentFragment();
 
@@ -785,6 +1038,34 @@ export const createGraphView = (elements, deps) => {
     const isUnborn = Boolean(activeRepo?.isUnborn);
     const remotes = Array.isArray(activeRepo?.remotes) ? activeRepo.remotes : [];
     const isBusy = Boolean(pendingOp);
+
+    const leftCluster = doc.createElement('div');
+    leftCluster.className = 'gw-graph-toolbar-left';
+
+    const branchesBtn = doc.createElement('button');
+    branchesBtn.type = 'button';
+    branchesBtn.className = branchesOpen
+      ? 'gw-action-label gw-graph-branches-btn is-active'
+      : 'gw-action-label gw-graph-branches-btn';
+    branchesBtn.dataset.testid = 'graph-branches-toggle-btn';
+    branchesBtn.dataset.focusId = 'graph-branches-toggle';
+    branchesBtn.title = t('graph.branchesToggleTitle');
+    branchesBtn.setAttribute('aria-expanded', String(Boolean(branchesOpen)));
+    branchesBtn.disabled = !activeRepo;
+    const branchesTextEl = doc.createElement('span');
+    branchesTextEl.className = 'gw-graph-branches-label';
+    branchesTextEl.textContent = branchesCount > 0
+      ? t('graph.branchesToggleWithCount', { count: branchesCount })
+      : t('graph.branchesToggle');
+    branchesBtn.append(
+      createIcon(doc, 'gitBranch'),
+      branchesTextEl,
+      createIcon(doc, branchesOpen ? 'chevronDown' : 'chevronRight'),
+    );
+    branchesBtn.addEventListener('click', () => {
+      deps.onToggleBranchesDrawer?.();
+    });
+    leftCluster.append(branchesBtn);
 
     const scopeBtn = doc.createElement('button');
     scopeBtn.type = 'button';
@@ -796,11 +1077,12 @@ export const createGraphView = (elements, deps) => {
     const scopeTextEl = doc.createElement('span');
     scopeTextEl.className = 'gw-scope-name';
     scopeTextEl.textContent = graphScope === 'all' ? t('graph.scopeAll') : t('graph.scopeAuto');
-    scopeBtn.append(createIcon(doc, 'gitBranch'), scopeTextEl);
+    scopeBtn.append(scopeTextEl);
     scopeBtn.addEventListener('click', () => {
       deps.onToggleScope(graphScope === 'all' ? 'auto' : 'all');
     });
-    fragment.append(scopeBtn);
+    leftCluster.append(scopeBtn);
+    fragment.append(leftCluster);
 
     const createToolbarIconBtn = ({ testid, focusId, icon, title, disabled, onClick }) => {
       const btn = doc.createElement('button');
@@ -1027,8 +1309,16 @@ export const createGraphView = (elements, deps) => {
     if (badges.length > 0) {
       const refsWrap = doc.createElement('div');
       refsWrap.className = 'gw-commit-refs';
+      const commitRefs = Array.isArray(commit.refs) ? commit.refs : [];
       for (const badge of badges) {
-        refsWrap.append(createRefBadge(badge));
+        const matchedRefs = isChangesNode(viewModel)
+          ? []
+          : resolveRefsForBadge(badge, commitRefs, viewModel.references);
+        refsWrap.append(createRefBadge(badge, {
+          matchedRefs,
+          commit,
+          state: latestRenderState,
+        }));
       }
       rowEl.append(refsWrap);
     }
@@ -1243,6 +1533,7 @@ export const createGraphView = (elements, deps) => {
 
   const closeOverlays = () => {
     closeMoreMenu();
+    closeRefMenu();
     closePopover();
   };
 

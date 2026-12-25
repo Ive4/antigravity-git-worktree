@@ -765,7 +765,13 @@ export const createHeaderView = (elements, deps = {}) => {
       branchText,
       createIcon(doc, 'chevronDown'),
     );
-    branchBtn.addEventListener('click', () => deps.onOpenBranches?.());
+    branchBtn.addEventListener('click', () => {
+      if (typeof deps.onOpenBranchPicker === 'function') {
+        deps.onOpenBranchPicker(branchBtn);
+      } else {
+        deps.onOpenBranches?.();
+      }
+    });
     subLeft.append(branchBtn);
 
     if (desc.showPublish) {

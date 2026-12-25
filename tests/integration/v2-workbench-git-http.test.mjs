@@ -1090,3 +1090,157 @@ test('Powertools integration: /api/integrations/powertools route, forceRefresh, 
   assert.equal(calls.length, beforeMockCalls);
 });
 
+test('V2.1 HTTP: batch-checkout 与 batch-update 多仓库隔离执行、远端检出与越权拒绝', async (t) => {
+  assert.ok(API_ROUTES.includes('/api/repos/batch-checkout'));
+  assert.ok(API_ROUTES.includes('/api/repos/batch-update'));
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'v21-batch-http-'));
+  const outsideRepo = path.join(root, 'outside-repo');
+  const fixtureA = path.join(root, 'repo-a');
+  const originA = path.join(root, 'origin-a.git');
+  const peerA = path.join(root, 'peer-a');
+  const wtBusy = path.join(root, 'repo-a-wt-busy');
+
+  const fixtureB = path.join(root, 'repo-b');
+  const originB = path.join(root, 'origin-b.git');
+  const peerB = path.join(root, 'peer-b');
+
+  const fixtureC = path.join(root, 'repo-c');
+
+  // Setup repo A (has local release-v1, worktree occupying wt-busy, behind origin/main after peer push)
+  await execGit(['init', '--bare', '-b', 'main', originA], root);
+  await initConfiguredRepo(fixtureA, 'main');
+  await execGit(['remote', 'add', 'origin', originA], fixtureA);
+  await commitFile(fixtureA, 'a.txt', 'a1\n', 'feat: a init');
+  await execGit(['push', '-u', 'origin', 'main'], fixtureA);
+  await execGit(['branch', 'release-v1'], fixtureA);
+  await execGit(['worktree', 'add', '-b', 'wt-busy', wtBusy], fixtureA);
+
+  await execGit(['clone', '-b', 'main', originA, peerA], root);
+  await execGit(['config', 'user.name', 'Peer A'], peerA);
+  await execGit(['config', 'user.email', 'peera@example.com'], peerA);
+  await execGit(['config', 'core.autocrlf', 'false'], peerA);
+  await commitFile(peerA, 'upstream-a.txt', 'new\n', 'feat: upstream a update');
+  await execGit(['push', 'origin', 'main'], peerA);
+
+  // Setup repo B (has remote-only origin/release-v1, already up-to-date on main)
+  await execGit(['init', '--bare', '-b', 'main', originB], root);
+  await initConfiguredRepo(fixtureB, 'main');
+  await execGit(['remote', 'add', 'origin', originB], fixtureB);
+  await commitFile(fixtureB, 'b.txt', 'b1\n', 'feat: b init');
+  await execGit(['push', '-u', 'origin', 'main'], fixtureB);
+  await execGit(['clone', '-b', 'main', originB, peerB], root);
+  await execGit(['config', 'user.name', 'Peer B'], peerB);
+  await execGit(['config', 'user.email', 'peerb@example.com'], peerB);
+  await execGit(['config', 'core.autocrlf', 'false'], peerB);
+  await execGit(['checkout', '-b', 'release-v1'], peerB);
+  await commitFile(peerB, 'v1.txt', 'v1\n', 'feat: b release v1');
+  await execGit(['push', '-u', 'origin', 'release-v1'], peerB);
+  await execGit(['fetch', 'origin'], fixtureB);
+
+  // Setup repo C (no upstream configured)
+  await initConfiguredRepo(fixtureC, 'main');
+  await commitFile(fixtureC, 'c.txt', 'c1\n', 'feat: c init');
+
+  // Unauthorized outside repo
+  await initConfiguredRepo(outsideRepo, 'main');
+  await commitFile(outsideRepo, 'out.txt', 'out\n', 'chore: outside');
+
+  const server = await startStandaloneServer({
+    port: 0,
+    preferencesPath: path.join(root, 'prefs.json'),
+  });
+  t.after(async () => {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const workspaceUris = [toFileUri(fixtureA), toFileUri(fixtureB), toFileUri(fixtureC)];
+  const worktreePaths = [fixtureA, fixtureB, fixtureC];
+
+  // Warm discovery
+  const initSnap = await postApi(server.url, '/api/snapshot', { workspaceUris });
+  assert.equal(initSnap.response.status, 200);
+  assert.equal(initSnap.json.data.repositories.length, 3);
+
+  // 1) Unauthorized worktreePath rejected with 409
+  const unauthRes = await postApi(server.url, '/api/repos/batch-checkout', {
+    branch: 'release-v1',
+    worktreePaths: [fixtureA, outsideRepo],
+    workspaceUris,
+  });
+  assert.equal(unauthRes.response.status, 409);
+
+  // 2) Batch update on main: repo A updated, repo B up-to-date, repo C skipped (no_upstream)
+  const updateRes = await postApi(server.url, '/api/repos/batch-update', {
+    strategy: 'merge',
+    autoStash: true,
+    worktreePaths,
+    workspaceUris,
+  });
+  assert.equal(updateRes.response.status, 200);
+  assert.deepEqual(updateRes.json.data.summary, {
+    updated: 1,
+    upToDate: 1,
+    conflict: 0,
+    skipped: 1,
+    failed: 0,
+  });
+  const upByPath = new Map(updateRes.json.data.results.map((r) => [normalizeFsPath(r.worktreePath), r]));
+  assert.equal(upByPath.get(normalizeFsPath(fixtureA)).outcome, 'updated');
+  assert.equal(upByPath.get(normalizeFsPath(fixtureB)).outcome, 'up-to-date');
+  assert.equal(upByPath.get(normalizeFsPath(fixtureC)).outcome, 'skipped');
+  assert.equal(upByPath.get(normalizeFsPath(fixtureC)).reason, 'no_upstream');
+
+  // 3) Batch checkout release-v1: repo A local switch, repo B remote tracking checkout, repo C skipped (not_found)
+  const checkoutRes = await postApi(server.url, '/api/repos/batch-checkout', {
+    branch: 'release-v1',
+    worktreePaths,
+    workspaceUris,
+  });
+  assert.equal(checkoutRes.response.status, 200);
+  assert.deepEqual(checkoutRes.json.data.summary, {
+    switched: 2,
+    already: 0,
+    skipped: 1,
+    failed: 0,
+  });
+  const coByPath = new Map(checkoutRes.json.data.results.map((r) => [normalizeFsPath(r.worktreePath), r]));
+  assert.equal(coByPath.get(normalizeFsPath(fixtureA)).outcome, 'switched');
+  assert.equal(coByPath.get(normalizeFsPath(fixtureB)).outcome, 'switched');
+  assert.equal(coByPath.get(normalizeFsPath(fixtureB)).fromRemote, 'origin/release-v1');
+  assert.equal(coByPath.get(normalizeFsPath(fixtureC)).outcome, 'skipped');
+  assert.equal(coByPath.get(normalizeFsPath(fixtureC)).reason, 'not_found');
+
+  // 4) Re-running batch-checkout for release-v1 reports already for A and B
+  const rerunRes = await postApi(server.url, '/api/repos/batch-checkout', {
+    branch: 'release-v1',
+    worktreePaths,
+    workspaceUris,
+  });
+  assert.equal(rerunRes.response.status, 200);
+  assert.deepEqual(rerunRes.json.data.summary, {
+    switched: 0,
+    already: 2,
+    skipped: 1,
+    failed: 0,
+  });
+
+  // 5) Batch checkout wt-busy: repo A skipped (occupied_in_worktree), repo B & C skipped (not_found)
+  const busyRes = await postApi(server.url, '/api/repos/batch-checkout', {
+    branch: 'wt-busy',
+    worktreePaths,
+    workspaceUris,
+  });
+  assert.equal(busyRes.response.status, 200);
+  assert.deepEqual(busyRes.json.data.summary, {
+    switched: 0,
+    already: 0,
+    skipped: 3,
+    failed: 0,
+  });
+  const busyByPath = new Map(busyRes.json.data.results.map((r) => [normalizeFsPath(r.worktreePath), r]));
+  assert.equal(busyByPath.get(normalizeFsPath(fixtureA)).reason, 'occupied_in_worktree');
+  assert.equal(busyByPath.get(normalizeFsPath(fixtureB)).reason, 'not_found');
+  assert.equal(busyByPath.get(normalizeFsPath(fixtureC)).reason, 'not_found');
+});

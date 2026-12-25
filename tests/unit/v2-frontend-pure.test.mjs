@@ -48,6 +48,12 @@ import {
   filterBranches,
   resolveRemoteCheckoutAction,
 } from '../../sidecars/panel/public/modules/branches-view.js';
+import {
+  describeBranchPickerItems,
+  aggregateBatchBranchOptions,
+} from '../../sidecars/panel/public/modules/branch-picker.js';
+import { describeReposDock } from '../../sidecars/panel/public/modules/repos-dock.js';
+import { resolveRefsForBadge } from '../../sidecars/panel/public/modules/graph-view.js';
 import { createPeriodicAutoFetchController } from '../../sidecars/panel/public/app.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -385,19 +391,31 @@ test('api-client: all 13 new V2 methods POST to expected routes and auto-forward
   await client.pullBranch({ worktreePath: '/repo-a', strategy: 'merge', autoStash: true });
   assert.deepEqual(calls.at(-1).body, { worktreePath: '/repo-a', strategy: 'merge', autoStash: true });
   await client.savePreferences({
-    activeTab: 'branches',
+    activeTab: 'graph',
+    reposCollapsed: true,
     worktreesCollapsed: true,
+    graphBranchesOpen: true,
     defaultUpdateStrategy: 'rebase',
     autoStashOnUpdate: false,
     autoFetchIntervalSec: 300,
   });
   assert.deepEqual(calls.at(-1).body, {
-    activeTab: 'branches',
+    activeTab: 'graph',
+    reposCollapsed: true,
     worktreesCollapsed: true,
+    graphBranchesOpen: true,
     defaultUpdateStrategy: 'rebase',
     autoStashOnUpdate: false,
     autoFetchIntervalSec: 300,
   });
+
+  await client.batchCheckoutRepos({ branch: 'V1', worktreePaths: ['/repo-a', '/repo-b'] });
+  assert.equal(calls.at(-1).url, '/api/repos/batch-checkout');
+  assert.deepEqual(calls.at(-1).body, { branch: 'V1', worktreePaths: ['/repo-a', '/repo-b'] });
+
+  await client.batchUpdateRepos({ strategy: 'rebase', autoStash: false, worktreePaths: ['/repo-a'] });
+  assert.equal(calls.at(-1).url, '/api/repos/batch-update');
+  assert.deepEqual(calls.at(-1).body, { strategy: 'rebase', autoStash: false, worktreePaths: ['/repo-a'] });
 });
 
 test('graph-layout: 26px swimlane height keeps midpoint 13 and continuous geometry across all shapes', () => {
@@ -949,9 +967,11 @@ test('public-bundle: registers V2 modules, excludes retired modules, and compile
     'modules/icons.js',
     'modules/file-icons.js',
     'modules/header-view.js',
+    'modules/repos-dock.js',
     'modules/conflict-banner.js',
     'modules/worktrees-view.js',
     'modules/branches-view.js',
+    'modules/branch-picker.js',
     'modules/changes-view.js',
     'modules/graph-view.js',
     'modules/progress-bar.js',
@@ -1036,3 +1056,143 @@ test('header-view: describeHeaderState normalizes all 6 Powertools statuses, mal
   assert.equal(nullDesc.powertoolsCard.status, 'not_installed');
   assert.equal(nullDesc.powertoolsCard.versionLabel, '');
 });
+
+test('repos-dock: describeReposDock hides on single-repo and limits sync counts to active repo only', () => {
+  const tZh = createTranslator('zh-CN');
+  const repoA = {
+    id: 'repo-a',
+    name: 'alpha',
+    worktreePath: '/ws/alpha',
+    isBare: false,
+    branch: 'main',
+    upstream: 'origin/main',
+    ahead: 2,
+    behind: 3,
+  };
+  const repoB = {
+    id: 'repo-b',
+    name: 'beta',
+    worktreePath: '/ws/beta',
+    isBare: false,
+    branch: 'dev',
+    upstream: 'origin/dev',
+    ahead: 9,
+    behind: 7,
+  };
+  const repoBare = {
+    id: 'repo-bare',
+    name: 'bare.git',
+    worktreePath: null,
+    isBare: true,
+    branch: null,
+  };
+
+  assert.equal(describeReposDock({ repositories: [], activeRepo: null, t: tZh }).visible, false);
+  assert.equal(describeReposDock({ repositories: [repoA], activeRepo: repoA, t: tZh }).visible, false);
+
+  const multi = describeReposDock({
+    repositories: [repoA, repoB, repoBare],
+    activeRepo: repoA,
+    selectedRepoId: 'repo-a',
+    collapsed: false,
+    pendingOp: null,
+    t: tZh,
+  });
+  assert.equal(multi.visible, true);
+  assert.equal(multi.count, 3);
+  assert.equal(multi.titleText, tZh('repos.summary', { count: 3 }));
+  assert.equal(multi.batchDisabled, false);
+  assert.equal(multi.rows[0].behindCount, 3);
+  assert.equal(multi.rows[0].aheadCount, 2);
+  assert.equal(multi.rows[0].canSelectBranch, true);
+  // Non-active repo must NOT show stale sync counts
+  assert.equal(multi.rows[1].behindCount, 0);
+  assert.equal(multi.rows[1].aheadCount, 0);
+  assert.equal(multi.rows[1].branchLabel, 'dev');
+  assert.equal(multi.rows[1].canSelectBranch, true);
+  // Bare repo disables inline branch selector
+  assert.equal(multi.rows[2].isBare, true);
+  assert.equal(multi.rows[2].canSelectBranch, false);
+});
+
+test('branch-picker: describeBranchPickerItems and aggregateBatchBranchOptions deduplicate and sort', () => {
+  const filtered = describeBranchPickerItems({
+    local: [{ name: 'main' }, { name: 'feat/auth' }],
+    remote: [{ name: 'origin/main', shortName: 'main' }, { name: 'origin/V1', shortName: 'V1' }],
+  }, '  v1 ');
+  assert.equal(filtered.hasQuery, true);
+  assert.deepEqual(filtered.local, []);
+  assert.deepEqual(filtered.remote.map((r) => r.name), ['origin/V1']);
+
+  const emptyQ = describeBranchPickerItems({
+    local: [{ name: 'main' }],
+    remote: [{ name: 'origin/V1', shortName: 'V1' }],
+  }, '');
+  assert.equal(emptyQ.hasQuery, false);
+  assert.equal(emptyQ.matchedCount, 2);
+
+  const aggregated = aggregateBatchBranchOptions([
+    {
+      repoId: 'r1',
+      branches: {
+        local: [{ name: 'main' }, { name: 'V1' }],
+        remote: [{ name: 'origin/V1', shortName: 'V1' }, { name: 'origin/alpha', shortName: 'alpha' }],
+      },
+    },
+    {
+      repoId: 'r2',
+      branches: {
+        local: [{ name: 'main' }, { name: 'beta' }],
+        remote: [{ name: 'origin/V1', shortName: 'V1' }, { name: 'origin/main', shortName: 'main' }],
+      },
+    },
+    {
+      repoId: 'r3',
+      branches: null,
+    },
+  ]);
+  assert.deepEqual(aggregated, [
+    { name: 'main', hitCount: 2, totalRepos: 3 },
+    { name: 'V1', hitCount: 2, totalRepos: 3 },
+    { name: 'alpha', hitCount: 1, totalRepos: 3 },
+    { name: 'beta', hitCount: 1, totalRepos: 3 },
+  ]);
+});
+
+test('graph-view: resolveRefsForBadge maps single and collapsed badges back to commit.refs', () => {
+  const commitRefs = [
+    { type: 'head', name: 'main', fullRef: 'refs/heads/main' },
+    { type: 'branch', name: 'feat/ui', fullRef: 'refs/heads/feat/ui' },
+    { type: 'remote', name: 'origin/main', fullRef: 'refs/remotes/origin/main' },
+    { type: 'tag', name: 'v1.0.0', fullRef: 'refs/tags/v1.0.0' },
+  ];
+  const vmRefs = [
+    { id: 'refs/heads/main', name: 'main', icon: 'target', color: '#3794ff' },
+    { id: 'refs/heads/feat/ui', name: 'feat/ui', icon: 'target', color: '#3794ff' },
+    { id: 'refs/remotes/origin/main', name: 'origin/main', icon: 'cloud', color: '#89d185' },
+    { id: 'refs/tags/v1.0.0', name: 'v1.0.0', icon: 'tag', color: '#cca700' },
+  ];
+
+  // Exact single match
+  assert.deepEqual(
+    resolveRefsForBadge({ color: '#3794ff', icon: 'target', count: 1, name: 'feat/ui' }, commitRefs, vmRefs),
+    [{ type: 'branch', name: 'feat/ui', fullRef: 'refs/heads/feat/ui' }],
+  );
+
+  // Collapsed group match by color+icon
+  assert.deepEqual(
+    resolveRefsForBadge({ color: '#3794ff', icon: 'target', count: 2, name: null }, commitRefs, vmRefs),
+    [
+      { type: 'head', name: 'main', fullRef: 'refs/heads/main' },
+      { type: 'branch', name: 'feat/ui', fullRef: 'refs/heads/feat/ui' },
+    ],
+  );
+
+  // Unmatched badge returns []
+  assert.deepEqual(
+    resolveRefsForBadge({ color: '#ff0000', icon: 'tag', count: 1, name: 'missing' }, commitRefs, vmRefs),
+    [],
+  );
+  assert.deepEqual(resolveRefsForBadge(null, commitRefs, vmRefs), []);
+});
+

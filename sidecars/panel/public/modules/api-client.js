@@ -100,7 +100,9 @@ const safeParseJson = async (response) => {
  *   dismissStashConflict: (params: { worktreePath: string, workspaceUris?: string[] }) => Promise<any>,
  *   removeWorktree: (params: { worktreePath: string, targetWorktreePath: string, deleteBranch?: boolean, workspaceUris?: string[] }) => Promise<any>,
  *   pruneWorktrees: (params: { worktreePath: string, workspaceUris?: string[] }) => Promise<any>,
- *   savePreferences: (params: { locale?: string, graphScope?: string, splitRatio?: number, activeTab?: 'changes' | 'graph' | 'branches', worktreesCollapsed?: boolean, defaultUpdateStrategy?: 'merge' | 'rebase' | 'ff-only', autoStashOnUpdate?: boolean, autoFetchIntervalSec?: 0 | 60 | 180 | 300 | 600 }) => Promise<any>,
+ *   savePreferences: (params: { locale?: string, graphScope?: string, splitRatio?: number, activeTab?: 'changes' | 'graph', reposCollapsed?: boolean, worktreesCollapsed?: boolean, graphBranchesOpen?: boolean, defaultUpdateStrategy?: 'merge' | 'rebase' | 'ff-only', autoStashOnUpdate?: boolean, autoFetchIntervalSec?: 0 | 60 | 180 | 300 | 600 }) => Promise<any>,
+ *   batchCheckoutRepos: (params: { branch: string, worktreePaths?: string[], workspaceUris?: string[] }) => Promise<any>,
+ *   batchUpdateRepos: (params?: { strategy?: 'merge' | 'rebase' | 'ff-only', autoStash?: boolean, worktreePaths?: string[], workspaceUris?: string[] }) => Promise<any>,
  *   fetchPowertoolsStatus: (params?: { forceRefresh?: boolean }, signal?: AbortSignal) => Promise<any>
  * }} API 客户端方法集合（发起网络请求存在 I/O 副作用）
  */
@@ -198,6 +200,8 @@ export const createApiClient = (options = {}) => {
     dismissStashConflict: (params) => postRepoJson('/api/conflict/dismiss-stash', params),
     removeWorktree: (params) => postRepoJson('/api/worktree/remove', params),
     pruneWorktrees: (params) => postRepoJson('/api/worktree/prune', params),
+    batchCheckoutRepos: (params) => postRepoJson('/api/repos/batch-checkout', params),
+    batchUpdateRepos: (params = {}) => postRepoJson('/api/repos/batch-update', params),
     savePreferences: (params) => postJson('/api/preferences', params),
     fetchPowertoolsStatus: (params = {}, signal) => postJson('/api/integrations/powertools', params, signal),
   };

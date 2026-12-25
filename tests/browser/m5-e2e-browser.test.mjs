@@ -1474,6 +1474,17 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
     description: 'collapse all expanded commits',
   });
 
+  const reposNotCollapsed = await page.evaluate(
+    'Boolean(document.getElementById("section-repos") && !document.getElementById("section-repos").classList.contains("hidden") && !document.getElementById("section-repos").classList.contains("is-collapsed"))',
+  );
+  if (reposNotCollapsed) {
+    await page.clickSelector('[data-testid="repos-toggle-btn"]');
+    await page.waitFor(
+      'document.getElementById("section-repos").classList.contains("is-collapsed")',
+      { description: 'collapse multi-repo dock before full-height graph popover placement checks' },
+    );
+  }
+
   await checkCommitPopoverPlacement(0, 'below', { expectBody: false });
   await checkCommitPopoverPlacement(1, 'below', { expectBody: 'Baseline release notes' });
   await checkCommitPopoverPlacement(8, 'below', { expectBody: false, closeVia: 'closeBtn' });
@@ -1618,10 +1629,13 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
   const enLabels = await page.evaluate(`({
     changesTab: document.getElementById('tab-changes-label').textContent,
     graphTab: document.getElementById('tab-graph-label').textContent,
-    branchesTab: document.getElementById('tab-branches-label').textContent,
+    branchesToggle: document.querySelector('[data-testid="graph-branches-toggle-btn"] .gw-graph-branches-label')?.textContent || '',
     scopeText: document.querySelector('[data-testid="graph-scope-btn"]').textContent,
   })`);
-  assert.deepEqual(enLabels, { changesTab: 'Changes', graphTab: 'Graph', branchesTab: 'Branches', scopeText: 'Auto' });
+  assert.equal(enLabels.changesTab, 'Changes');
+  assert.equal(enLabels.graphTab, 'Graph');
+  assert.match(enLabels.branchesToggle, /^Branches\b/);
+  assert.equal(enLabels.scopeText, 'Auto');
 
   await page.clickSelector('[data-testid="graph-more-btn"]');
   await page.clickSelector('[data-testid="graph-menu-switch-language"]');
