@@ -661,6 +661,19 @@ test('conflict-banner: describeConflictBanner covers merge, cherry-pick, rebase,
   assert.equal(stashPopResolved.showAbort, false);
   assert.equal(stashPopResolved.showDismiss, true);
 
+  const stashPopResolvedNoStash = describeConflictBanner({
+    conflictedCount: 0,
+    inProgressOp: { type: 'stash-pop' },
+    hasAutoStash: false,
+    t,
+  });
+  assert.equal(stashPopResolvedNoStash.visible, true);
+  assert.equal(stashPopResolvedNoStash.variant, 'stash');
+  assert.equal(stashPopResolvedNoStash.message, t('conflict.stashPopResolved'));
+  assert.equal(stashPopResolvedNoStash.message.includes('继续'), false);
+  assert.equal(stashPopResolvedNoStash.showContinue, false);
+  assert.equal(stashPopResolvedNoStash.showDismiss, true);
+
   const stashOnly = describeConflictBanner({
     conflictedCount: 0,
     inProgressOp: null,

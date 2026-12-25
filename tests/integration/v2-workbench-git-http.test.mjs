@@ -904,3 +904,109 @@ test('Task 5: 13 个新增 HTTP POST 路由、多 Worktree 授权、stale/中文
   assert.equal(mockPrune.response.status, 200);
   assert.equal(mockPrune.json.data.pruned, true);
 });
+
+test('Wave 2 review regressions: rebase --autostash 退出码 0 冲突阻断推送、实时 worktree 占用、落盘 op 优先于 isStashPop、clean update 不重弹旧 stash、locale 校验', async (t) => {
+  const { root, originBare, mainRepo, peerRepo } = await createBaseFixture('v2-w2-regress-');
+  const commonDir = path.join(mainRepo, '.git');
+  const server = await startStandaloneServer({
+    port: 0,
+    preferencesPath: path.join(root, 'prefs.json'),
+  });
+  t.after(async () => {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  // 1) Important #1: git pull --rebase --autostash 退出码为 0 但 autostash 恢复冲突 -> 必须报 conflict 且 syncBranch 禁止 push
+  await commitFile(peerRepo, 'base.txt', 'peer-edit\n', 'peer: edit base');
+  await execGit(['push'], peerRepo);
+  await commitFile(mainRepo, 'local-only.txt', 'local-commit\n', 'local: ahead commit');
+  fs.writeFileSync(path.join(mainRepo, 'base.txt'), 'local-uncommitted-conflict\n', 'utf8');
+  const remoteHeadBefore = await execGit(['rev-parse', 'main'], originBare);
+
+  const rebaseConflict = await syncBranch({
+    worktreePath: mainRepo,
+    gitCommonDir: commonDir,
+    strategy: 'rebase',
+    autoStash: true,
+  });
+  assert.equal(rebaseConflict.outcome, 'conflict');
+  assert.equal(rebaseConflict.operation, 'stash-pop');
+  assert.equal(rebaseConflict.strategy, 'rebase');
+  assert.equal(rebaseConflict.autoStashed, true);
+  assert.deepEqual(rebaseConflict.conflictedFiles, ['base.txt']);
+  assert.equal(rebaseConflict.pushed, false);
+  assert.equal(await execGit(['rev-parse', 'main'], originBare), remoteHeadBefore, 'autostash 冲突时 syncBranch 严禁推送');
+
+  // 清理冲突态
+  await execGit(['reset', '--hard', 'HEAD'], mainRepo);
+  await execGit(['stash', 'drop', 'stash@{0}'], mainRepo);
+
+  // 2) Important #2: /api/snapshot 之后在面板外新增 linked worktree，/api/branches、checkout、delete 必须实时反映占用
+  await postApi(server.url, '/api/snapshot', { workspaceUris: [toFileUri(mainRepo)] });
+  const extWt = path.join(root, 'wt-external');
+  await execGit(['worktree', 'add', '-b', 'feat/ext-live', extWt, 'main'], mainRepo);
+
+  const branchesRes = await postApi(server.url, '/api/branches', { worktreePath: mainRepo });
+  assert.equal(branchesRes.response.status, 200);
+  const extEntry = branchesRes.json.data.local.find((b) => b.name === 'feat/ext-live');
+  assert.equal(extEntry?.checkedOutWorktreePath, normalizeFsPath(extWt));
+
+  const checkoutOccupied = await postApi(server.url, '/api/branch/checkout', {
+    worktreePath: mainRepo,
+    branch: 'feat/ext-live',
+  });
+  assert.equal(checkoutOccupied.response.status, 409);
+  assert.equal(checkoutOccupied.json.error.code, ERROR_CODES.BRANCH_IN_OTHER_WORKTREE);
+
+  const deleteOccupied = await postApi(server.url, '/api/branch/delete', {
+    worktreePath: mainRepo,
+    name: 'feat/ext-live',
+  });
+  assert.equal(deleteOccupied.response.status, 409);
+  assert.equal(deleteOccupied.json.error.code, ERROR_CODES.BRANCH_IN_OTHER_WORKTREE);
+
+  // 3) Minor #1: 真实落盘 MERGE_HEAD 存在时，即使传入过期 isStashPop: true 也应按 merge 执行 continue/abort
+  await execGit(['checkout', '-b', 'feat/real-merge'], mainRepo);
+  await commitFile(mainRepo, 'm.txt', 'branch side\n', 'branch m');
+  await execGit(['checkout', 'main'], mainRepo);
+  await commitFile(mainRepo, 'm.txt', 'main side\n', 'main m');
+  await mergeBranch({ worktreePath: mainRepo, gitCommonDir: commonDir, sourceRef: 'feat/real-merge' });
+  await assert.rejects(
+    () => continueConflict({ worktreePath: mainRepo, gitCommonDir: commonDir, isStashPop: true }),
+    (err) => err instanceof AppError && err.code === ERROR_CODES.CONFLICT_BLOCKED,
+  );
+  const abortReal = await abortConflict({ worktreePath: mainRepo, gitCommonDir: commonDir, isStashPop: true });
+  assert.equal(abortReal.outcome, 'aborted');
+  assert.equal(abortReal.operation, 'merge');
+
+  // 4) Minor #2: dismissedAutoStashKeys 在后续无冲突的 clean update（虽有 autoStashed: true）后不得重弹旧 stash
+  await commitFile(mainRepo, 'old.txt', 'old\n', 'old');
+  fs.writeFileSync(path.join(mainRepo, 'old.txt'), 'old-stash-content\n', 'utf8');
+  await execGit(['stash', 'push', '-m', AUTO_STASH_MESSAGE], mainRepo);
+  await postApi(server.url, '/api/conflict/dismiss-stash', { worktreePath: mainRepo });
+  const snapHidden = await postApi(server.url, '/api/snapshot', { workspaceUris: [toFileUri(mainRepo)] });
+  assert.equal(snapHidden.json.data.activeRepo.hasAutoStash, false);
+
+  await execGit(['fetch'], mainRepo);
+  fs.writeFileSync(path.join(mainRepo, 'old.txt'), 'new-clean-dirty\n', 'utf8');
+  const cleanUpdate = await postApi(server.url, '/api/remote/update', {
+    worktreePath: mainRepo,
+    strategy: 'merge',
+    autoStash: true,
+  });
+  assert.equal(cleanUpdate.response.status, 200);
+  assert.equal(cleanUpdate.json.data.autoStashed, true);
+  assert.equal(cleanUpdate.json.data.outcome, 'up-to-date');
+  const snapStillHidden = await postApi(server.url, '/api/snapshot', { workspaceUris: [toFileUri(mainRepo)] });
+  assert.equal(snapStillHidden.json.data.activeRepo.hasAutoStash, false);
+
+  // 5) Minor #3: /api/conflict/ai-resolve 非法 locale 必须返回 400 INVALID_REQUEST
+  const badLocaleRes = await postApi(server.url, '/api/conflict/ai-resolve', {
+    worktreePath: mainRepo,
+    locale: 'fr-FR',
+  });
+  assert.equal(badLocaleRes.response.status, 400);
+  assert.equal(badLocaleRes.json.error.code, ERROR_CODES.INVALID_REQUEST);
+});
+

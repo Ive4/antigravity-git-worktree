@@ -40,6 +40,7 @@ import {
   continueConflict,
   createBranch,
   deleteBranch,
+  listDiscoveredWorktrees,
   mergeBranch,
   pruneWorktrees,
   removeWorktree,
@@ -497,10 +498,10 @@ export function createApiRouter(deps) {
     if (!wtKey) {
       return;
     }
-    if (result?.autoStashed) {
-      dismissedAutoStashKeys.delete(wtKey);
-    }
     if (result?.outcome === 'conflict') {
+      if (result.autoStashed) {
+        dismissedAutoStashKeys.delete(wtKey);
+      }
       if (result.operation === 'stash-pop') {
         stashPopWorktreeKeys.add(wtKey);
       } else {
@@ -1176,7 +1177,9 @@ export function createApiRouter(deps) {
 
     const repo = await resolveAuthorizedRepo({ worktreePath, repoId, workspaceUris, allowBare: true });
     const repoCwd = repo.isBare ? repo.gitCommonDir : repo.worktreePath;
-    const discoveredWorktrees = repo.isBare ? [] : (repo.worktrees ?? []);
+    const discoveredWorktrees = repo.isBare
+      ? []
+      : await listDiscoveredWorktrees(repoCwd, repo.gitCommonDir);
     const baseInfo = repo.isBare
       ? { baseBranch: null, baseRef: null }
       : await detectBaseBranch(repoCwd, discoveredWorktrees);
@@ -1214,7 +1217,6 @@ export function createApiRouter(deps) {
       branch: branch ?? undefined,
       localName: localName ?? undefined,
       remoteRef: remoteRef ?? undefined,
-      discoveredWorktrees: repo.worktrees,
     });
     clearStashPopForWorktree(repo.worktreePath);
     const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
@@ -1262,7 +1264,6 @@ export function createApiRouter(deps) {
       gitCommonDir: repo.gitCommonDir,
       name,
       force,
-      discoveredWorktrees: repo.worktrees,
     });
     const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
     return { ...result, revision };
@@ -1369,6 +1370,9 @@ export function createApiRouter(deps) {
       ? undefined
       : (typeof body.conversationId === 'string' ? body.conversationId : undefined);
     const localeRaw = assertOptionalNonEmptyString(body.locale, 'locale');
+    if (localeRaw !== null && localeRaw !== 'zh-CN' && localeRaw !== 'en') {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, 'locale must be "zh-CN" or "en".');
+    }
     const prefs = await preferencesStore.load();
     const locale = localeRaw ?? (prefs.locale === 'en' ? 'en' : 'zh-CN');
 

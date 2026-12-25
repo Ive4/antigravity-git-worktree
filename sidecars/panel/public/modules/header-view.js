@@ -340,11 +340,11 @@ export const createHeaderView = (elements, deps = {}) => {
     menuEl.style.top = `${top}px`;
   };
 
-  const createMenuItem = ({ label, selected = false, testid, description = '', onSelect }) => {
+  const createMenuItem = ({ label, selected = false, role = 'menuitemradio', testid, description = '', onSelect }) => {
     const itemBtn = doc.createElement('button');
     itemBtn.type = 'button';
     itemBtn.className = selected ? 'gw-menu-item is-selected' : 'gw-menu-item';
-    itemBtn.setAttribute('role', 'menuitemradio');
+    itemBtn.setAttribute('role', role);
     itemBtn.setAttribute('aria-checked', String(selected));
     if (testid) itemBtn.dataset.testid = testid;
     if (description) itemBtn.title = description;
@@ -422,6 +422,7 @@ export const createHeaderView = (elements, deps = {}) => {
     fragment.append(createMenuItem({
       label: t('header.autoStashToggle'),
       selected: latestDesc.updateButton.autoStash,
+      role: 'menuitemcheckbox',
       testid: 'header-autostash-toggle',
       description: t('header.autoStashDesc'),
       onSelect: () => {
@@ -469,6 +470,7 @@ export const createHeaderView = (elements, deps = {}) => {
     fragment.append(createMenuItem({
       label: t('header.autoStashToggle'),
       selected: latestDesc.updateButton.autoStash,
+      role: 'menuitemcheckbox',
       testid: 'header-settings-autostash-toggle',
       description: t('header.autoStashDesc'),
       onSelect: () => {

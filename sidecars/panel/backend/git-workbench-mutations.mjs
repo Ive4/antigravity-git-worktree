@@ -120,7 +120,16 @@ async function assertValidBranchName(cwd, name, runReadFn, timeoutMs) {
   return name;
 }
 
-async function listDiscoveredWorktrees(cwd, gitCommonDir, runReadFn, timeoutMs) {
+/**
+ * 实时读取 `git worktree list --porcelain -z` 并解析为非裸 Worktree 列表（含 `gitDir` 解析）。
+ *
+ * @param {string} cwd 查询工作目录
+ * @param {string} gitCommonDir 仓库公共 `.git` 目录
+ * @param {typeof runGitRead} [runReadFn=runGitRead] Git 只读执行器
+ * @param {number} [timeoutMs] 超时时间
+ * @returns {Promise<Array<object>>} Worktree 列表
+ */
+export async function listDiscoveredWorktrees(cwd, gitCommonDir, runReadFn = runGitRead, timeoutMs) {
   const result = await runReadFn(['worktree', 'list', '--porcelain', '-z'], {
     cwd,
     allowNonZero: true,
@@ -744,7 +753,23 @@ export async function updateBranchLocked(params) {
       }
       throw error;
     }
-    const afterHead = await readRefOid(worktreePath, 'HEAD', runReadFn, params?.timeoutMs);
+    const [conflictedFiles, nextOp, afterStashOid, afterHead] = await Promise.all([
+      listConflictedPaths(worktreePath, queryStatusFn, params?.timeoutMs),
+      detectInProgressOp(gitDir),
+      autoStash ? readRefOid(worktreePath, 'refs/stash', runReadFn, params?.timeoutMs) : Promise.resolve(null),
+      readRefOid(worktreePath, 'HEAD', runReadFn, params?.timeoutMs),
+    ]);
+    if (conflictedFiles.length > 0 || nextOp !== null) {
+      const stashChanged = Boolean(afterStashOid && afterStashOid !== beforeStashOid);
+      return {
+        outcome: 'conflict',
+        operation: nextOp?.type ?? 'stash-pop',
+        strategy,
+        autoStashed: stashChanged,
+        conflictedFiles,
+        upstream,
+      };
+    }
     return {
       outcome: beforeHead && afterHead && beforeHead === afterHead ? 'up-to-date' : 'updated',
       strategy,
@@ -869,10 +894,6 @@ export async function updateBranch(params) {
 export async function continueConflict(params) {
   const worktreePath = assertValidWorktreePath(params?.worktreePath);
   const gitCommonDir = resolveCommonDir(worktreePath, params?.gitCommonDir);
-  if (params?.isStashPop) {
-    throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Stash 恢复冲突没有 --continue 操作，请解决冲突后关闭提示。');
-  }
-
   const runWriteFn = params?.runGitWrite ?? runGitWrite;
   const queryStatusFn = params?.queryWorktreeStatus ?? queryWorktreeStatus;
   const writeOpts = extractWriteRunnerOptions(params ?? {});
@@ -881,6 +902,9 @@ export async function continueConflict(params) {
   return enqueueRepositoryWrite(gitCommonDir, async () => {
     const op = await detectInProgressOp(gitDir);
     if (!op) {
+      if (params?.isStashPop) {
+        throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Stash 恢复冲突没有 --continue 操作，请解决冲突后关闭提示。');
+      }
       throw new AppError(ERROR_CODES.NO_CONFLICT_IN_PROGRESS, '当前没有进行中的合并、Cherry-pick 或变基操作。');
     }
     const conflictedFiles = await listConflictedPaths(worktreePath, queryStatusFn, params?.timeoutMs);
@@ -938,10 +962,6 @@ export async function continueConflict(params) {
 export async function abortConflict(params) {
   const worktreePath = assertValidWorktreePath(params?.worktreePath);
   const gitCommonDir = resolveCommonDir(worktreePath, params?.gitCommonDir);
-  if (params?.isStashPop) {
-    throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Stash 恢复冲突没有 --abort 操作。');
-  }
-
   const runWriteFn = params?.runGitWrite ?? runGitWrite;
   const writeOpts = extractWriteRunnerOptions(params ?? {});
   const gitDir = resolveWorktreeGitDir(worktreePath, params?.gitDir, gitCommonDir);
@@ -949,6 +969,9 @@ export async function abortConflict(params) {
   return enqueueRepositoryWrite(gitCommonDir, async () => {
     const op = await detectInProgressOp(gitDir);
     if (!op) {
+      if (params?.isStashPop) {
+        throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Stash 恢复冲突没有 --abort 操作。');
+      }
       throw new AppError(ERROR_CODES.NO_CONFLICT_IN_PROGRESS, '当前没有进行中的合并、Cherry-pick 或变基操作。');
     }
     await runWriteFn([op.type, '--abort'], {

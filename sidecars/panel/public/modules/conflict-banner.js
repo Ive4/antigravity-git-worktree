@@ -82,7 +82,7 @@ export const describeConflictBanner = ({
     return {
       visible: true,
       variant: 'stash',
-      message: hasAutoStash ? t('conflict.autoStashNotice') : t('conflict.bannerResolved', { op: opLabel }),
+      message: hasAutoStash ? t('conflict.autoStashNotice') : t('conflict.stashPopResolved'),
       subMessage: '',
       showAiResolve: false,
       showContinue: false,
