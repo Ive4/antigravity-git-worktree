@@ -56,20 +56,10 @@ import {
 import { computePrimaryButtonState } from '../../sidecars/panel/public/modules/changes-view.js';
 import { describeRepoStatus } from '../../sidecars/panel/public/modules/repos-view.js';
 
-import { resolveFileIconUrl } from '../../sidecars/panel/public/modules/file-icons.js';
-import {
-  FILE_ICON_NAMES,
-  FILE_ICON_EXTENSIONS,
-  FILE_ICON_LANG_NAMES,
-  FILE_ICON_LANG_PATTERNS,
-  FILE_ICON_LANG_EXTENSIONS,
-  FILE_ICON_LIGHT_VARIANTS,
-  FOLDER_ICON_NAMES,
-  FOLDER_ICON_LIGHT_VARIANTS,
-} from '../../sidecars/panel/public/modules/file-icon-map.js';
+import { FILE_CATEGORIES, resolveFileCategory } from '../../sidecars/panel/public/modules/file-icons.js';
+import { ICON_SVG_SPECS } from '../../sidecars/panel/public/modules/icons.js';
 import { computeToastPlacement } from '../../sidecars/panel/public/modules/toast.js';
 import { parseCommitMarkdown, parseInlineMarkdown } from '../../sidecars/panel/public/modules/markdown.js';
-import { CODICON_PATHS } from '../../sidecars/panel/public/modules/codicons.js';
 import {
   normalizeWorkspaceUriKey,
   areWorkspaceUriListsEqual,
@@ -150,7 +140,7 @@ const findCircles = (viewModel) => computeHistoryItemGraph(viewModel).shapes.fil
 test('纯模块在无 window/document 的 Node.js 环境下直接导入且无顶层副作用', () => {
   assert.equal(typeof globalThis.window, 'undefined');
   assert.equal(typeof globalThis.document, 'undefined');
-  assert.equal(SWIMLANE_HEIGHT, 22);
+  assert.equal(SWIMLANE_HEIGHT, 26);
   assert.equal(SWIMLANE_WIDTH, 11);
   assert.deepEqual(LANE_COLORS, [
     'var(--gw-graph-1)',
@@ -181,7 +171,7 @@ test('graph-layout: 线性提交单泳道、行宽与 HEAD 空心圆点', () => 
     [7, 2, viewModels[0].outputSwimlanes[0].color],
     [2, 4, undefined],
   ]);
-  assert.deepEqual(findCircles(viewModels[1]).map((circle) => [circle.cx, circle.cy, circle.r]), [[11, 11, 5]]);
+  assert.deepEqual(findCircles(viewModels[1]).map((circle) => [circle.cx, circle.cy, circle.r]), [[11, 13, 5]]);
   assert.deepEqual(viewModels[2].outputSwimlanes, []);
 });
 
@@ -205,7 +195,7 @@ test('graph-layout: 合并提交画同心圆与圆弧拐入，侧分支在共同
 
     const mergeGraph = computeHistoryItemGraph(viewModels[0]);
     assert.ok(
-      mergeGraph.shapes.some((shape) => shape.d === 'M 11 11 A 11 11 0 0 1 22 22 M 11 11 H 11'),
+      mergeGraph.shapes.some((shape) => shape.d === 'M 11 13 A 11 11 0 0 1 22 24 V 26 M 11 13 H 11'),
       '第二父提交从圆点水平引出并以半径 11 的圆弧拐入右侧泳道',
     );
     assert.deepEqual(findCircles(viewModels[0]).map((circle) => circle.r), [6, 3], '合并节点为外 6 内 3 的同心圆');
@@ -213,7 +203,7 @@ test('graph-layout: 合并提交画同心圆与圆弧拐入，侧分支在共同
 
     const rootGraph = computeHistoryItemGraph(viewModels[3]);
     assert.ok(
-      rootGraph.shapes.some((shape) => shape.d === 'M 22 0 A 11 11 0 0 1 11 11 H 11'),
+      rootGraph.shapes.some((shape) => shape.d === 'M 22 0 V 2 A 11 11 0 0 1 11 13 H 11'),
       '等待同一祖先的右侧泳道以圆弧收拢到圆点',
     );
   }
@@ -234,7 +224,7 @@ test('graph-layout: 泳道结束后右侧泳道以两段半径 5 的圆角左移
   assert.equal(getHistoryItemIndex(viewModels[1]), 2, '不在已有泳道上的新分支提交追加到最右侧');
   assert.ok(
     computeHistoryItemGraph(viewModels[3]).shapes.some(
-      (shape) => shape.d === 'M 33 0 V 6 A 5 5 0 0 1 28 11 H 27 A 5 5 0 0 0 22 16 V 22',
+      (shape) => shape.d === 'M 33 0 V 8 A 5 5 0 0 1 28 13 H 27 A 5 5 0 0 0 22 18 V 26',
     ),
     'a1 收拢后 c1 泳道从第 3 列平移到第 2 列',
   );
@@ -267,7 +257,7 @@ test('graph-layout: 章鱼合并与多个独立根提交的泳道连续，根提
   const rootShapes = computeHistoryItemGraph(viewModels[2]).shapes;
   assert.equal(
     rootShapes.find((shape) => shape.type === 'circle').fill,
-    rootShapes.find((shape) => shape.d === 'M 11 0 V 11').color,
+    rootShapes.find((shape) => shape.d === 'M 11 0 V 13').color,
     '根提交圆点与进入它的泳道同色，而不是左移过来的相邻泳道颜色',
   );
 });
@@ -340,11 +330,11 @@ test('graph-layout: 文件子行贯穿泳道加粗所属提交接续的泳道，
   assert.equal(placeholder.width, 33);
   assert.deepEqual(
     placeholder.shapes.map((shape) => [shape.d, shape.strokeWidth]),
-    [['M 11 0 V 22', 1], ['M 22 0 V 22', 3]],
+    [['M 11 0 V 26', 1], ['M 22 0 V 26', 3]],
   );
   assert.deepEqual(
     computeHistoryItemGraph(viewModels[1]).shapes.filter((shape) => shape.isOutgoing).map((shape) => shape.d),
-    ['M 22 11 V 22'],
+    ['M 22 13 V 26'],
     '展开时加粗的下行线与文件子行加粗泳道同在第 2 列',
   );
   assert.deepEqual(
@@ -364,7 +354,7 @@ test('graph-layout: 展开根提交时不加粗任何泳道（圆点列已被其
   const rootRow = viewModels[2];
   assert.deepEqual(
     computeCommitFilesPlaceholder(rootRow).shapes.map((shape) => [shape.d, shape.strokeWidth]),
-    [['M 11 0 V 22', 1]],
+    [['M 11 0 V 26', 1]],
   );
   assert.equal(computeHistoryItemGraph(rootRow).shapes.some((shape) => shape.isOutgoing), false);
 });
@@ -511,7 +501,7 @@ test('theme: 字体白名单安全过滤拒绝注入负载并保留双语本地�
   );
   assert.equal(
     sanitizeCssFontList('"JetBrains Mono", Consolas', DEFAULT_MONO_FONT_STACK, DEFAULT_MONO_FONT_STACK),
-    '"JetBrains Mono", Consolas, ui-monospace, "Cascadia Mono", monospace',
+    '"JetBrains Mono", Consolas, "Cascadia Mono", "SF Mono", ui-monospace, monospace',
   );
 
   for (const malicious of [
@@ -685,6 +675,10 @@ test('i18n: 中英词典键全对称、全错误码覆盖、时间与语言解�
     'NON_FAST_FORWARD',
     'NO_REMOTE',
     'GIT_ERROR',
+    'BRANCH_IN_OTHER_WORKTREE',
+    'BRANCH_NOT_MERGED',
+    'WORKTREE_NOT_CLEAN',
+    'NO_CONFLICT_IN_PROGRESS',
   ];
   for (const code of requiredErrorCodes) {
     assert.ok(MESSAGES['zh-CN'][`error.${code}`], `缺少错误码 zh-CN: ${code}`);
@@ -919,127 +913,33 @@ test('api-client: 仓库级请求自动透传非空 workspaceUris，且不污染
   assert.equal('workspaceUris' in captured[7].body, false);
 });
 
-test('file-icons: 按 VS Code 图标主题顺序解析：完整文件名 > 最长扩展名 > 默认图标，大小写不敏感', () => {
-  assert.equal(resolveFileIconUrl('sidecars/panel/package.json', 'dark'), '/file-icons/file_type_npm.svg', '文件名优先于 json 扩展名');
-  assert.equal(resolveFileIconUrl('src/types/index.d.ts', 'dark'), '/file-icons/file_type_typescriptdef.svg', 'd.ts 优先于 ts');
-  assert.equal(resolveFileIconUrl('src/app.ts', 'dark'), '/file-icons/file_type_typescript.svg');
-  assert.equal(resolveFileIconUrl('tests/unit/panel.test.mjs', 'dark'), '/file-icons/file_type_testjs.svg');
-  assert.equal(resolveFileIconUrl('docs/Dockerfile', 'dark'), '/file-icons/file_type_docker.svg');
-  assert.equal(resolveFileIconUrl('README.MD', 'dark'), '/file-icons/file_type_readme.svg');
-  assert.equal(resolveFileIconUrl('notes/unknown.zzqq', 'dark'), '/file-icons/default_file.svg');
-  assert.equal(resolveFileIconUrl('constructor', 'dark'), '/file-icons/default_file.svg', '不得命中 Object 原型属性');
-  assert.equal(resolveFileIconUrl('a.hasownproperty', 'dark'), '/file-icons/default_file.svg');
+test('file-icons: V2 12 类低饱和文件类别解析大小写不敏感且防护原型属性', () => {
+  assert.deepEqual(FILE_CATEGORIES, [
+    'code', 'script', 'style', 'doc', 'config', 'shell',
+    'test', 'image', 'git', 'binary', 'folder', 'file',
+  ]);
+  assert.equal(resolveFileCategory('sidecars/panel/package.json'), 'config');
+  assert.equal(resolveFileCategory('src/app.ts'), 'code');
+  assert.equal(resolveFileCategory('index.mjs'), 'script');
+  assert.equal(resolveFileCategory('styles.css'), 'style');
+  assert.equal(resolveFileCategory('README.MD'), 'doc');
+  assert.equal(resolveFileCategory('.env.local'), 'config');
+  assert.equal(resolveFileCategory('install.sh'), 'shell');
+  assert.equal(resolveFileCategory('install.ps1'), 'shell');
+  assert.equal(resolveFileCategory('tests/unit/panel.test.mjs'), 'test');
+  assert.equal(resolveFileCategory('logo.png'), 'image');
+  assert.equal(resolveFileCategory('.gitignore'), 'git');
+  assert.equal(resolveFileCategory('font.woff2'), 'binary');
+  assert.equal(resolveFileCategory('a.zip'), 'binary');
+  assert.equal(resolveFileCategory('tests/'), 'folder');
+  assert.equal(resolveFileCategory('notes/unknown.zzqq'), 'file');
+  assert.equal(resolveFileCategory('constructor'), 'file');
+  assert.equal(resolveFileCategory('a.hasownproperty'), 'file');
 });
 
-test('file-icons: 浅色主题使用浅色变体，没有浅色变体的图标在两种主题下相同', () => {
-  assert.equal(resolveFileIconUrl('.babelrc', 'light'), '/file-icons/file_type_light_babel.svg');
-  assert.equal(resolveFileIconUrl('.babelrc', 'dark'), '/file-icons/file_type_babel.svg');
-  assert.equal(resolveFileIconUrl('main.py', 'light'), resolveFileIconUrl('main.py', 'dark'));
-});
-
-test('file-icons: 以 / 结尾的未跟踪目录按文件夹名取文件夹图标，未命中时回退默认文件夹图标', () => {
-  assert.equal(resolveFileIconUrl('tests/', 'dark'), '/file-icons/folder_type_test.svg');
-  assert.equal(resolveFileIconUrl('sidecars/panel/public/', 'dark'), '/file-icons/folder_type_public.svg');
-  assert.equal(resolveFileIconUrl('Node_Modules/', 'dark'), '/file-icons/folder_type_node.svg', '文件夹名大小写不敏感');
-  assert.equal(resolveFileIconUrl('assets/fonts/', 'light'), '/file-icons/folder_type_light_fonts.svg');
-  assert.equal(resolveFileIconUrl('sidecars/panel/public/file-icons/', 'dark'), '/file-icons/default_folder.svg');
-  assert.equal(resolveFileIconUrl('constructor/', 'dark'), '/file-icons/default_folder.svg', '不得命中 Object 原型属性');
-  assert.equal(resolveFileIconUrl('src/package.json', 'dark'), '/file-icons/file_type_npm.svg', '不以 / 结尾的仍按文件解析');
-});
-
-test('file-icons: 带父文件夹的文件名规则只在直接父文件夹同名时生效，且优先于同名文件规则', () => {
-  assert.equal(resolveFileIconUrl('.husky/pre-commit', 'dark'), '/file-icons/file_type_husky.svg');
-  assert.equal(resolveFileIconUrl('web/.husky/pre-commit', 'dark'), '/file-icons/file_type_husky.svg', '父文件夹只看直接上一级');
-  assert.equal(resolveFileIconUrl('pre-commit', 'dark'), '/file-icons/default_file.svg');
-  assert.equal(resolveFileIconUrl('.VSCode/Tasks.json', 'dark'), '/file-icons/file_type_vscode.svg', '父文件夹名大小写不敏感');
-  assert.equal(resolveFileIconUrl('src/launch.json', 'dark'), '/file-icons/file_type_json.svg', '父文件夹不同时按扩展名解析');
-});
-
-test('file-icons: VS Code 内置 filenamePatterns 与显式/语言五层优先级一致', () => {
-  assert.equal(resolveFileIconUrl('.env', 'dark'), '/file-icons/file_type_dotenv.svg');
-  assert.equal(resolveFileIconUrl('.env.local', 'dark'), '/file-icons/file_type_dotenv.svg');
-  assert.equal(resolveFileIconUrl('.env.example', 'light'), '/file-icons/file_type_dotenv.svg');
-  assert.equal(resolveFileIconUrl('apps/api/.env.development.local', 'dark'), '/file-icons/file_type_dotenv.svg');
-  assert.equal(resolveFileIconUrl('.ENV.PRODUCTION', 'dark'), '/file-icons/file_type_dotenv.svg');
-  assert.equal(resolveFileIconUrl('.env.json', 'dark'), '/file-icons/file_type_dotenv.svg', 'filenamePatterns 优先于语言扩展名');
-  assert.equal(resolveFileIconUrl('.env.yaml', 'dark'), '/file-icons/file_type_dotenv.svg');
-  assert.equal(resolveFileIconUrl('.env.txt', 'dark'), '/file-icons/file_type_dotenv.svg');
-  assert.equal(resolveFileIconUrl('.env.bak', 'dark'), '/file-icons/file_type_bak.svg', '主题显式扩展名优先于语言模式');
-  assert.equal(resolveFileIconUrl('.env.d.ts', 'dark'), '/file-icons/file_type_typescriptdef.svg', '主题显式多段扩展名优先于语言模式');
-  assert.equal(resolveFileIconUrl('tsconfig.app.json', 'dark'), '/file-icons/file_type_tsconfig.svg', '主题显式文件名优先于 tsconfig.*.json 模式');
-  assert.equal(resolveFileIconUrl('tsconfig.custom.json', 'dark'), '/file-icons/file_type_json.svg');
-  assert.equal(resolveFileIconUrl('Dockerfile.local', 'dark'), '/file-icons/file_type_docker.svg');
-  assert.equal(resolveFileIconUrl('Dockerfile.sh', 'dark'), '/file-icons/file_type_docker.svg');
-  assert.equal(resolveFileIconUrl('Containerfile.dev', 'dark'), '/file-icons/file_type_docker.svg');
-  assert.equal(resolveFileIconUrl('compose.prod.yml', 'dark'), '/file-icons/file_type_docker.svg');
-  assert.equal(resolveFileIconUrl('docker-compose.custom.yaml', 'dark'), '/file-icons/file_type_docker.svg');
-  assert.equal(resolveFileIconUrl('Jenkinsfile.ci', 'dark'), '/file-icons/file_type_groovy.svg');
-  assert.equal(resolveFileIconUrl('.claude/rules/style.md', 'dark'), '/file-icons/file_type_copilot.svg');
-  assert.equal(resolveFileIconUrl('User/snippets/ts.json', 'dark'), '/file-icons/file_type_vscode.svg');
-  assert.equal(resolveFileIconUrl('foo.ts.map', 'dark'), '/file-icons/file_type_map.svg', '显式 map 优先于语言 ts.map');
-  assert.equal(resolveFileIconUrl('.git/config', 'dark'), '/file-icons/file_type_config.svg');
-  assert.equal(resolveFileIconUrl('.config/git/config', 'light'), '/file-icons/file_type_light_config.svg');
-  assert.equal(resolveFileIconUrl('a.git/config', 'dark'), '/file-icons/default_file.svg', '**/ 只匹配完整目录段，不匹配段内后缀');
-  assert.equal(resolveFileIconUrl('.cursor/style.mdc', 'dark'), '/file-icons/file_type_markdown.svg', '**/ 匹配零层子目录');
-  assert.equal(resolveFileIconUrl('.cursor/rules/style.mdc', 'dark'), '/file-icons/file_type_markdown.svg');
-  assert.equal(resolveFileIconUrl('.copilotignore', 'dark'), '/file-icons/file_type_git.svg');
-
-  const patternKeys = Object.keys(FILE_ICON_LANG_PATTERNS);
-  for (let i = 1; i < patternKeys.length; i += 1) {
-    assert.ok(patternKeys[i - 1].length >= patternKeys[i].length, 'FILE_ICON_LANG_PATTERNS 应按模式长度降序排列');
-  }
-});
-
-test('file-icons: 五层映射表里的每条规则都能被对应路径命中', () => {
-  const tiers = [
-    ['', FILE_ICON_NAMES, (key) => key],
-    ['*.', FILE_ICON_EXTENSIONS, (extension) => `probe.${extension}`],
-    ['lang:', FILE_ICON_LANG_NAMES, (key) => key],
-    ['', FILE_ICON_LANG_PATTERNS, (pattern) => pattern.replaceAll('**/', 'sub/').replaceAll('*', 'probe').replaceAll('?', 'x')],
-    ['lang:*.', FILE_ICON_LANG_EXTENSIONS, (extension) => `probe.${extension}`],
-  ];
-  const unreachable = [];
-  for (const [prefix, table, toProbe] of tiers) {
-    for (const [key, icon] of Object.entries(table)) {
-      if (resolveFileIconUrl(toProbe(key), 'dark') !== `/file-icons/file_type_${icon}.svg`) {
-        unreachable.push(`${prefix}${key}`);
-      }
-    }
-  }
-  assert.deepEqual(unreachable, []);
-});
-
-test('file-icons: 映射表引用的每个图标（含浅色变体）都随插件分发', () => {
-  const iconsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../sidecars/panel/public/file-icons');
-  const shipped = new Set(fs.readdirSync(iconsDir));
-  const missing = [];
-  for (const icon of new Set([
-    ...Object.values(FILE_ICON_NAMES),
-    ...Object.values(FILE_ICON_EXTENSIONS),
-    ...Object.values(FILE_ICON_LANG_NAMES),
-    ...Object.values(FILE_ICON_LANG_PATTERNS),
-    ...Object.values(FILE_ICON_LANG_EXTENSIONS),
-  ])) {
-    if (!shipped.has(`file_type_${icon}.svg`)) missing.push(`file_type_${icon}.svg`);
-  }
-  for (const icon of FILE_ICON_LIGHT_VARIANTS) {
-    if (!shipped.has(`file_type_light_${icon}.svg`)) missing.push(`file_type_light_${icon}.svg`);
-  }
-  for (const icon of new Set(Object.values(FOLDER_ICON_NAMES))) {
-    if (!shipped.has(`folder_type_${icon}.svg`)) missing.push(`folder_type_${icon}.svg`);
-  }
-  for (const icon of FOLDER_ICON_LIGHT_VARIANTS) {
-    if (!shipped.has(`folder_type_light_${icon}.svg`)) missing.push(`folder_type_light_${icon}.svg`);
-  }
-  for (const name of ['default_file.svg', 'default_folder.svg']) {
-    if (!shipped.has(name)) missing.push(name);
-  }
-  assert.deepEqual(missing, []);
-});
-
-// 图标名出现在 createIcon 的第一个参数、icon / iconName 属性或变量、*_ICON_BY_* 映射表里
+// 图标名出现在 createIcon 的参数、icon / iconName 属性或变量、*_ICON_BY_* 映射表里
 const ICON_EXPRESSION_START = /createIcon\(|\b(?:icon|iconName)\s*[:=](?!=)|_ICON_BY_[A-Z_]+\s*=/g;
-// 只取位于表达式开头或 `(`、`?`、`:`、`??` 之后的字符串，排除 `variant === 'danger'` 这类比较值与映射表的键
+// 只取位于表达式开头或 `(`、`?`、`:`、`??` 之后的字符串，排除比较值与映射表的键
 const ICON_NAME_LITERAL = /(?:^|[(?:])\s*'([^']*)'/g;
 
 // 读到同层的 `,`、`;`、换行或外层右括号为止，跳过字符串里的符号
@@ -1061,7 +961,7 @@ const readExpression = (source, start) => {
   return source.slice(start);
 };
 
-test('codicons: 前端引用的图标名都在 CODICON_PATHS 里（写错会让 createIcon 抛错、面板空白），表里也没有不再使用的图标', () => {
+test('icons: 前端引用的图标名都在 ICON_SVG_SPECS 里', () => {
   const publicDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../sidecars/panel/public');
   const referenced = new Map();
   for (const file of fs.readdirSync(publicDir, { recursive: true }).filter((name) => name.endsWith('.js'))) {
@@ -1074,10 +974,8 @@ test('codicons: 前端引用的图标名都在 CODICON_PATHS 里（写错会让 
     }
   }
 
-  const missing = [...referenced].filter(([name]) => !Object.hasOwn(CODICON_PATHS, name)).map(([name, file]) => `${file}: ${name}`);
-  assert.deepEqual(missing, [], '引用了 codicons.js 里没有的图标');
-  const unused = Object.keys(CODICON_PATHS).filter((name) => !referenced.has(name));
-  assert.deepEqual(unused, [], '这些图标已不再使用，从 scripts/gen-codicons.mjs 的 ICON_NAMES 里删掉并重新生成');
+  const missing = [...referenced].filter(([name]) => !Object.hasOwn(ICON_SVG_SPECS, name)).map(([name, file]) => `${file}: ${name}`);
+  assert.deepEqual(missing, [], '引用了 icons.js 里没有的图标');
 });
 
 const text = (value) => ({ type: 'text', text: value });

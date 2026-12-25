@@ -20,8 +20,8 @@ export const PANEL_APP_MODULES = Object.freeze([
   'modules/graph-view.js',
   'modules/repos-view.js',
   'modules/progress-bar.js',
-  'modules/codicons.js',
-  'modules/file-icon-map.js',
+  'modules/icons.js',
+  'modules/codicons.js', // TODO(Wave 3): remove after app.js migrates to modules/icons.js
   'modules/file-icons.js',
   'modules/toast.js',
   'app.js',

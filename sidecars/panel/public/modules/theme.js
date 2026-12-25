@@ -4,13 +4,13 @@
  */
 
 /** @type {string} 无宿主注入时的本地双语 UI 字体回退栈 */
-export const DEFAULT_UI_FONT_STACK = '-apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif';
+export const DEFAULT_UI_FONT_STACK = '-apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif';
 
 /** @type {string} 宿主已注入 UI 字体时追加的中文字体与泛型族回退栈 */
 export const DEFAULT_UI_APPEND_STACK = '"Microsoft YaHei", sans-serif';
 
 /** @type {string} 等宽字体回退栈 */
-export const DEFAULT_MONO_FONT_STACK = 'ui-monospace, "Cascadia Mono", "Consolas", monospace';
+export const DEFAULT_MONO_FONT_STACK = '"JetBrains Mono", "Cascadia Mono", "SF Mono", ui-monospace, "Consolas", monospace';
 
 const DARK_MODE_TOKENS = new Set([
   'dark',

@@ -34,7 +34,7 @@
  */
 
 /** @type {number} 提交行与泳道的像素高度 */
-export const SWIMLANE_HEIGHT = 22;
+export const SWIMLANE_HEIGHT = 26;
 
 /** @type {number} 相邻泳道中心线的像素间距 */
 export const SWIMLANE_WIDTH = 11;
@@ -45,6 +45,7 @@ export const INCOMING_CHANGES_ID = 'scm-graph-incoming-changes';
 /** @type {string} 「传出的更改」虚拟行的标识（对应 VS Code `SCMOutgoingHistoryItemId`） */
 export const OUTGOING_CHANGES_ID = 'scm-graph-outgoing-changes';
 
+const SWIMLANE_MID_Y = SWIMLANE_HEIGHT / 2;
 const SWIMLANE_CURVE_RADIUS = 5;
 const CIRCLE_RADIUS = 4;
 const CIRCLE_STROKE_WIDTH = 2;
@@ -324,7 +325,7 @@ const verticalLine = (x, y1, y2, color, strokeWidth = 1) => pathShape(`M ${x} ${
 const circleShape = (index, r, strokeWidth, fill) => ({
   type: 'circle',
   cx: SWIMLANE_WIDTH * (index + 1),
-  cy: SWIMLANE_WIDTH,
+  cy: SWIMLANE_MID_Y,
   r,
   strokeWidth,
   fill,
@@ -365,10 +366,11 @@ export const computeHistoryItemGraph = (viewModel) => {
 
     if (inputSwimlanes[index].id === commit.sha) {
       if (index !== circleIndex) {
-        // 同一提交的重复泳道：画 / 收拢后水平连到圆点
+        // 同一提交的重复泳道：先下行至圆弧起点，再画 / 收拢并水平连到圆点（保持半径 SWIMLANE_WIDTH 的真圆弧）
         shapes.push(pathShape([
           `M ${SWIMLANE_WIDTH * (index + 1)} 0`,
-          `A ${SWIMLANE_WIDTH} ${SWIMLANE_WIDTH} 0 0 1 ${SWIMLANE_WIDTH * index} ${SWIMLANE_WIDTH}`,
+          `V ${SWIMLANE_MID_Y - SWIMLANE_WIDTH}`,
+          `A ${SWIMLANE_WIDTH} ${SWIMLANE_WIDTH} 0 0 1 ${SWIMLANE_WIDTH * index} ${SWIMLANE_MID_Y}`,
           `H ${SWIMLANE_WIDTH * (circleIndex + 1)}`,
         ].join(' '), color));
       } else if (parentIds.length > 0) {
@@ -386,10 +388,10 @@ export const computeHistoryItemGraph = (viewModel) => {
         // 泳道左移：| 下行、/ 圆角、- 水平、/ 圆角、| 下行
         shapes.push(pathShape([
           `M ${SWIMLANE_WIDTH * (index + 1)} 0`,
-          'V 6',
-          `A ${SWIMLANE_CURVE_RADIUS} ${SWIMLANE_CURVE_RADIUS} 0 0 1 ${(SWIMLANE_WIDTH * (index + 1)) - SWIMLANE_CURVE_RADIUS} ${SWIMLANE_HEIGHT / 2}`,
+          `V ${SWIMLANE_MID_Y - SWIMLANE_CURVE_RADIUS}`,
+          `A ${SWIMLANE_CURVE_RADIUS} ${SWIMLANE_CURVE_RADIUS} 0 0 1 ${(SWIMLANE_WIDTH * (index + 1)) - SWIMLANE_CURVE_RADIUS} ${SWIMLANE_MID_Y}`,
           `H ${(SWIMLANE_WIDTH * (outputSwimlaneIndex + 1)) + SWIMLANE_CURVE_RADIUS}`,
-          `A ${SWIMLANE_CURVE_RADIUS} ${SWIMLANE_CURVE_RADIUS} 0 0 0 ${SWIMLANE_WIDTH * (outputSwimlaneIndex + 1)} ${(SWIMLANE_HEIGHT / 2) + SWIMLANE_CURVE_RADIUS}`,
+          `A ${SWIMLANE_CURVE_RADIUS} ${SWIMLANE_CURVE_RADIUS} 0 0 0 ${SWIMLANE_WIDTH * (outputSwimlaneIndex + 1)} ${SWIMLANE_MID_Y + SWIMLANE_CURVE_RADIUS}`,
           `V ${SWIMLANE_HEIGHT}`,
         ].join(' '), color));
       }
@@ -401,22 +403,23 @@ export const computeHistoryItemGraph = (viewModel) => {
     const parentOutputIndex = findLastIndex(outputSwimlanes, parentIds[parentIndex]);
     if (parentOutputIndex === -1) continue;
 
-    // 合并父提交：从圆点水平引出，再以 \ 圆弧拐入父提交泳道
+    // 合并父提交：从圆点水平引出，再以 \ 圆弧拐入父提交泳道并垂直落至行底
     shapes.push(pathShape([
-      `M ${SWIMLANE_WIDTH * parentOutputIndex} ${SWIMLANE_HEIGHT / 2}`,
-      `A ${SWIMLANE_WIDTH} ${SWIMLANE_WIDTH} 0 0 1 ${SWIMLANE_WIDTH * (parentOutputIndex + 1)} ${SWIMLANE_HEIGHT}`,
-      `M ${SWIMLANE_WIDTH * parentOutputIndex} ${SWIMLANE_HEIGHT / 2}`,
+      `M ${SWIMLANE_WIDTH * parentOutputIndex} ${SWIMLANE_MID_Y}`,
+      `A ${SWIMLANE_WIDTH} ${SWIMLANE_WIDTH} 0 0 1 ${SWIMLANE_WIDTH * (parentOutputIndex + 1)} ${SWIMLANE_MID_Y + SWIMLANE_WIDTH}`,
+      `V ${SWIMLANE_HEIGHT}`,
+      `M ${SWIMLANE_WIDTH * parentOutputIndex} ${SWIMLANE_MID_Y}`,
       `H ${SWIMLANE_WIDTH * (circleIndex + 1)}`,
     ].join(' '), outputSwimlanes[parentOutputIndex].color));
   }
 
   if (inputIndex !== -1) {
-    shapes.push(verticalLine(SWIMLANE_WIDTH * (circleIndex + 1), 0, SWIMLANE_HEIGHT / 2, inputSwimlanes[inputIndex].color));
+    shapes.push(verticalLine(SWIMLANE_WIDTH * (circleIndex + 1), 0, SWIMLANE_MID_Y, inputSwimlanes[inputIndex].color));
   }
 
   if (parentIds.length > 0) {
     shapes.push({
-      ...verticalLine(SWIMLANE_WIDTH * (circleIndex + 1), SWIMLANE_HEIGHT / 2, SWIMLANE_HEIGHT, circleColor),
+      ...verticalLine(SWIMLANE_WIDTH * (circleIndex + 1), SWIMLANE_MID_Y, SWIMLANE_HEIGHT, circleColor),
       isOutgoing: true,
     });
   }
