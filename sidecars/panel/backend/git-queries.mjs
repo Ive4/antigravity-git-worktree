@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import {
   createWorktreePathResolver,
   discoverRepositories,
@@ -17,6 +19,7 @@ import {
 
 export { parseWorktreeListPorcelainZ };
 
+export const AUTO_STASH_MESSAGE = 'antigravity-update-autostash';
 export const MAX_STATUS_ENTRIES = 5_000;
 export const DEFAULT_GRAPH_LIMIT = 150;
 export const MAX_GRAPH_LIMIT = 2000;
@@ -779,6 +782,707 @@ async function queryBareHeadMetadata(repoDir, runReadFn, timeoutMs) {
   };
 }
 
+const COMMON_BASE_BRANCHES = Object.freeze(['main', 'master', 'develop', 'trunk']);
+
+function isZeroOid(oid) {
+  return !oid || /^0+$/.test(oid);
+}
+
+async function readOptionalFileFirstLine(filePath) {
+  try {
+    const content = await fs.readFile(filePath, 'utf8');
+    const firstLine = content.split(/\r?\n/).find((line) => line.trim().length > 0);
+    return firstLine ? firstLine.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+async function pathExists(filePath) {
+  try {
+    await fs.stat(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getWorktreeBasename(wtPath) {
+  const normalized = String(wtPath ?? '').replaceAll('\\', '/').replace(/\/+$/, '');
+  return path.posix.basename(normalized) || String(wtPath ?? '');
+}
+
+function lookupLastFetchedAt(lastFetchedAtByRepo, gitCommonDir, repoId) {
+  if (!lastFetchedAtByRepo) {
+    return null;
+  }
+  const commonKey = gitCommonDir ? toPathKey(gitCommonDir) : null;
+  if (lastFetchedAtByRepo instanceof Map) {
+    const value =
+      (gitCommonDir ? lastFetchedAtByRepo.get(gitCommonDir) : undefined) ??
+      (commonKey ? lastFetchedAtByRepo.get(commonKey) : undefined) ??
+      (repoId ? lastFetchedAtByRepo.get(repoId) : undefined);
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  }
+  if (typeof lastFetchedAtByRepo === 'object') {
+    const value =
+      (gitCommonDir ? lastFetchedAtByRepo[gitCommonDir] : undefined) ??
+      (commonKey ? lastFetchedAtByRepo[commonKey] : undefined) ??
+      (repoId ? lastFetchedAtByRepo[repoId] : undefined);
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  }
+  return null;
+}
+
+/**
+ * 探测指定 Worktree 自身的 `gitDir` 下是否存在未完成的 Git 操作（merge / cherry-pick / rebase）。
+ * 严禁传入 `gitCommonDir` 代替 linked worktree 的专属 `gitDir`（见 `.git/worktrees/<name>`）。
+ *
+ * @param {string | null | undefined} gitDir 目标 Worktree 专属 gitDir 路径
+ * @returns {Promise<{ type: 'merge' | 'cherry-pick' | 'rebase', targetSha?: string | null } | null>} 进行中的操作信息，无则 null
+ */
+export async function detectInProgressOp(gitDir) {
+  if (typeof gitDir !== 'string' || gitDir.length === 0) {
+    return null;
+  }
+  const mergeHeadPath = path.join(gitDir, 'MERGE_HEAD');
+  if (await pathExists(mergeHeadPath)) {
+    return {
+      type: 'merge',
+      targetSha: await readOptionalFileFirstLine(mergeHeadPath),
+    };
+  }
+  const cherryPickHeadPath = path.join(gitDir, 'CHERRY_PICK_HEAD');
+  if (await pathExists(cherryPickHeadPath)) {
+    return {
+      type: 'cherry-pick',
+      targetSha: await readOptionalFileFirstLine(cherryPickHeadPath),
+    };
+  }
+  const rebaseMergePath = path.join(gitDir, 'rebase-merge');
+  if (await pathExists(rebaseMergePath)) {
+    return {
+      type: 'rebase',
+      targetSha: await readOptionalFileFirstLine(path.join(rebaseMergePath, 'stopped-sha')),
+    };
+  }
+  const rebaseApplyPath = path.join(gitDir, 'rebase-apply');
+  if (await pathExists(rebaseApplyPath)) {
+    return {
+      type: 'rebase',
+      targetSha: null,
+    };
+  }
+  return null;
+}
+
+/**
+ * 检查当前仓库 Stash 栈中是否保留有更新引擎生成的 Auto-Stash 条目。
+ *
+ * @param {string} worktreePath Worktree 根目录路径
+ * @param {{ timeoutMs?: number, runGitRead?: typeof runGitRead }} [options] 查询选项
+ * @returns {Promise<boolean>} 是否存在 `AUTO_STASH_MESSAGE` 条目
+ */
+export async function hasAutoStashEntry(worktreePath, options = {}) {
+  const runReadFn = options.runGitRead ?? runGitRead;
+  const result = await runReadFn(['stash', 'list', '--format=%gs'], {
+    cwd: worktreePath,
+    allowNonZero: true,
+    timeoutMs: options.timeoutMs,
+  });
+  if (result.exitCode !== 0) {
+    return false;
+  }
+  return result.stdoutText
+    .split(/\r?\n/)
+    .some((line) => line.includes(AUTO_STASH_MESSAGE));
+}
+
+/**
+ * 按已知远端列表长度降序精确剥离 `<remote>/` 前缀，正确处理含斜杠的分支名与非 `origin` 远端。
+ *
+ * @param {string} fullRemoteName 不含 `refs/remotes/` 的远端分支全名（如 `origin/feature/v1-auth`）
+ * @param {string[]} [remotes=[]] 已知远端名称数组
+ * @returns {{ remote: string, shortName: string }} 远端名与剥离前缀后的短分支名
+ */
+export function parseRemoteBranchName(fullRemoteName, remotes = []) {
+  const raw = typeof fullRemoteName === 'string' ? fullRemoteName : '';
+  const sortedRemotes = Array.isArray(remotes)
+    ? [...remotes]
+      .filter((item) => typeof item === 'string' && item.length > 0)
+      .sort((a, b) => b.length - a.length)
+    : [];
+
+  for (const remote of sortedRemotes) {
+    const prefix = `${remote}/`;
+    if (raw.startsWith(prefix)) {
+      return {
+        remote,
+        shortName: raw.slice(prefix.length),
+      };
+    }
+  }
+
+  const slashIndex = raw.indexOf('/');
+  if (slashIndex > 0) {
+    return {
+      remote: raw.slice(0, slashIndex),
+      shortName: raw.slice(slashIndex + 1),
+    };
+  }
+  return { remote: '', shortName: raw };
+}
+
+/**
+ * 按规格 4.4 的 6 步优先级推断仓库基准分支 `baseBranch`，并按本地优先原则确定比对基准 `baseRef`。
+ * 确定 `baseBranch` 后始终优先使用本地 `refs/heads/<baseBranch>`，仅在本地不存在时回退为远端引用。
+ *
+ * @param {string} repoCwd Repository 或 Worktree 目录路径
+ * @param {Array<{ branch?: string | null, isDetached?: boolean, isMain?: boolean, isBare?: boolean }>} [worktrees=[]] Worktree 列表
+ * @param {{ remotes?: string[], timeoutMs?: number, runGitRead?: typeof runGitRead }} [options] 查询选项
+ * @returns {Promise<{ baseBranch: string | null, baseRef: string | null }>} 基准分支短名与完整引用名
+ */
+export async function detectBaseBranch(repoCwd, worktrees = [], options = {}) {
+  const runReadFn = options.runGitRead ?? runGitRead;
+  const timeoutMs = options.timeoutMs;
+  const [refsResult, resolvedRemotes] = await Promise.all([
+    runReadFn(['for-each-ref', '--format=%(refname)%1f%(symref)', 'refs/heads', 'refs/remotes'], {
+      cwd: repoCwd,
+      allowNonZero: true,
+      timeoutMs,
+    }),
+    Array.isArray(options.remotes)
+      ? Promise.resolve(options.remotes)
+      : queryRemotes(repoCwd, { timeoutMs, runGitRead: runReadFn }).catch(() => []),
+  ]);
+
+  if (refsResult.exitCode !== 0) {
+    return { baseBranch: null, baseRef: null };
+  }
+
+  const localRefs = new Set();
+  const remoteRefs = new Set();
+  const symRefs = new Map();
+
+  for (const line of refsResult.stdoutText.split(/\r?\n/)) {
+    if (!line) {
+      continue;
+    }
+    const sepIndex = line.indexOf('\x1f');
+    const refName = sepIndex === -1 ? line : line.slice(0, sepIndex);
+    const symTarget = sepIndex === -1 ? '' : line.slice(sepIndex + 1).trim();
+    if (refName.startsWith('refs/heads/')) {
+      localRefs.add(refName);
+    } else if (refName.startsWith('refs/remotes/')) {
+      remoteRefs.add(refName);
+    }
+    if (symTarget) {
+      symRefs.set(refName, symTarget);
+    }
+  }
+
+  const orderedRemotes = [
+    ...(resolvedRemotes.includes('origin') ? ['origin'] : []),
+    ...resolvedRemotes.filter((item) => item !== 'origin'),
+  ];
+
+  const resolveBaseRef = (branchName, preferredRemote = null) => {
+    if (!branchName) {
+      return null;
+    }
+    const localRef = `refs/heads/${branchName}`;
+    if (localRefs.has(localRef)) {
+      return localRef;
+    }
+    if (preferredRemote) {
+      const preferredRef = `refs/remotes/${preferredRemote}/${branchName}`;
+      if (remoteRefs.has(preferredRef)) {
+        return preferredRef;
+      }
+    }
+    for (const remote of orderedRemotes) {
+      const candidate = `refs/remotes/${remote}/${branchName}`;
+      if (remoteRefs.has(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  };
+
+  // 步骤 1 & 2：origin/HEAD 优先，其次首个包含有效符号引用的远端 HEAD
+  for (const remote of orderedRemotes) {
+    const symTarget = symRefs.get(`refs/remotes/${remote}/HEAD`);
+    const prefix = `refs/remotes/${remote}/`;
+    if (symTarget && symTarget.startsWith(prefix)) {
+      const branchName = symTarget.slice(prefix.length);
+      const baseRef = resolveBaseRef(branchName, remote);
+      if (baseRef) {
+        return { baseBranch: branchName, baseRef };
+      }
+    }
+  }
+
+  const mainWt = Array.isArray(worktrees)
+    ? worktrees.find((wt) => wt && wt.isMain && !wt.isBare)
+    : null;
+  const mainBranch = mainWt && !mainWt.isDetached && typeof mainWt.branch === 'string' && mainWt.branch.length > 0
+    ? mainWt.branch
+    : null;
+
+  // 步骤 3：主工作树当前分支属于常见默认名
+  if (mainBranch && COMMON_BASE_BRANCHES.includes(mainBranch)) {
+    const localRef = `refs/heads/${mainBranch}`;
+    if (localRefs.has(localRef)) {
+      return { baseBranch: mainBranch, baseRef: localRef };
+    }
+  }
+
+  // 步骤 4：本地存在的 main 或 master
+  if (localRefs.has('refs/heads/main')) {
+    return { baseBranch: 'main', baseRef: 'refs/heads/main' };
+  }
+  if (localRefs.has('refs/heads/master')) {
+    return { baseBranch: 'master', baseRef: 'refs/heads/master' };
+  }
+
+  // 步骤 5：主工作树当前非游离分支（且对应本地分支已存在，避免 unborn 误命中）
+  if (mainBranch) {
+    const localRef = `refs/heads/${mainBranch}`;
+    if (localRefs.has(localRef)) {
+      return { baseBranch: mainBranch, baseRef: localRef };
+    }
+  }
+
+  // 步骤 6：均未命中（unborn 或游离主工作树且无 main/master）
+  return { baseBranch: null, baseRef: null };
+}
+
+/**
+ * 严格按规格 4.4 的 8 级优先级判定单个 Worktree 的主生命周期状态与安全清理资格。
+ *
+ * @param {{
+ *   prunable: boolean,
+ *   conflictedCount: number,
+ *   inProgressOp: object | null,
+ *   isMain: boolean,
+ *   isConversation: boolean,
+ *   isLocked: boolean,
+ *   dirtyCount: number,
+ *   baseBranch: string | null,
+ *   unmergedCommits: number | null,
+ *   isMergedIntoBase: boolean | null,
+ *   upstream: string | null,
+ *   ahead: number,
+ * }} metrics Worktree 状态指标
+ * @returns {{ status: 'prunable' | 'conflicted' | 'main' | 'active_dirty' | 'unmerged' | 'unpushed' | 'safe_to_clean' | 'clean_active', canRemove: boolean }} 状态分类结果
+ */
+export function classifyWorktreeStatus(metrics) {
+  const prunable = Boolean(metrics.prunable);
+  const conflictedCount = metrics.conflictedCount ?? 0;
+  const inProgressOp = metrics.inProgressOp ?? null;
+  const isMain = Boolean(metrics.isMain);
+  const isConversation = Boolean(metrics.isConversation);
+  const isLocked = Boolean(metrics.isLocked);
+  const dirtyCount = metrics.dirtyCount ?? 0;
+  const baseBranch = metrics.baseBranch ?? null;
+  const unmergedCommits = metrics.unmergedCommits ?? null;
+  const isMergedIntoBase = metrics.isMergedIntoBase ?? null;
+  const upstream = metrics.upstream ?? null;
+  const ahead = metrics.ahead ?? 0;
+
+  if (prunable) {
+    return { status: 'prunable', canRemove: false };
+  }
+  if (conflictedCount > 0 || inProgressOp !== null) {
+    return { status: 'conflicted', canRemove: false };
+  }
+  if (isMain) {
+    return { status: 'main', canRemove: false };
+  }
+  if (dirtyCount > 0) {
+    return { status: 'active_dirty', canRemove: false };
+  }
+  if (baseBranch !== null && unmergedCommits !== null && unmergedCommits > 0) {
+    return { status: 'unmerged', canRemove: false };
+  }
+  if (upstream !== null && ahead > 0) {
+    return { status: 'unpushed', canRemove: false };
+  }
+  if (
+    !isMain &&
+    !isConversation &&
+    !isLocked &&
+    dirtyCount === 0 &&
+    baseBranch !== null &&
+    isMergedIntoBase === true &&
+    ahead === 0
+  ) {
+    return { status: 'safe_to_clean', canRemove: true };
+  }
+  return { status: 'clean_active', canRemove: false };
+}
+
+function countUniqueDirtyFiles(changes) {
+  const paths = new Set();
+  for (const item of changes.conflicted) paths.add(item.path);
+  for (const item of changes.staged) paths.add(item.path);
+  for (const item of changes.unstaged) paths.add(item.path);
+  return paths.size;
+}
+
+async function queryLastCommitMeta(repoCwd, headOid, runReadFn, timeoutMs) {
+  if (isZeroOid(headOid)) {
+    return { lastCommitSubject: null, lastCommitTime: null };
+  }
+  const result = await runReadFn(
+    buildGitArgs('log', { flags: ['-1', '--format=%at%x1f%s'], refs: [headOid] }),
+    { cwd: repoCwd, allowNonZero: true, timeoutMs },
+  );
+  if (result.exitCode !== 0 || !result.stdoutText.trim()) {
+    return { lastCommitSubject: null, lastCommitTime: null };
+  }
+  const raw = result.stdoutText.replace(/\r?\n$/, '');
+  const sepIndex = raw.indexOf('\x1f');
+  if (sepIndex === -1) {
+    return { lastCommitSubject: raw || null, lastCommitTime: null };
+  }
+  const timeVal = Number.parseInt(raw.slice(0, sepIndex), 10);
+  return {
+    lastCommitTime: Number.isFinite(timeVal) ? timeVal : null,
+    lastCommitSubject: raw.slice(sepIndex + 1) || null,
+  };
+}
+
+async function queryMergeMetrics(repoCwd, headOid, baseRef, runReadFn, timeoutMs) {
+  if (!baseRef || isZeroOid(headOid)) {
+    return { unmergedCommits: null, isMergedIntoBase: null };
+  }
+  const [ancestorRes, countRes] = await Promise.all([
+    runReadFn(
+      buildGitArgs('merge-base', { flags: ['--is-ancestor'], refs: [headOid, baseRef] }),
+      { cwd: repoCwd, allowExitCodes: [0, 1], allowNonZero: true, timeoutMs },
+    ),
+    runReadFn(
+      buildGitArgs('rev-list', { flags: ['--count'], refs: [`${baseRef}..${headOid}`] }),
+      { cwd: repoCwd, allowNonZero: true, timeoutMs },
+    ),
+  ]);
+  const isMergedIntoBase = ancestorRes.exitCode === 0
+    ? true
+    : ancestorRes.exitCode === 1
+      ? false
+      : null;
+  const unmergedCommits = countRes.exitCode === 0
+    ? (Number.parseInt(countRes.stdoutText.trim(), 10) || 0)
+    : null;
+  return { unmergedCommits, isMergedIntoBase };
+}
+
+/**
+ * 批量汇总同仓全部 Worktree（含 `prunable`）的状态、脏改动、冲突态、上游计数与相对 `baseRef` 的待合并提交数。
+ * 跳过 `prunable` 工作树的 `git status` 子进程；所有 Git 读操作走全局有界并发池。
+ *
+ * @param {string} repoCwd Repository 查询目录（通常为主工作树或当前工作树）
+ * @param {Array<object>} discoveredWorktrees `discoverRepositories` 返回的 `worktrees` 列表
+ * @param {{
+ *   baseBranch?: string | null,
+ *   baseRef?: string | null,
+ *   conversationWorktreePath?: string | null,
+ *   selectedWorktreePath?: string | null,
+ *   stashPopWorktreeKeys?: Set<string> | null,
+ *   timeoutMs?: number,
+ *   runGitRead?: typeof runGitRead,
+ * }} [options] 汇总选项
+ * @returns {Promise<Array<object>>} WorktreeSummary 列表
+ */
+export async function queryWorktreesOverview(repoCwd, discoveredWorktrees = [], options = {}) {
+  const {
+    baseBranch = null,
+    baseRef = null,
+    conversationWorktreePath = null,
+    selectedWorktreePath = null,
+    stashPopWorktreeKeys = null,
+    timeoutMs,
+    runGitRead: customRunRead,
+  } = options;
+  const preloadedByKey = options.preloadedByKey ?? null;
+  const runReadFn = customRunRead ?? runGitRead;
+
+  const conversationKey = conversationWorktreePath ? toPathKey(conversationWorktreePath) : null;
+  const selectedKey = selectedWorktreePath ? toPathKey(selectedWorktreePath) : null;
+
+  return Promise.all((discoveredWorktrees || []).map(async (wt) => {
+    const wtKey = wt.pathKey ?? toPathKey(wt.path);
+    const isConversation = Boolean(conversationKey && wtKey && conversationKey === wtKey);
+    const isSelected = Boolean(selectedKey && wtKey && selectedKey === wtKey);
+    const name = getWorktreeBasename(wt.path);
+
+    if (wt.prunable) {
+      return {
+        path: wt.path,
+        gitDir: wt.gitDir ?? null,
+        name,
+        branch: wt.isDetached ? null : (wt.branch ?? null),
+        headOid: isZeroOid(wt.headOid) ? null : wt.headOid,
+        isDetached: Boolean(wt.isDetached),
+        isMain: Boolean(wt.isMain),
+        isConversation,
+        isSelected,
+        isLocked: Boolean(wt.isLocked),
+        prunable: true,
+        lockReason: wt.lockReason ?? null,
+        lastCommitSubject: null,
+        lastCommitTime: null,
+        dirtyCount: 0,
+        conflictedCount: 0,
+        inProgressOp: null,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        unmergedCommits: null,
+        isMergedIntoBase: null,
+        status: 'prunable',
+        canRemove: false,
+      };
+    }
+
+    const preloaded = wtKey && preloadedByKey ? preloadedByKey.get(wtKey) : null;
+    const statusPromise = preloaded
+      ? Promise.resolve(preloaded.statusResult)
+      : queryWorktreeStatus(wt.path, { timeoutMs, runGitRead: runReadFn });
+    const opPromise = preloaded
+      ? Promise.resolve(preloaded.detectedOp)
+      : detectInProgressOp(wt.gitDir);
+
+    const [statusResult, detectedOp, lastCommitMeta, mergeMetrics] = await Promise.all([
+      statusPromise,
+      opPromise,
+      queryLastCommitMeta(repoCwd, wt.headOid, runReadFn, timeoutMs),
+      queryMergeMetrics(repoCwd, wt.headOid, baseRef, runReadFn, timeoutMs),
+    ]);
+
+    const { branchInfo, changes } = statusResult;
+    const inProgressOp = detectedOp
+      ?? (stashPopWorktreeKeys && wtKey && stashPopWorktreeKeys.has(wtKey)
+        ? { type: 'stash-pop', targetSha: null }
+        : null);
+    const dirtyCount = countUniqueDirtyFiles(changes);
+    const conflictedCount = changes.conflicted.length;
+    const effectiveHead = branchInfo.isUnborn
+      ? null
+      : (branchInfo.headOid ?? (isZeroOid(wt.headOid) ? null : wt.headOid));
+
+    const { status, canRemove } = classifyWorktreeStatus({
+      prunable: false,
+      conflictedCount,
+      inProgressOp,
+      isMain: Boolean(wt.isMain),
+      isConversation,
+      isLocked: Boolean(wt.isLocked),
+      dirtyCount,
+      baseBranch,
+      unmergedCommits: mergeMetrics.unmergedCommits,
+      isMergedIntoBase: mergeMetrics.isMergedIntoBase,
+      upstream: branchInfo.upstream,
+      ahead: branchInfo.ahead,
+    });
+
+    return {
+      path: wt.path,
+      gitDir: wt.gitDir ?? null,
+      name,
+      branch: branchInfo.isDetached ? null : (branchInfo.branch ?? wt.branch ?? null),
+      headOid: effectiveHead,
+      isDetached: Boolean(branchInfo.isDetached),
+      isMain: Boolean(wt.isMain),
+      isConversation,
+      isSelected,
+      isLocked: Boolean(wt.isLocked),
+      prunable: false,
+      lockReason: wt.lockReason ?? null,
+      lastCommitSubject: lastCommitMeta.lastCommitSubject,
+      lastCommitTime: lastCommitMeta.lastCommitTime,
+      dirtyCount,
+      conflictedCount,
+      inProgressOp,
+      upstream: branchInfo.upstream ?? null,
+      ahead: branchInfo.ahead ?? 0,
+      behind: branchInfo.behind ?? 0,
+      unmergedCommits: mergeMetrics.unmergedCommits,
+      isMergedIntoBase: mergeMetrics.isMergedIntoBase,
+      status,
+      canRemove,
+    };
+  }));
+}
+
+function parseUpstreamTrack(trackRaw) {
+  if (!trackRaw) {
+    return { ahead: 0, behind: 0 };
+  }
+  const aheadMatch = trackRaw.match(/ahead\s+(\d+)/i);
+  const behindMatch = trackRaw.match(/behind\s+(\d+)/i);
+  return {
+    ahead: aheadMatch ? Number.parseInt(aheadMatch[1], 10) : 0,
+    behind: behindMatch ? Number.parseInt(behindMatch[1], 10) : 0,
+  };
+}
+
+/**
+ * 单次 `git for-each-ref` 查询本地与远端分支详情，过滤远端 `HEAD` 符号引用，并映射 Worktree 占用与同名本地分支关系。
+ *
+ * @param {string} worktreePath Worktree 根目录路径
+ * @param {Array<object>} [discoveredWorktrees=[]] 同仓 Worktree 列表
+ * @param {{ baseBranch?: string | null, baseRef?: string | null, remotes?: string[], timeoutMs?: number, runGitRead?: typeof runGitRead }} [options] 查询选项
+ * @returns {Promise<{ baseBranch: string | null, local: Array<object>, remote: Array<object> }>} 分支清单
+ */
+export async function queryBranches(worktreePath, discoveredWorktrees = [], options = {}) {
+  const {
+    baseBranch = null,
+    baseRef = null,
+    remotes,
+    timeoutMs,
+    runGitRead: customRunRead,
+  } = options;
+  const runReadFn = customRunRead ?? runGitRead;
+
+  const refFormat = '%(refname)%1f%(objectname)%1f%(upstream:short)%1f%(upstream:track)%1f%(HEAD)%1f%(committerdate:unix)%1f%(contents:subject)%00';
+
+  const [refsResult, mergedResult, resolvedRemotes] = await Promise.all([
+    runReadFn(['for-each-ref', `--format=${refFormat}`, 'refs/heads', 'refs/remotes'], {
+      cwd: worktreePath,
+      allowNonZero: true,
+      timeoutMs,
+    }),
+    baseRef
+      ? runReadFn(['for-each-ref', `--merged=${baseRef}`, '--format=%(refname)', 'refs/heads'], {
+        cwd: worktreePath,
+        allowNonZero: true,
+        timeoutMs,
+      })
+      : Promise.resolve(null),
+    Array.isArray(remotes)
+      ? Promise.resolve(remotes)
+      : queryRemotes(worktreePath, { timeoutMs, runGitRead: runReadFn }).catch(() => []),
+  ]);
+
+  if (refsResult.exitCode !== 0) {
+    return { baseBranch, local: [], remote: [] };
+  }
+
+  let mergedLocalRefs = null;
+  if (baseRef && mergedResult && mergedResult.exitCode === 0) {
+    mergedLocalRefs = new Set(
+      mergedResult.stdoutText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
+    );
+  }
+
+  const worktreeByBranch = new Map();
+  for (const wt of discoveredWorktrees || []) {
+    if (!wt || wt.isBare || wt.isDetached || !wt.branch) {
+      continue;
+    }
+    worktreeByBranch.set(wt.branch, wt.path);
+  }
+
+  const local = [];
+  const rawRemote = [];
+  const records = splitNullTokens(refsResult.stdout);
+
+  for (const rawRecord of records) {
+    const record = rawRecord.replace(/^\r?\n/, '');
+    if (!record) {
+      continue;
+    }
+    const fields = record.split('\x1f');
+    if (fields.length < 7) {
+      continue;
+    }
+    const fullRef = fields[0];
+    if (!fullRef || fullRef.endsWith('/HEAD')) {
+      continue;
+    }
+    const oid = fields[1] || null;
+    const upstream = fields[2] || null;
+    const { ahead, behind } = parseUpstreamTrack(fields[3]);
+    const isCurrent = fields[4] === '*';
+    const lastCommitTime = Number.parseInt(fields[5], 10) || 0;
+    const lastCommitSubject = fields.length > 7 ? fields.slice(6).join('\x1f') : fields[6];
+
+    if (fullRef.startsWith('refs/heads/')) {
+      const name = fullRef.slice('refs/heads/'.length);
+      local.push({
+        name,
+        fullRef,
+        oid,
+        upstream,
+        ahead,
+        behind,
+        isCurrent,
+        checkedOutWorktreePath: worktreeByBranch.get(name) ?? null,
+        lastCommitSubject,
+        lastCommitTime,
+        isMergedIntoBase: mergedLocalRefs ? mergedLocalRefs.has(fullRef) : null,
+      });
+    } else if (fullRef.startsWith('refs/remotes/')) {
+      const name = fullRef.slice('refs/remotes/'.length);
+      rawRemote.push({
+        name,
+        fullRef,
+        oid,
+        lastCommitSubject,
+        lastCommitTime,
+      });
+    }
+  }
+
+  const localNameSet = new Set(local.map((item) => item.name));
+  const remote = rawRemote.map((item) => {
+    const parsed = parseRemoteBranchName(item.name, resolvedRemotes);
+    return {
+      name: item.name,
+      remote: parsed.remote,
+      shortName: parsed.shortName,
+      fullRef: item.fullRef,
+      oid: item.oid,
+      matchingLocalBranch: localNameSet.has(parsed.shortName) ? parsed.shortName : null,
+      lastCommitSubject: item.lastCommitSubject,
+      lastCommitTime: item.lastCommitTime,
+    };
+  });
+
+  return {
+    baseBranch,
+    local,
+    remote,
+  };
+}
+
+async function queryBranchCounts(repoCwd, options = {}) {
+  const runReadFn = options.runGitRead ?? runGitRead;
+  const result = await runReadFn(['for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes'], {
+    cwd: repoCwd,
+    allowNonZero: true,
+    timeoutMs: options.timeoutMs,
+  });
+  if (result.exitCode !== 0) {
+    return { local: 0, remote: 0 };
+  }
+  let local = 0;
+  let remote = 0;
+  for (const line of result.stdoutText.split(/\r?\n/)) {
+    if (!line || line.endsWith('/HEAD')) {
+      continue;
+    }
+    if (line.startsWith('refs/heads/')) {
+      local += 1;
+    } else if (line.startsWith('refs/remotes/')) {
+      remote += 1;
+    }
+  }
+  return { local, remote };
+}
+
 function buildWorkspaceKey(activeRepo) {
   if (!activeRepo) {
     return null;
@@ -790,15 +1494,37 @@ function buildWorkspaceKey(activeRepo) {
 }
 
 /**
- * 根据宿主 `workspaceUris` 发现 Repository 集合，并为当前选中仓库构建完整基础快照（供 M2 `/api/snapshot` 组装）。
+ * 根据宿主 `workspaceUris` 发现 Repository 集合，并为当前选中仓库构建完整基础快照（供 `/api/snapshot` 组装）。
  *
- * @param {{ workspaceUris?: string[], selectedRepoId?: string | null, graphScope?: 'auto' | 'all', graphLimit?: number, maxStatusEntries?: number, timeoutMs?: number, runGitRead?: typeof runGitRead, onActiveRepoDiscovered?: (activeDiscovery: object | null, discoveredRepos: object[]) => void }} [params] 快照请求参数
- * @returns {Promise<{ workspaceKey: string | null, repositories: Array<{ id: string, name: string, worktreePath: string | null, isBare: boolean, isDetached: boolean, headOid: string | null, branch: string | null }>, activeRepo: object | null, changes: object, graph: object }>} 基础快照数据；`graph.mergeBase` 为当前分支与上游的合并基（与上游一致或无上游时为 null）
+ * @param {{
+ *   workspaceUris?: string[],
+ *   selectedRepoId?: string | null,
+ *   selectedWorktreePath?: string | null,
+ *   lastFetchedAtByRepo?: Map<string, number> | Record<string, number> | null,
+ *   stashPopWorktreeKeys?: Set<string> | null,
+ *   graphScope?: 'auto' | 'all',
+ *   graphLimit?: number,
+ *   maxStatusEntries?: number,
+ *   timeoutMs?: number,
+ *   runGitRead?: typeof runGitRead,
+ *   onActiveRepoDiscovered?: (activeDiscovery: object | null, discoveredRepos: object[]) => void,
+ * }} [params] 快照请求参数
+ * @returns {Promise<{
+ *   workspaceKey: string | null,
+ *   repositories: Array<{ id: string, name: string, worktreePath: string | null, isBare: boolean, isDetached: boolean, headOid: string | null, branch: string | null }>,
+ *   activeRepo: object | null,
+ *   worktrees: Array<object>,
+ *   changes: object,
+ *   graph: object,
+ * }>} 基础快照数据；`graph.mergeBase` 为当前分支与上游的合并基（与上游一致或无上游时为 null）
  */
 export async function discoverAndBuildSnapshotBase(params = {}) {
   const {
     workspaceUris = [],
     selectedRepoId = null,
+    selectedWorktreePath = null,
+    lastFetchedAtByRepo = null,
+    stashPopWorktreeKeys = null,
     graphScope = 'auto',
     graphLimit = DEFAULT_GRAPH_LIMIT,
     maxStatusEntries = MAX_STATUS_ENTRIES,
@@ -821,6 +1547,7 @@ export async function discoverAndBuildSnapshotBase(params = {}) {
       workspaceKey: null,
       repositories: [],
       activeRepo: null,
+      worktrees: [],
       changes: {
         conflicted: [],
         staged: [],
@@ -838,17 +1565,58 @@ export async function discoverAndBuildSnapshotBase(params = {}) {
     };
   }
 
-  const activeDiscovery =
+  const baseActiveDiscovery =
     (selectedRepoId ? discovered.find((repo) => repo.id === selectedRepoId) : null) ??
     discovered[0];
+
+  const discoveredWorktrees = baseActiveDiscovery.isBare ? [] : (baseActiveDiscovery.worktrees ?? []);
+  const conversationWorktreePath = baseActiveDiscovery.isBare
+    ? null
+    : (baseActiveDiscovery.conversationWorktreePath ?? baseActiveDiscovery.worktreePath);
+
+  let effectiveWorktreePath = baseActiveDiscovery.worktreePath;
+  let effectiveGitDir = baseActiveDiscovery.gitDir;
+  let effectiveIsMainWorktree = false;
+
+  if (!baseActiveDiscovery.isBare) {
+    const requestedKey = selectedWorktreePath ? toPathKey(selectedWorktreePath) : null;
+    const matchedSelected = requestedKey
+      ? discoveredWorktrees.find((wt) => !wt.prunable && wt.pathKey === requestedKey)
+      : null;
+    if (matchedSelected) {
+      effectiveWorktreePath = matchedSelected.path;
+      effectiveGitDir = matchedSelected.gitDir ?? baseActiveDiscovery.gitDir;
+      effectiveIsMainWorktree = Boolean(matchedSelected.isMain);
+    } else {
+      const defaultKey = baseActiveDiscovery.worktreePath ? toPathKey(baseActiveDiscovery.worktreePath) : null;
+      const defaultEntry = defaultKey
+        ? discoveredWorktrees.find((wt) => wt.pathKey === defaultKey)
+        : null;
+      effectiveIsMainWorktree = Boolean(defaultEntry?.isMain);
+    }
+  }
+
+  const activeDiscovery = baseActiveDiscovery.isBare
+    ? baseActiveDiscovery
+    : {
+      ...baseActiveDiscovery,
+      worktreePath: effectiveWorktreePath,
+      gitDir: effectiveGitDir,
+      conversationWorktreePath,
+    };
+
   onActiveRepoDiscovered?.(activeDiscovery, discovered);
 
-  const repoCwd = activeDiscovery.isBare ? activeDiscovery.gitCommonDir : activeDiscovery.worktreePath;
+  const repoCwd = activeDiscovery.isBare ? activeDiscovery.gitCommonDir : effectiveWorktreePath;
+  const lastFetchedAt = lookupLastFetchedAt(lastFetchedAtByRepo, activeDiscovery.gitCommonDir, activeDiscovery.id);
 
   let branchMeta;
   let changes;
   let remotes;
   let graph;
+  let detectedOp = null;
+  let autoStashFound = false;
+  let branchCounts = { local: 0, remote: 0 };
 
   // scope === 'all' 不依赖 upstream，可直接与 status / remote 放入同一 Promise.all 并行执行，减少串行进程启动开销
   const runAllGraph = () => queryCommitGraph(repoCwd, {
@@ -860,14 +1628,16 @@ export async function discoverAndBuildSnapshotBase(params = {}) {
   });
 
   if (activeDiscovery.isBare) {
-    const [bareHead, repoRemotes, allGraph] = await Promise.all([
+    const [bareHead, repoRemotes, allGraph, counts] = await Promise.all([
       queryBareHeadMetadata(repoCwd, runReadFn, timeoutMs),
       queryRemotes(repoCwd, { timeoutMs, runGitRead: runReadFn }),
       scope === 'all' ? runAllGraph() : Promise.resolve(null),
+      queryBranchCounts(repoCwd, { timeoutMs, runGitRead: runReadFn }),
     ]);
     branchMeta = bareHead;
     remotes = repoRemotes;
     graph = allGraph;
+    branchCounts = counts;
     changes = {
       conflicted: [],
       staged: [],
@@ -875,23 +1645,36 @@ export async function discoverAndBuildSnapshotBase(params = {}) {
       truncated: false,
     };
   } else {
-    const [statusResult, repoRemotes, allGraph] = await Promise.all([
-      queryWorktreeStatus(activeDiscovery.worktreePath, {
+    const [statusResult, repoRemotes, allGraph, op, stashPresent, counts] = await Promise.all([
+      queryWorktreeStatus(effectiveWorktreePath, {
         maxEntries: maxStatusEntries,
         timeoutMs,
         runGitRead: runReadFn,
       }),
       queryRemotes(repoCwd, { timeoutMs, runGitRead: runReadFn }),
       scope === 'all' ? runAllGraph() : Promise.resolve(null),
+      detectInProgressOp(effectiveGitDir),
+      hasAutoStashEntry(effectiveWorktreePath, { timeoutMs, runGitRead: runReadFn }),
+      queryBranchCounts(repoCwd, { timeoutMs, runGitRead: runReadFn }),
     ]);
     branchMeta = statusResult.branchInfo;
     changes = statusResult.changes;
     remotes = repoRemotes;
     graph = allGraph;
+    detectedOp = op;
+    autoStashFound = stashPresent;
+    branchCounts = counts;
   }
 
+  const effectiveWtKey = effectiveWorktreePath ? toPathKey(effectiveWorktreePath) : null;
+  const hasStashPopFlag = Boolean(stashPopWorktreeKeys && effectiveWtKey && stashPopWorktreeKeys.has(effectiveWtKey));
+  const inProgressOp = activeDiscovery.isBare
+    ? null
+    : (detectedOp ?? (hasStashPopFlag ? { type: 'stash-pop', targetSha: null } : null));
+  const hasAutoStash = activeDiscovery.isBare ? false : Boolean(autoStashFound || hasStashPopFlag);
+
   const differsFromUpstream = Boolean(branchMeta.upstream) && (branchMeta.ahead > 0 || branchMeta.behind > 0);
-  const [resolvedGraph, mergeBase] = await Promise.all([
+  const [resolvedGraph, mergeBase, baseInfo] = await Promise.all([
     graph ?? queryCommitGraph(repoCwd, {
       scope,
       limit,
@@ -901,7 +1684,27 @@ export async function discoverAndBuildSnapshotBase(params = {}) {
       runGitRead: runReadFn,
     }),
     differsFromUpstream ? queryMergeBase(repoCwd, branchMeta.upstream, { timeoutMs, runGitRead: runReadFn }) : null,
+    activeDiscovery.isBare
+      ? Promise.resolve({ baseBranch: null, baseRef: null })
+      : detectBaseBranch(repoCwd, discoveredWorktrees, { remotes, timeoutMs, runGitRead: runReadFn }),
   ]);
+
+  let worktrees = [];
+  if (!activeDiscovery.isBare) {
+    const preloadedByKey = effectiveWtKey
+      ? new Map([[effectiveWtKey, { statusResult: { branchInfo: branchMeta, changes }, detectedOp }]])
+      : null;
+    worktrees = await queryWorktreesOverview(repoCwd, discoveredWorktrees, {
+      baseBranch: baseInfo.baseBranch,
+      baseRef: baseInfo.baseRef,
+      conversationWorktreePath,
+      selectedWorktreePath: effectiveWorktreePath,
+      stashPopWorktreeKeys,
+      timeoutMs,
+      runGitRead: runReadFn,
+      preloadedByKey,
+    });
+  }
 
   const activeRepo = withHeadInfo({
     id: activeDiscovery.id,
@@ -911,14 +1714,23 @@ export async function discoverAndBuildSnapshotBase(params = {}) {
     worktreePath: activeDiscovery.worktreePath,
     isBare: activeDiscovery.isBare,
     remotes,
+    baseBranch: baseInfo.baseBranch,
+    baseRef: baseInfo.baseRef,
+    isMainWorktree: effectiveIsMainWorktree,
+    conversationWorktreePath,
+    inProgressOp,
+    hasAutoStash,
+    lastFetchedAt,
+    branchCounts,
   }, branchMeta);
 
-  const repositories = discovered.map((repo) => toRepositorySummary(repo === activeDiscovery ? activeRepo : repo));
+  const repositories = discovered.map((repo) => toRepositorySummary(repo.id === baseActiveDiscovery.id ? activeRepo : repo));
 
   return {
     workspaceKey: buildWorkspaceKey(activeRepo),
     repositories,
     activeRepo,
+    worktrees,
     changes,
     graph: { ...resolvedGraph, mergeBase },
   };

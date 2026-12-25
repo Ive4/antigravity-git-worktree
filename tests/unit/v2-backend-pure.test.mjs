@@ -18,6 +18,11 @@ import {
   createPreferencesStore,
   validatePreferencesPatch,
 } from '../../sidecars/panel/backend/preferences.mjs';
+import {
+  AUTO_STASH_MESSAGE,
+  classifyWorktreeStatus,
+  parseRemoteBranchName,
+} from '../../sidecars/panel/backend/git-queries.mjs';
 
 test('V2 新增 4 个错误码均映射为 HTTP 409', () => {
   const newCodes = [
@@ -193,4 +198,106 @@ test('V2 preferences 常量、白名单校验、非法值拒绝与旧文件默�
     autoStashOnUpdate: false,
     autoFetchIntervalSec: 60,
   });
+});
+
+test('AUTO_STASH_MESSAGE 常量与规格一致', () => {
+  assert.equal(AUTO_STASH_MESSAGE, 'antigravity-update-autostash');
+});
+
+test('classifyWorktreeStatus 严格遵守 8 级优先级与安全清理守卫', () => {
+  const base = {
+    prunable: false,
+    conflictedCount: 0,
+    inProgressOp: null,
+    isMain: false,
+    isConversation: false,
+    isLocked: false,
+    dirtyCount: 0,
+    baseBranch: 'main',
+    unmergedCommits: 0,
+    isMergedIntoBase: true,
+    upstream: null,
+    ahead: 0,
+  };
+
+  // 1. prunable 优先级最高
+  assert.deepEqual(
+    classifyWorktreeStatus({
+      ...base,
+      prunable: true,
+      conflictedCount: 2,
+      inProgressOp: { type: 'merge' },
+      isMain: true,
+      dirtyCount: 3,
+      unmergedCommits: 4,
+      ahead: 5,
+    }),
+    { status: 'prunable', canRemove: false },
+  );
+
+  // 2. conflicted（conflictedCount > 0 或 inProgressOp !== null）优于 main
+  assert.deepEqual(
+    classifyWorktreeStatus({ ...base, conflictedCount: 1, isMain: true, dirtyCount: 2 }),
+    { status: 'conflicted', canRemove: false },
+  );
+  assert.deepEqual(
+    classifyWorktreeStatus({ ...base, inProgressOp: { type: 'rebase' }, isMain: true }),
+    { status: 'conflicted', canRemove: false },
+  );
+
+  // 3. main 优于 active_dirty / unmerged / unpushed
+  assert.deepEqual(
+    classifyWorktreeStatus({ ...base, isMain: true, dirtyCount: 5, unmergedCommits: 2, upstream: 'origin/main', ahead: 3 }),
+    { status: 'main', canRemove: false },
+  );
+
+  // 4. active_dirty 优于 unmerged / unpushed，即使同时是 conversation / locked
+  assert.deepEqual(
+    classifyWorktreeStatus({ ...base, isConversation: true, isLocked: true, dirtyCount: 2, unmergedCommits: 3, upstream: 'origin/feat', ahead: 1 }),
+    { status: 'active_dirty', canRemove: false },
+  );
+
+  // 5. unmerged 优于 unpushed
+  assert.deepEqual(
+    classifyWorktreeStatus({ ...base, unmergedCommits: 2, isMergedIntoBase: false, upstream: 'origin/feat', ahead: 4 }),
+    { status: 'unmerged', canRemove: false },
+  );
+
+  // 6. unpushed 仅在 upstream !== null && ahead > 0 命中
+  assert.deepEqual(
+    classifyWorktreeStatus({ ...base, upstream: 'origin/feat', ahead: 2 }),
+    { status: 'unpushed', canRemove: false },
+  );
+
+  // 7. safe_to_clean 全条件满足
+  assert.deepEqual(classifyWorktreeStatus(base), { status: 'safe_to_clean', canRemove: true });
+
+  // 守卫：isConversation / isLocked / baseBranch === null / ahead > 0 / isMergedIntoBase !== true 均不得返回 safe_to_clean
+  assert.deepEqual(classifyWorktreeStatus({ ...base, isConversation: true }), { status: 'clean_active', canRemove: false });
+  assert.deepEqual(classifyWorktreeStatus({ ...base, isLocked: true }), { status: 'clean_active', canRemove: false });
+  assert.deepEqual(classifyWorktreeStatus({ ...base, baseBranch: null }), { status: 'clean_active', canRemove: false });
+  assert.deepEqual(classifyWorktreeStatus({ ...base, upstream: null, ahead: 1 }), { status: 'clean_active', canRemove: false });
+  assert.deepEqual(classifyWorktreeStatus({ ...base, isMergedIntoBase: false }), { status: 'clean_active', canRemove: false });
+  assert.deepEqual(classifyWorktreeStatus({ ...base, isMergedIntoBase: null }), { status: 'clean_active', canRemove: false });
+});
+
+test('parseRemoteBranchName 按最长远端前缀精确剥离并兼容含斜杠分支与非 origin 远端', () => {
+  assert.deepEqual(parseRemoteBranchName('origin/V1', ['origin']), { remote: 'origin', shortName: 'V1' });
+  assert.deepEqual(
+    parseRemoteBranchName('origin/feature/v1-auth', ['origin', 'upstream']),
+    { remote: 'origin', shortName: 'feature/v1-auth' },
+  );
+  assert.deepEqual(
+    parseRemoteBranchName('upstream/release/2.0', ['origin', 'upstream']),
+    { remote: 'upstream', shortName: 'release/2.0' },
+  );
+  assert.deepEqual(
+    parseRemoteBranchName('team/fork/feature/login', ['team', 'team/fork']),
+    { remote: 'team/fork', shortName: 'feature/login' },
+  );
+  // remotes 未传时按首个斜杠回退
+  assert.deepEqual(
+    parseRemoteBranchName('origin/feature/nested/branch', []),
+    { remote: 'origin', shortName: 'feature/nested/branch' },
+  );
 });
