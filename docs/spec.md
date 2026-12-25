@@ -1,4 +1,6 @@
-# Antigravity 2.0 Git 源代码管理与提交图表 Sidecar 架构规格（V1）
+# Antigravity 2.0 Git 源代码管理与提交图表 Sidecar 架构规格（V1 基线）
+
+> **V2 演进说明**：本文档记录 V1 基线架构与安全/运行时契约；当前主工作台已升级为 **V2 A + C 紧凑融合 Git & Worktree 工作台**，完整的新增交互、API 契约（含多 Worktree 态势条、分支管理、`Merge` / `Cherry-pick`、`Update` 更新引擎与定时后台 `fetch`、冲突横幅与 `agentapi` AI 解冲突、1.5px 线性图标与 `26px` 视觉节奏重构）以及延后至 TODO 路线图的 **Git Flow** 计划请以 [V2 设计规格](./superpowers/specs/2026-12-25-git-workbench-v2-design.md) 为单一事实来源。
 
 本文档定义 `antigravity-git-worktree` 插件 V1 的系统架构、接口契约、Git CLI 执行规范、前端双区交互、跨平台安装与验证标准。所有领域概念以 [GLOSSARY.md](../GLOSSARY.md) 为准，顶层约束遵守 [ADR-0001](./adr/0001-pure-official-sidecar-and-scope-focus.md) 与 [ADR-0002](./adr/0002-zero-build-esm-and-svg-graph.md)。
 

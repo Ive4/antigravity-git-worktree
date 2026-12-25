@@ -98,30 +98,42 @@ When running multiple Antigravity conversations across separate Git Worktrees of
 - **Live filesystem sync:** Watches `.git` metadata and working tree files via `fs.watch`. Any Git command executed in a terminal updates the panel automatically.
 - **Persistent Repositories view:** Lists every Repository in the current Workspace with its active branch, plus live sync counters (for example `0↓ 2↑`) on the active row. Click any row to switch repositories; click the sync indicator to sync or publish without touching uncommitted files.
 
-## What You Get
+## What You Get (V2 Compact Workbench)
 
-### Changes (Top Pane)
+Designed for the `320px–560px` Auxiliary Pane, V2 adopts the **A + C compact hybrid layout**: a two-row compact header + on-demand conflict banner + smart collapsible Worktree dock + focused three-tab workspace (`Changes / Graph / Branches`).
 
-- **Smart primary action button:** Commits staged changes immediately (`Ctrl/Cmd + Enter`), confirms stage-all-and-commit when only unstaged changes exist, and switches to **Publish Branch** or **Sync Changes (`N↓ M↑`)** when the working tree is clean. Sync runs `git pull --ff-only` first and pushes only if commits remain ahead; diverged histories abort safely without mutating the repository.
-- **Group staging & safety guards:** Stage or unstage individual files or entire groups. Discarding tracked changes and permanently deleting untracked files both require explicit confirmation.
-- **Scales cleanly in large repos:** The commit input stays pinned while only the file list scrolls. Groups beyond `500` rows switch to virtualized rendering; working tree status caps at `5,000` entries and throttles watcher-driven refreshes to at least `15s` intervals.
-- **VS Code-style progress feedback:** Displays an indeterminate progress bar along the pane header edge while Git commands run; silent on success, explicit error notification on failure.
+### Compact Header & Update Engine (IDEA / GitToolBox Style)
 
-### Commit Graph (Bottom Pane)
+- **Repository & Worktree role indicator:** Static display for single-repo workspaces, dropdown switcher for multi-repo; shows the active `Worktree` role (`Main` / `Chat` / `Viewing`), plus a one-click **`↩ Back to chat`** pill when inspecting another Worktree.
+- **GitToolBox sync indicators & periodic background Fetch:** Runs silent `git fetch --all --prune` every `3 min` by default (configurable in `⚙` settings: `1 / 3 / 5 / 10 min / Off`), surfacing live `↓N` (behind, click to update) and `↑M` (ahead, click to push) pills.
+- **Split `Update ▾` button:** Supports **`Merge`**, **`Rebase`**, and **`Fast-forward only (ff-only)`** with a persisted **`Auto-Stash`** toggle; offers a quick Publish chip and explicit disabled reasons when no upstream is set or `HEAD` is detached.
 
-- **VS Code swimlane algorithm:** Ported from VS Code's `scmHistory.ts`, matching its lane geometry, colors, and ref badge grouping. Switch between **Auto** (current branch and upstream) and **All** (every branch and tag).
-- **Incoming & Outgoing rows:** Displays virtual **Outgoing Changes** above `HEAD` when ahead of upstream and **Incoming Changes** above the merge base when behind; click either row to expand files changed relative to the merge base.
-- **Compact toolbar:** Jump to current commit, Fetch (`git fetch --all --prune`), Pull (`git pull --ff-only`), Push, Refresh, and `⋯` menu (commit search, collapse all expanded commits, English / Chinese UI toggle).
-- **Inline files & Markdown commit card:** Click any commit row to expand its modified files inline. Click the info button at the row end to open a minimal-occlusion details card with author, co-authors, relative and absolute timestamp, Markdown-rendered body, insertion/deletion counts, refs, and one-click full SHA copy.
+### Smart Worktree Dock (A + C Hybrid)
 
-### Adaptive Themes & Native File Opening
+- **Auto-hides for single-Worktree repos (`0px`):** In multi-Worktree repos, summarizes `unmerged`, `cleanable`, and `prunable` counts and collapses into a `28px` single-line bar with persisted preference.
+- **8-tier lifecycle status & safe cleanup:** Distinguishes prunable, conflicted, main, active dirty (still surfacing extra `+N unmerged` and `↗ Merge`), unmerged, unpushed, safe-to-clean, and clean. Click rows to inspect; `✕ Clean` is offered only for clean, merged, non-main, non-conversation, unlocked Worktrees (with safe `git branch -d` checked by default); stale entries expose header **`Prune`**.
+- **Graceful stale fallback:** Refreshing after an inspected Worktree is removed externally automatically falls back to the conversation Worktree with a toast notice.
+
+### Three-Tab Focused Workspace
+
+- **Changes:** Eliminates duplicate headings; pinned commit message box (`Ctrl/Cmd + Enter`) with smart primary action (Commit / confirm Stage All & Commit / Publish Branch / Sync Changes); pinned `Merge Conflicts` group with per-file **`Mark Resolved`** (`git add`); `26px` row height, `MM` dual-state protection, safe discard & danger untracked delete modals, virtual scrolling above `500` rows, and `5,000`-entry truncation guard.
+- **Graph:** Swimlane layout ported from VS Code's `scmHistory.ts`, updated to **`26px` row height**; **Auto / All** scope toggle, Incoming/Outgoing Changes virtual rows, inline expanded file lists, minimal-occlusion Markdown commit card (author, co-authors, diff stats, copy full SHA), and **`Cherry-pick` actions on both row hover and the commit detail card**.
+- **Branches:** Instant local search, **`+ New Branch`** modal, collapsible `Local Branches` / `Remote Branches` groups, and `wt:` occupancy badges; supports local switching, checking out remote branches (preserving full slashed names like `origin/feature/v1-auth` → `feature/v1-auth`), `Merge`, and safe delete (`-d`) with secondary confirmation for force delete (`-D`).
+
+### Conflict Loop & AI Resolution
+
+- Automatically surfaces the top conflict banner for `merge`, `cherry-pick`, `rebase`, and `stash-pop` conflicts or lingering `antigravity-update-autostash` notices.
+- Provides **`✦ AI Resolve`** (sends structured conflict context via the official `agentapi send-message` CLI when available, falling back cleanly to clipboard copy with a toast in Standalone or unavailable environments), unlocks **`Continue`** once conflicts reach zero, and supports **`Abort`** with confirmation.
+
+### Visual System & Native File Opening
 
 <p align="center">
-  <img src="./docs/images/themes.png" width="100%" alt="Light theme (left) and dark theme (right) side by side, showing adaptive semantic colors, vscode-icons file icons, and an inline-expanded commit with two modified files." />
+  <img src="./docs/images/themes.png" width="100%" alt="Light theme (left) and dark theme (right) side by side" />
 </p>
 
-- **Automatic host theme sync:** Reads host-injected CSS variables with 1×1 Canvas luminance detection to follow light, dark, and high-contrast themes. Status colors (success, warning, error) are contrast-corrected to at least `4.5:1` against the active background.
-- **Native host file view:** Clicking any file in Changes or an expanded commit invokes Antigravity's native `fileView` in the Auxiliary Pane. File and folder icons come from `vscode-icons`.
+- **Unified `1.5px` linear icons & typography:** Replaced retired bitmap/icon-font assets with inline `1.5px` rounded linear SVG icons and **12 muted linear file-category icons** (zero `<img src>` theme flicker); updated bilingual UI/mono font stacks, `tabular-nums`, `6px–8px` radii, and `color-mix` translucent status pills.
+- **Automatic host theme sync:** Reads host-injected CSS variables with 1×1 Canvas luminance detection and adjusts semantic status colors to at least `4.5:1` contrast against the active background.
+- **Native host file view:** Clicking any file in Changes or an expanded commit invokes Antigravity's native `fileView` in the Auxiliary Pane.
 
 ## Standalone Preview & Configuration
 
@@ -135,7 +147,7 @@ node sidecars/panel/main.mjs /path/to/repo-a /path/to/repo-b
 
 | URL Parameter                | Description                                                                                  |
 | ---------------------------- | -------------------------------------------------------------------------------------------- |
-| `fixture=mock`               | Load built-in in-memory mock repositories (`antigravity-git-worktree` and `docs-portal`)     |
+| `fixture=mock`               | Load built-in in-memory mock data (multi-Worktree `main` / `feat/auth` / `fix/gap`, branches & conflict demo) |
 | `theme=dark` / `theme=light` | Override dark or light theme in Standalone mode                                              |
 | `sdk=1`                      | Inject a mock `window.sidecar` bridge to test `theme-change` and `workspace-change` messages |
 
@@ -148,21 +160,26 @@ node sidecars/panel/main.mjs /path/to/repo-a /path/to/repo-b
 
 ## Intentional Non-Goals
 
-To keep the narrow Auxiliary Pane focused and predictable, V1 passively follows the active Worktree and deliberately excludes the following (see [docs/spec.md](./docs/spec.md#13-明确不在-v1-范围), Chinese):
+To keep the narrow Auxiliary Pane safe, lightweight, and predictable, the following boundaries remain enforced (see [ADR 0001](./docs/adr/0001-pure-official-sidecar-and-scope-focus.md) and the [V2 Design Spec](./docs/superpowers/specs/2026-12-25-git-workbench-v2-design.md), Chinese):
 
-- **Worktree and branch switching:** Creating, locking, removing Worktrees, or checking out branches. Antigravity owns conversation and Worktree switching; use the terminal or IDE when changing branches.
+- **CDP or renderer injection:** Never attaches to `DevToolsActivePort`, patches the host UI, or injects custom panels into Antigravity's built-in Overview panel.
 - **Built-in Diff viewer:** File inspection delegates directly to the host's native `fileView`.
-- **Advanced Git history rewriting:** Line/hunk staging, Stash, Rebase, `--amend`, and Force Push. Use the Git CLI for destructive or multi-step history operations.
-- **CDP or renderer injection:** Never attaches to `DevToolsActivePort` or patches the host UI (see [ADR 0001](./docs/adr/0001-pure-official-sidecar-and-scope-focus.md)).
+- **High-risk history rewriting & forced removal:** No force push (`--force` / `--force-with-lease`), no `--force` Worktree removal, no interactive rebase, and no line/hunk staging.
+- **Creating Worktrees inside the panel:** Creating new Worktrees remains owned by Antigravity conversations.
+
+## Roadmap / TODO
+
+- **Git Flow (high-priority TODO):** Zero-dependency pure `git` implementation reading/writing `gitflow.*` config keys for initialization and `feature / release / hotfix` start/finish flows.
+- **Optional enhancements:** In-panel Worktree creation, bulk branch cleanup, Stash queue viewer/manager, and merge-commit Cherry-pick (`-m`).
 
 ## Project Status & Development
 
-**Status:** `v0.1.0` — actively maintained. The V1 specification (repositories list, working tree changes, inline SVG commit graph, dual-mode HTTP server, and cross-platform installer) is complete and covered by unit, integration, and headless browser E2E tests.
+**Status:** `v0.1.0` — The V2 Git & Worktree compact workbench is implemented and covered by unit, real multi-Worktree integration, and headless browser E2E tests.
 
 <details>
 <summary>Run tests (zero npm install required)</summary>
 
-All test suites use Node.js built-in `node:test`. Headless browser E2E tests require Node.js `>= 22` (native `WebSocket` and `fetch`) plus a local Microsoft Edge or Google Chrome installation.
+All test suites use Node.js built-in `node:test`. Headless browser E2E tests require Node.js `>= 22` (native `WebSocket` and `fetch`) plus a local Google Chrome or Microsoft Edge installation.
 
 ```bash
 # Full suite: unit, backend integration, and headless browser E2E
@@ -171,28 +188,15 @@ node --test tests/unit/*.test.mjs tests/integration/*.test.mjs tests/browser/*.t
 # Run by layer
 node --test tests/unit/*.test.mjs
 node --test tests/integration/*.test.mjs
-node --test tests/browser/m5-e2e-browser.test.mjs
+node --test tests/browser/v2-workbench-e2e.test.mjs tests/browser/m5-e2e-browser.test.mjs
 ```
 
 </details>
 
-<details>
-<summary>Regenerate upstream icon assets</summary>
-
-`codicons.js`, `file-icon-map.js`, and SVGs under `sidecars/panel/public/file-icons/` are generated from pinned upstream commits. Do not edit them by hand; update the commit SHA at the top of each generator script and re-run:
-
-```bash
-# Requires Node.js 22.18+, git, tar, and GitHub access
-node scripts/gen-codicons.mjs
-node scripts/gen-file-icons.mjs
-```
-
-</details>
-
-**Documentation:** [Architecture Spec (V1)](./docs/spec.md) · [Domain Glossary](./GLOSSARY.md) · [ADRs](./docs/adr/) · [Agent Conventions](./AGENTS.md)
+**Documentation:** [V2 Design Spec](./docs/superpowers/specs/2026-12-25-git-workbench-v2-design.md) · [Architecture Spec (V1 baseline)](./docs/spec.md) · [Domain Glossary](./GLOSSARY.md) · [ADRs](./docs/adr/) · [Agent Conventions](./AGENTS.md)
 
 ## License & Third-Party Notices
 
 Released under the [MIT License](./LICENSE).
 
-The swimlane layout algorithm is ported from Visual Studio Code, and icons are sourced from VS Code Codicons and vscode-icons. Full license texts and attributions are in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
+The swimlane layout algorithm is ported from Visual Studio Code. Full license texts and attributions are in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).

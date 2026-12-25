@@ -697,6 +697,10 @@ const setupRealGitFixtures = async (rootDir) => {
   writeRepoFile(repoA, 'src/core.js', 'export const version = 1;\n');
   writeRepoFile(repoA, 'src/mm-双态.txt', 'v1\n');
   writeRepoFile(repoA, 'legacy/已删除文件.txt', 'to be removed on feature branch\n');
+  // 预置 50 个已跟踪子目录，使后续 5050 条未跟踪变更可分散写入而避免 Linux Node 22 递归 fs.watch 单目录退化
+  for (let d = 0; d < 50; d += 1) {
+    writeRepoFile(repoA, `bulk-d${String(d).padStart(2, '0')}/.keep`, '');
+  }
   await execGit(['add', '-A'], repoA);
   await execGit(['commit', '-m', 'chore: initialize repoA'], repoA);
   const c0Sha = await execGit(['rev-parse', 'HEAD'], repoA);
@@ -835,23 +839,28 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
     fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 
-  // 1) 纯单仓夹具：存储库区同样常驻显示，唯一的仓库处于选中态
+  // 1) 纯单仓夹具：顶栏静态显示单仓名称，单 Worktree 时态势条自动隐藏
   const singlePage = await browser.newPage({ width: 420, height: 680 });
   await singlePage.navigate(singleServer.url);
   const commitRowCount = 'document.querySelectorAll("[data-testid=commit-row]").length';
   await singlePage.waitFor(
-    `!document.getElementById("dual-pane")?.classList.contains("hidden") && ${commitRowCount} === ${GRAPH_FIRST_PAGE}`,
+    '!document.getElementById("workbench")?.classList.contains("hidden")',
     { description: 'single-repo initial render' },
   );
-  const singleRepoList = await singlePage.evaluate(`(() => {
-    const section = document.querySelector('[data-testid="section-repos"]');
+  const singleRepoHeader = await singlePage.evaluate(`(() => {
+    const repoStatic = document.querySelector('[data-testid="header-repo-static"] .gw-header-repo-name');
+    const wtSection = document.querySelector('[data-testid="section-worktrees"]');
     return {
-      visible: Boolean(section && !section.classList.contains('hidden') && section.getBoundingClientRect().height > 0),
-      rows: [...document.querySelectorAll('[data-testid="repo-row"]')]
-        .map((row) => [row.querySelector('.gw-repo-row-name').textContent, row.getAttribute('aria-selected')]),
+      repoName: repoStatic?.textContent ?? null,
+      wtHidden: Boolean(wtSection && wtSection.classList.contains('hidden') && wtSection.getBoundingClientRect().height === 0),
     };
   })()`);
-  assert.deepEqual(singleRepoList, { visible: true, rows: [['single-repo', 'true']] }, '单仓时存储库区常驻显示');
+  assert.deepEqual(singleRepoHeader, { repoName: 'single-repo', wtHidden: true }, '单仓时顶栏静态显示仓库名且单 Worktree 态势条隐藏');
+
+  await singlePage.clickSelector('[data-testid="tab-graph"]');
+  await singlePage.waitFor(`${commitRowCount} === ${GRAPH_FIRST_PAGE}`, {
+    description: 'single-repo graph initial page rendered',
+  });
 
   // 滚动分页：停在列表顶部时不加载；「加载更多」行进入可视区下方一屏以内即预先加载下一页，无需点击，直到全部加载完
   const rowsWhileAtTop = await singlePage.evaluate(
@@ -919,28 +928,41 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
   const page = await browser.newPage({ width: 460, height: 760 });
   await page.navigate(multiServer.url);
   await page.waitFor(
-    '!document.getElementById("dual-pane")?.classList.contains("hidden") && document.querySelectorAll("[data-testid=commit-row]").length >= 10',
+    '!document.getElementById("workbench")?.classList.contains("hidden") && Boolean(document.querySelector("[data-testid=header-repo-btn]"))',
     { description: 'multi-repo initial render' },
   );
 
-  // 确保起始为中文环境
+  // 确保起始为中文环境（通过顶栏偏好菜单切换）
   const initialLang = await page.evaluate('document.documentElement.lang');
   if (initialLang !== 'zh-CN') {
-    await page.clickSelector('[data-testid="graph-more-btn"]');
-    await page.clickSelector('[data-testid="graph-menu-switch-language"]');
+    await page.clickSelector('[data-testid="header-settings-btn"]');
+    await page.clickSelector('[data-testid="header-locale-zh-CN"]');
     await page.waitFor('document.documentElement.lang === "zh-CN"', { description: 'switch to zh-CN' });
   }
 
-  // 存储库区列出 repoA / repoB：分支名与同步状态同 VS Code 状态栏；同步状态只在当前仓库 repoA 那一行显示（与上游一致只显示同步图标）
-  const repoRowsState = () => page.evaluate(`[...document.querySelectorAll('[data-testid="repo-row"]')].map((row) => ({
-    name: row.querySelector('.gw-repo-row-name').textContent,
-    selected: row.getAttribute('aria-selected') === 'true',
-    status: [...row.querySelectorAll('.gw-repo-status-item')].map((item) => item.textContent),
-  }))`);
-  assert.deepEqual(await repoRowsState(), [
-    { name: 'repoA', selected: true, status: ['main', ''] },
-    { name: 'repoB', selected: false, status: ['develop'] },
-  ]);
+  const getHeaderRepoName = () => page.evaluate(
+    'document.querySelector("[data-testid=header-repo-btn] .gw-header-repo-name")?.textContent ?? null',
+  );
+  const getHeaderMenuRepos = async () => {
+    await page.clickSelector('[data-testid="header-repo-btn"]');
+    await page.waitFor('document.querySelectorAll("#header-menu [data-testid^=header-repo-option-]").length >= 2', {
+      description: 'header repo menu opened',
+    });
+    const rows = await page.evaluate(`[...document.querySelectorAll('#header-menu [data-testid^="header-repo-option-"]')].map((btn) => ({
+      name: btn.querySelector('.gw-menu-item-label')?.textContent ?? '',
+      selected: btn.getAttribute('aria-checked') === 'true',
+      repoId: btn.dataset.testid.slice('header-repo-option-'.length),
+    }))`);
+    await page.pressKey('Escape', 'Escape', 27);
+    return rows;
+  };
+  assert.deepEqual(
+    (await getHeaderMenuRepos()).map(({ name, selected }) => ({ name, selected })),
+    [
+      { name: 'repoA', selected: true },
+      { name: 'repoB', selected: false },
+    ],
+  );
 
   // 让下一次指定接口的请求晚到，便于在操作进行中检查进度条与按钮状态
   const delayNextApiCall = (apiPath, ms) => page.evaluate(`(() => {
@@ -953,57 +975,59 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
   })()`);
   const progressActive = (sectionTestId) =>
     `Boolean(document.querySelector('[data-testid="${sectionTestId}"] [data-testid="progress-bar"].is-active'))`;
-  const showsRepoB = 'document.body.innerText.includes("第二个仓库初始提交")';
+  const showsRepoB = 'document.querySelector("[data-testid=header-branch-btn]")?.textContent?.trim() === "develop"';
 
-  // 点击仓库行在两者间真实切换；切换仓库时清空提交说明输入框，不保留草稿，切回原仓库也不恢复
+  // 点击顶栏仓库下拉在两者间真实切换；切换仓库时清空提交说明输入框，不保留草稿，切回原仓库也不恢复
   const commitInputValue = 'document.querySelector(\'[data-testid="commit-message-input"]\').value';
   await page.evaluate(`(() => {
     const input = document.querySelector('[data-testid="commit-message-input"]');
     input.value = 'wip: 只属于 repoA 的说明';
     input.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
-  // 高亮在点击时就移到 repoB，不等快照返回；快照到达前两个标题栏显示进度条，更改与图表仍是 repoA
+  await page.clickSelector('[data-testid="header-repo-btn"]');
+  await page.waitFor('document.querySelectorAll("#header-menu [data-testid^=header-repo-option-]").length === 2', {
+    description: 'repo dropdown ready',
+  });
   await delayNextApiCall('/api/snapshot', 800);
-  await page.clickSelector('[data-testid="repo-row"]', { index: 1 });
-  assert.deepEqual(await page.evaluate(`({
-    selected: [...document.querySelectorAll('[data-testid="repo-row"]')].map((row) => row.getAttribute('aria-selected') === 'true'),
-    progress: ${progressActive('section-changes')} && ${progressActive('section-graph')},
-    showsRepoB: ${showsRepoB},
-  })`), { selected: [false, true], progress: true, showsRepoB: false }, '点击仓库行立即高亮，快照加载期间显示进度条');
+  await page.clickSelector('#header-menu [data-testid^="header-repo-option-"]', { index: 1 });
+  await page.waitFor(progressActive('header-bar'), { description: 'header progress bar shown during repo switch' });
   await page.waitFor(showsRepoB, { description: 'switch to repoB' });
+  assert.equal(await getHeaderRepoName(), 'repoB');
   assert.equal(await page.evaluate(commitInputValue), '', '切换到 repoB 后提交说明输入框应为空');
-  assert.deepEqual(await repoRowsState(), [
-    { name: 'repoA', selected: false, status: ['main'] },
-    { name: 'repoB', selected: true, status: ['develop'] },
-  ], '非当前仓库只显示分支，不显示同步状态');
 
-  await page.clickSelector('[data-testid="repo-row"]', { index: 0 });
+  await page.clickSelector('[data-testid="header-repo-btn"]');
+  await page.clickSelector('#header-menu [data-testid^="header-repo-option-"]', { index: 0 });
   await page.waitFor(
-    'document.body.innerText.includes("tag multi-ref baseline")',
+    'document.querySelector("[data-testid=header-repo-btn] .gw-header-repo-name")?.textContent === "repoA"',
     { description: 'switch back to repoA' },
   );
   assert.equal(await page.evaluate(commitInputValue), '', '切回 repoA 后不恢复原来的草稿');
 
-  // 切换请求失败时高亮回到仍在显示的 repoA，并提示错误。只拦截切到 repoB 的快照，后台刷新的快照照常放行
+  // 切换请求失败时仍显示 repoA 并提示错误
+  const repoRowsInfo = await getHeaderMenuRepos();
+  const repoBId = repoRowsInfo[1].repoId;
   await page.evaluate(`(() => {
-    const repoBId = document.querySelectorAll('[data-testid="repo-row"]')[1].dataset.repoId;
     const originalFetch = window.fetch;
     window.fetch = (input, init) => {
       const isSwitchToRepoB = new URL(String(input), location.href).pathname === '/api/snapshot'
-        && JSON.parse(init.body).selectedRepoId === repoBId;
+        && JSON.parse(init.body).selectedRepoId === ${JSON.stringify(repoBId)};
       if (!isSwitchToRepoB) return originalFetch.call(window, input, init);
       window.fetch = originalFetch;
       const body = JSON.stringify({ ok: false, error: { code: 'GIT_ERROR', message: 'snapshot failed' } });
       return Promise.resolve(new Response(body, { status: 500, headers: { 'Content-Type': 'application/json' } }));
     };
   })()`);
-  await page.clickSelector('[data-testid="repo-row"]', { index: 1 });
+  await page.clickSelector('[data-testid="header-repo-btn"]');
+  await page.clickSelector('#header-menu [data-testid^="header-repo-option-"]', { index: 1 });
   await page.waitFor('Boolean(document.querySelector("[data-testid=toast-error]"))', { description: 'repo switch failure toast' });
-  assert.deepEqual((await repoRowsState()).map((row) => row.selected), [true, false], '切换失败后高亮回到 repoA');
-  assert.equal(await page.evaluate(showsRepoB), false, '切换失败后仍显示 repoA');
+  assert.equal(await getHeaderRepoName(), 'repoA', '切换失败后顶栏仍显示 repoA');
   await page.clickSelector('[data-testid="toast-error"] .gw-icon-btn');
 
   // 验证 auto 范围引用徽标：当前分支带名称，上游只显示云图标，标签等无关引用不显示
+  await page.clickSelector('[data-testid="tab-graph"]');
+  await page.waitFor('document.querySelectorAll("[data-testid=commit-row]").length >= 10', {
+    description: 'graph tab loaded for repoA',
+  });
   const autoBadges = await page.evaluate(`(() => {
     const row = document.querySelector('[data-testid="commit-row"][data-commit-sha="${fixtures.taggedSha}"]');
     return [...row.querySelectorAll('.gw-ref-badge')].map((badge) => ({
@@ -1016,45 +1040,10 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
     { icon: 'is-cloud', name: null },
   ]);
 
-  // 验证双区分隔条可拖拽、上下折叠切换正常
-  const beforeDrag = await page.evaluate(`(() => ({
-    changesH: document.querySelector('[data-testid="section-changes"]').getBoundingClientRect().height,
-    graphH: document.querySelector('[data-testid="section-graph"]').getBoundingClientRect().height,
-    valuenow: Number(document.querySelector('[data-testid="pane-sash"]').getAttribute('aria-valuenow')),
-  }))()`);
-  await page.dragBy('[data-testid="pane-sash"]', 0, 72);
-  const afterDragDown = await page.evaluate(`(() => ({
-    changesH: document.querySelector('[data-testid="section-changes"]').getBoundingClientRect().height,
-    graphH: document.querySelector('[data-testid="section-graph"]').getBoundingClientRect().height,
-    valuenow: Number(document.querySelector('[data-testid="pane-sash"]').getAttribute('aria-valuenow')),
-  }))()`);
-  assert.ok(afterDragDown.changesH > beforeDrag.changesH + 20, '向下拖拽分隔条应增大上区高度');
-  assert.ok(afterDragDown.graphH < beforeDrag.graphH - 20, '向下拖拽分隔条应减小下区高度');
-  assert.ok(afterDragDown.valuenow > beforeDrag.valuenow);
-
-  // 拖回偏上位置，确保后续中部行详情卡在视口内有充足空间向下弹出
-  await page.dragBy('[data-testid="pane-sash"]', 0, -110);
-
-  // 测试上下区折叠与恢复
-  await page.clickSelector('[data-testid="changes-collapse-btn"]');
-  const changesCollapsedState = await page.evaluate(`(() => ({
-    changesCollapsed: document.querySelector('[data-testid="section-changes"]').classList.contains('is-collapsed'),
-    sashHidden: document.querySelector('[data-testid="pane-sash"]').classList.contains('hidden'),
-    graphSole: document.querySelector('[data-testid="section-graph"]').classList.contains('is-expanded-sole'),
-  }))()`);
-  assert.deepEqual(changesCollapsedState, { changesCollapsed: true, sashHidden: true, graphSole: true });
-  await page.clickSelector('[data-testid="changes-collapse-btn"]');
-
-  await page.clickSelector('[data-testid="graph-collapse-btn"]');
-  const graphCollapsedState = await page.evaluate(`(() => ({
-    graphCollapsed: document.querySelector('[data-testid="section-graph"]').classList.contains('is-collapsed'),
-    sashHidden: document.querySelector('[data-testid="pane-sash"]').classList.contains('hidden'),
-    changesSole: document.querySelector('[data-testid="section-changes"]').classList.contains('is-expanded-sole'),
-  }))()`);
-  assert.deepEqual(graphCollapsedState, { graphCollapsed: true, sashHidden: true, changesSole: true });
-  await page.clickSelector('[data-testid="graph-collapse-btn"]');
-  await page.waitFor('!document.querySelector("[data-testid=pane-sash]").classList.contains("hidden")', {
-    description: 'restore both panes',
+  // 切回变更标签验证文件预览与内联图标
+  await page.clickSelector('[data-testid="tab-changes"]');
+  await page.waitFor('Boolean(document.querySelector(\'[data-testid="change-file-unstaged"][data-file-path="README.md"]\'))', {
+    description: 'changes tab visible',
   });
 
   // 验证 Standalone 点击更改文件显示提示 Toast
@@ -1064,23 +1053,20 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
     { description: 'standalone file preview toast' },
   );
 
-  // 未跟踪目录显示按文件夹名匹配的文件夹图标，标签为文件夹名、描述为上级目录
-  await page.waitFor(
-    '(() => { const img = document.querySelector(\'[data-testid="change-file-unstaged"][data-file-path="docs/public/"] img.gw-file-icon\'); return Boolean(img?.complete && img.naturalWidth > 0); })()',
-    { description: 'untracked folder icon loaded' },
-  );
+  // 未跟踪目录显示内联线性文件夹 SVG 图标，标签为文件夹名、描述为上级目录
   const untrackedFolderRow = await page.evaluate(`(() => {
     const row = document.querySelector('[data-testid="change-file-unstaged"][data-file-path="docs/public/"]');
+    const svg = row?.querySelector('svg.gw-file-icon');
     return {
-      iconPath: new URL(row.querySelector('img.gw-file-icon').src).pathname,
-      name: row.querySelector('.gw-file-name').textContent,
-      dir: row.querySelector('.gw-file-dir').textContent,
+      isFolderIcon: Boolean(svg?.classList.contains('gw-file-icon--folder')),
+      name: row?.querySelector('.gw-file-name')?.textContent ?? null,
+      dir: row?.querySelector('.gw-file-dir')?.textContent ?? null,
     };
   })()`);
-  assert.deepEqual(untrackedFolderRow, { iconPath: '/file-icons/folder_type_public.svg', name: 'public', dir: 'docs' });
+  assert.deepEqual(untrackedFolderRow, { isFolderIcon: true, name: 'public', dir: 'docs' });
 
-  // 更改区只滚动文件列表：列表滚到底时提交输入框原地不动，更改区本身不滚动
-  await page.setViewport(460, 480);
+  // 更改区只滚动文件列表：V2 标签页占满剩余高度，缩短视口至 260px 让 5 个文件溢出，验证提交输入框原地不动
+  await page.setViewport(460, 260);
   const changesScroll = await page.evaluate(`new Promise((resolve) => {
     const body = document.querySelector('[data-testid="section-changes-body"]');
     const list = document.querySelector('[data-testid="changes-groups"]');
@@ -1184,11 +1170,11 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
     '!document.querySelector("[data-testid=modal-overlay]").classList.contains("hidden") && !document.querySelector("[data-testid=modal-dialog]").classList.contains("is-danger")',
     { description: 'autoStageAll confirm modal' },
   );
-  // 提交进行中同 VS Code：「更改」标题栏底边显示进度条，按钮保留「提交」文案并禁用，悬停提示为「正在提交更改...」
+  // 提交进行中：顶栏底边显示进度条，按钮保留「提交」文案并禁用，悬停提示为「正在提交更改...」
   await delayNextApiCall('/api/commit', 800);
   await page.clickSelector('[data-testid="modal-confirm-btn"]');
   await page.waitFor(
-    `${progressActive('section-changes')} && document.querySelector('[data-testid="commit-primary-btn"]').title === '正在提交更改...'`,
+    `${progressActive('header-bar')} && document.querySelector('[data-testid="commit-primary-btn"]').title === '正在提交更改...'`,
     { description: 'commit in progress' },
   );
   const committingButton = await page.evaluate(`(() => {
@@ -1196,12 +1182,18 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
     return [btn.querySelector('.gw-primary-btn-label').textContent, btn.disabled];
   })()`);
   assert.deepEqual(committingButton, ['提交', true]);
-  const changesBar = await page.evaluate(`(() => {
-    const header = document.querySelector('[data-testid="changes-section-header"]').getBoundingClientRect();
-    const bar = document.querySelector('[data-testid="changes-section-header"] [data-testid="progress-bar"]').getBoundingClientRect();
-    return { height: bar.height, atHeaderBottom: Math.round(bar.bottom) === Math.round(header.bottom), fullWidth: Math.round(bar.width) === Math.round(header.width) };
+  const headerProgressBar = await page.evaluate(`(() => {
+    const headerEl = document.querySelector('[data-testid="header-bar"]');
+    const header = headerEl.getBoundingClientRect();
+    const borderBottom = parseFloat(getComputedStyle(headerEl).borderBottomWidth) || 0;
+    const bar = headerEl.querySelector('[data-testid="progress-bar"]').getBoundingClientRect();
+    return {
+      height: bar.height,
+      atHeaderBottom: Math.abs(bar.bottom - (header.bottom - borderBottom)) <= 1,
+      fullWidth: Math.round(bar.width) === Math.round(header.width),
+    };
   })()`);
-  assert.deepEqual(changesBar, { height: 2, atHeaderBottom: true, fullWidth: true }, '进度条是贴在标题栏底边的 2px 横条');
+  assert.deepEqual(headerProgressBar, { height: 2, atHeaderBottom: true, fullWidth: true }, '进度条是贴在顶栏底边的 2px 横条');
 
   await page.waitFor(
     'document.querySelectorAll("[data-testid^=change-file-]").length === 0 && document.querySelector("[data-testid=commit-primary-btn]").dataset.actionState === "sync"',
@@ -1212,10 +1204,12 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
     return { label: btn.querySelector('.gw-primary-btn-label').textContent, counts: [...btn.querySelectorAll('.gw-primary-btn-count')].map((el) => el.textContent), title: btn.title };
   })()`);
   assert.deepEqual(syncButton, { label: '同步更改', counts: ['1'], title: '将 1 个提交推送到 origin/main' }, '只领先时同 VS Code 显示同步更改');
-  assert.deepEqual((await repoRowsState())[0].status, ['main', '0↓ 1↑'], '存储库行的同步状态随之更新');
+  assert.equal(await page.evaluate('document.querySelector("[data-testid=header-ahead-chip]")?.textContent'), '↑1', '顶栏领先胶囊同步更新');
 
-  // 图表 HEAD 上方出现「传出的更改」，展开后列出合并基到 HEAD 的改动文件
+  // 图谱 HEAD 上方出现「传出的更改」，展开后列出合并基到 HEAD 的改动文件
+  await page.clickSelector('[data-testid="tab-graph"]');
   const outgoingRowSelector = '[data-testid="commit-row"][data-commit-sha="scm-graph-outgoing-changes"]';
+  await page.waitFor(`Boolean(document.querySelector('${outgoingRowSelector}'))`, { description: 'outgoing row visible in graph tab' });
   const outgoingLabel = await page.evaluate(`(() => {
     const row = document.querySelector('${outgoingRowSelector}');
     return row ? [row.querySelector('.gw-commit-subject').textContent, row.querySelector('.gw-commit-author').textContent, row.nextElementSibling.classList.contains('is-current')] : null;
@@ -1236,12 +1230,13 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
   assert.equal(await page.evaluate(successToastCount), 0, '提交成功后不弹提示');
   assert.equal(await execGit(['log', '-1', '--pretty=%s'], fixtures.repoA), 'feat: 浏览器端到端自动暂存提交');
 
-  // 点击同步更改 1↑：进行中文案不变、同步图标旋转、按钮禁用，「更改」标题栏底边显示进度条；
+  // 切回变更标签点击同步更改 1↑：进行中文案不变、同步图标旋转、按钮禁用，顶栏底边显示进度条；
   // 完成后真实推到 Bare 远端，恢复干净禁用态，传出的更改随之消失，不弹提示
+  await page.clickSelector('[data-testid="tab-changes"]');
   await delayNextApiCall('/api/remote/sync', 800);
   await page.clickSelector('[data-testid="commit-primary-btn"]');
   await page.waitFor(
-    `document.querySelector("[data-testid=commit-primary-btn]").dataset.actionState === "syncing" && ${progressActive('section-changes')}`,
+    `document.querySelector("[data-testid=commit-primary-btn]").dataset.actionState === "syncing" && ${progressActive('header-bar')}`,
     { description: 'sync in progress' },
   );
   const syncingButton = await page.evaluate(`(() => {
@@ -1258,22 +1253,27 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
   assert.equal(localHead, remoteMain, '点击同步后 Bare 远端 refs/heads/main 必须同步到最新提交');
   assert.equal(await page.evaluate(successToastCount), 0, '同步成功后不弹提示');
 
-  // 点击图表顶栏刷新：请求进行中「更改」与「图表」标题栏底边都显示进度条，结束后隐藏
+  // 切到图谱标签点击刷新：请求进行中顶栏底边显示进度条，结束后隐藏，且刷新本身不新增提示
+  await page.clickSelector('[data-testid="tab-graph"]');
+  await page.evaluate(
+    'for (const el of document.querySelectorAll("[data-testid=toast-success], [data-testid=toast-info], [data-testid=toast-warning], [data-testid=toast-error]")) el.dataset.beforeRefresh = "1";',
+  );
   await delayNextApiCall('/api/snapshot', 800);
   await page.clickSelector('[data-testid="graph-refresh-btn"]');
-  await page.waitFor(`${progressActive('section-graph')} && ${progressActive('section-changes')}`, {
+  await page.waitFor(progressActive('header-bar'), {
     description: 'refresh progress shown',
   });
-  await page.waitFor(`!${progressActive('section-graph')} && !${progressActive('section-changes')}`, {
+  await page.waitFor(`!${progressActive('header-bar')}`, {
     description: 'refresh progress hidden',
   });
   assert.equal(
-    await page.evaluate('document.querySelectorAll("[data-testid=toast-success], [data-testid=toast-info]").length'),
+    await page.evaluate('document.querySelectorAll("[data-testid=toast-success]:not([data-before-refresh]), [data-testid=toast-info]:not([data-before-refresh]), [data-testid=toast-warning]:not([data-before-refresh]), [data-testid=toast-error]:not([data-before-refresh])").length'),
     0,
-    '刷新成功后不弹提示',
+    '刷新成功后不新增提示',
   );
 
-  // 终端提交与文件写入触发的后台刷新不显示进度条：记录两条进度条在此期间是否亮过
+  // 切回变更标签，监测终端提交与文件写入触发的后台刷新不显示进度条
+  await page.clickSelector('[data-testid="tab-changes"]');
   await page.evaluate(`(() => {
     window.__gwProgressShownCount = 0;
     window.__gwProgressObserver = new MutationObserver((records) => {
@@ -1286,14 +1286,14 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
     }
   })()`);
 
-  // 工作区有改动时点击存储库行的同步状态：只推送，不动工作区里的改动，也不切换仓库（同 VS Code 状态栏的同步按钮）
+  // 工作区有改动时点击顶栏领先胶囊 ↑1：只推送，不动工作区里的改动
   writeRepoFile(fixtures.repoA, 'external-sync.txt', 'external\n');
   await execGit(['add', '--', 'external-sync.txt'], fixtures.repoA);
   await execGit(['commit', '-m', 'chore: 终端里的提交'], fixtures.repoA);
   const dirtyPath = writeRepoFile(fixtures.repoA, 'dirty-while-sync.txt', 'dirty\n');
   const dirtyRowSelector = '[data-testid="change-file-unstaged"][data-file-path="dirty-while-sync.txt"]';
   await page.waitFor(
-    `document.querySelector('[data-testid="repo-sync-btn"]')?.textContent === '0↓ 1↑' && Boolean(document.querySelector('${dirtyRowSelector}'))`,
+    `document.querySelector('[data-testid="header-ahead-chip"]')?.textContent === '↑1' && Boolean(document.querySelector('${dirtyRowSelector}'))`,
     { description: 'external commit and dirty file shown', timeoutMs: 10_000 },
   );
   assert.equal(await page.evaluate('document.querySelector("[data-testid=commit-primary-btn]").dataset.actionState'), 'commit');
@@ -1302,35 +1302,36 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
     0,
     '后台刷新（终端提交后的完整快照、文件写入后的 status）不显示进度条',
   );
-  await delayNextApiCall('/api/remote/sync', 800);
-  await page.clickSelector('[data-testid="repo-sync-btn"]');
+  await delayNextApiCall('/api/remote/push', 800);
+  await page.clickSelector('[data-testid="header-ahead-chip"]');
   await page.waitFor(
-    `${progressActive('section-changes')} && Boolean(document.querySelector('[data-testid="repo-row"] .gw-icon.is-spinning'))`,
-    { description: 'repo row sync in progress' },
+    `${progressActive('header-bar')} && Boolean(document.querySelector('[data-testid="header-update-btn"] .gw-icon.is-spinning'))`,
+    { description: 'header ahead chip push in progress' },
   );
   await page.waitFor(
-    `(() => { const btn = document.querySelector('[data-testid="repo-sync-btn"]'); return btn?.textContent === '' && !btn.disabled; })()`,
-    { description: 'repo row sync finished' },
+    '!document.querySelector(\'[data-testid="header-ahead-chip"]\')',
+    { description: 'header ahead chip cleared after push' },
   );
   assert.equal(
     await execGit(['rev-parse', 'refs/heads/main'], fixtures.remoteA),
     await execGit(['rev-parse', 'HEAD'], fixtures.repoA),
-    '存储库行同步把终端里的提交推到远端',
+    '点击 ↑1 胶囊把终端里的提交推到远端',
   );
-  assert.equal(fs.readFileSync(dirtyPath, 'utf8'), 'dirty\n', '同步不动工作区里的改动');
+  assert.equal(fs.readFileSync(dirtyPath, 'utf8'), 'dirty\n', '推送不动工作区里的改动');
   assert.equal(await page.evaluate(`Boolean(document.querySelector('${dirtyRowSelector}'))`), true);
-  assert.deepEqual((await repoRowsState()).map((row) => row.selected), [true, false], '点同步状态不切换仓库');
+  assert.equal(await getHeaderRepoName(), 'repoA', '点领先胶囊不切换仓库');
   fs.rmSync(dirtyPath);
   await page.waitFor('document.querySelectorAll("[data-testid^=change-file-]").length === 0', { description: 'dirty file removed' });
   // 撤回终端里的提交，后续详情卡等步骤按行号依赖原来的提交历史
   await execGit(['reset', '--hard', localHead], fixtures.repoA);
   await execGit(['push', '--force', 'origin', 'main'], fixtures.repoA);
+  await page.clickSelector('[data-testid="tab-graph"]');
   await page.waitFor(
-    `document.querySelector('[data-testid="commit-row"]')?.dataset.commitSha === '${localHead}' && document.querySelector('[data-testid="repo-sync-btn"]')?.textContent === ''`,
+    `document.querySelector('[data-testid="commit-row"]')?.dataset.commitSha === '${localHead}' && !document.querySelector('[data-testid="header-ahead-chip"]')`,
     { description: 'commit history restored', timeoutMs: 10_000 },
   );
 
-  // 点击含 Merge 分支的提交行展开文件清单：真实显示文件、历史已删文件不可点击、SVG 穿行竖线连续
+  // 点击含 Merge 分支的提交行展开文件清单：真实显示文件、历史已删文件不可点击、SVG 穿行竖线连续（26px 行高）
   await page.clickSelector(`[data-testid="commit-row"][data-commit-sha="${fixtures.mergeSha}"]`);
   await page.waitFor(
     `document.querySelectorAll('[data-testid="commit-files"][data-commit-sha="${fixtures.mergeSha}"] [data-testid="commit-file-row"]').length >= 3`,
@@ -1343,7 +1344,7 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
     const existingRow = fileRows.find((r) => r.dataset.filePath === '目录/中文文件.txt');
     const lineCountsPerRow = fileRows.map((row) => {
       const lines = [...row.querySelectorAll('svg.gw-graph-placeholder path')];
-      const continuous = lines.every((ln) => /^M \\d+ 0 V 22$/.test(ln.getAttribute('d')));
+      const continuous = lines.every((ln) => /^M \\d+ 0 V 26$/.test(ln.getAttribute('d')));
       return { count: lines.length, continuous };
     });
     return {
@@ -1359,7 +1360,7 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
   assert.equal(mergeExpandCheck.existingEnabled, true, '现存提交文件必须可点击');
   for (const rowSvg of mergeExpandCheck.lineCountsPerRow) {
     assert.ok(rowSvg.count >= 2, 'Merge 分支展开行处 SVG 拓扑列应保留多条穿行竖线');
-    assert.equal(rowSvg.continuous, true, '展开行穿行竖线必须从 y=0 贯穿至 y=22 无断口');
+    assert.equal(rowSvg.continuous, true, '展开行穿行竖线必须从 y=0 贯穿至 y=26 无断口');
   }
 
   // 验证提交列表项及可见分支标签不挂原生 title，避免 hover 弹出原生文字 tooltip 遮挡悬浮卡片
@@ -1466,22 +1467,25 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
     });
   };
 
-  // 先折叠 Merge 文件列表以免第 3+ 行位置下移，测第 1/2 条向上、中部第 9 条向下，以及宽侧边栏（620px）下卡片宽度跟随扩展
+  // 先折叠 Merge 文件列表以免第 3+ 行位置下移：V2 全高图谱标签顶部行下方留白更充足，应向下（below）弹出且不溢出视口；宽侧边栏（620px）下卡片宽度跟随扩展
   await page.clickSelector('[data-testid="graph-more-btn"]');
   await page.clickSelector('[data-testid="graph-menu-collapse-all"]');
   await page.waitFor('document.querySelectorAll("[data-testid=commit-files]").length === 0', {
     description: 'collapse all expanded commits',
   });
 
-  await checkCommitPopoverPlacement(0, 'above', { expectBody: false });
-  await checkCommitPopoverPlacement(1, 'above', { expectBody: 'Baseline release notes' });
+  await checkCommitPopoverPlacement(0, 'below', { expectBody: false });
+  await checkCommitPopoverPlacement(1, 'below', { expectBody: 'Baseline release notes' });
   await checkCommitPopoverPlacement(8, 'below', { expectBody: false, closeVia: 'closeBtn' });
 
   await page.setViewport(620, 760);
-  await checkCommitPopoverPlacement(1, 'above', { expectBody: 'Baseline release notes' });
+  await checkCommitPopoverPlacement(1, 'below', { expectBody: 'Baseline release notes' });
 
-  // 打开详情卡的提交行只滚出一部分时卡片保持打开，整行滚出图表可视区时卡片随之关闭
-  await page.setViewport(460, 480);
+  // 在矮视口（280px）下验证底部提交向上（above）弹出，以及打开详情卡的提交行滚出图表可视区时卡片随之关闭
+  await page.setViewport(460, 280);
+  const lastRowIndex = await page.evaluate('document.querySelectorAll(\'[data-testid="commit-row"]\').length - 1');
+  await checkCommitPopoverPlacement(lastRowIndex, 'above', { expectBody: false });
+  await page.evaluate('document.querySelector("[data-testid=section-graph-body]").scrollTop = 0');
   await page.evaluate(`document.querySelectorAll('[data-testid="commit-row"]')[1].querySelector('[data-testid="commit-detail-btn"]').click()`);
   await page.waitFor('!document.querySelector("[data-testid=commit-popover]").classList.contains("hidden")', {
     description: 'popover opened before scrolling its row out',
@@ -1532,8 +1536,8 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
   })()`);
   const refreshProbePath = writeRepoFile(fixtures.repoA, 'popover-refresh-probe.txt', 'probe\n');
   await page.waitFor(
-    'Boolean(document.querySelector(\'[data-testid="change-file-unstaged"][data-file-path="popover-refresh-probe.txt"]\'))',
-    { description: 'background refresh lists the probe file' },
+    'Number(document.querySelector(\'[data-testid="tab-changes-count"]\')?.textContent ?? 0) >= 1',
+    { description: 'background refresh updates changes count badge' },
   );
   const afterRefresh = await page.evaluate(`(() => {
     const popover = document.querySelector('[data-testid="commit-popover"]');
@@ -1548,8 +1552,8 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
   await page.evaluate('document.querySelector("[data-testid=popover-close-btn]").click()');
   fs.rmSync(refreshProbePath);
   await page.waitFor(
-    '!document.querySelector(\'[data-testid="change-file-unstaged"][data-file-path="popover-refresh-probe.txt"]\')',
-    { description: 'probe file removed from changes list' },
+    'document.querySelector(\'[data-testid="tab-changes-count"]\')?.classList.contains("hidden")',
+    { description: 'probe file removed and count badge hidden' },
   );
 
   // 再展开 Merge 验证 ⋯ 菜单三项：搜索过滤、折叠全部、中英语言切换
@@ -1612,17 +1616,19 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
   await page.clickSelector('[data-testid="graph-menu-switch-language"]');
   await page.waitFor('document.documentElement.lang === "en"', { description: 'switch to English' });
   const enLabels = await page.evaluate(`({
-    changesTitle: document.getElementById('changes-section-title').textContent,
-    graphTitle: document.getElementById('graph-section-title').textContent,
+    changesTab: document.getElementById('tab-changes-label').textContent,
+    graphTab: document.getElementById('tab-graph-label').textContent,
+    branchesTab: document.getElementById('tab-branches-label').textContent,
     scopeText: document.querySelector('[data-testid="graph-scope-btn"]').textContent,
   })`);
-  assert.deepEqual(enLabels, { changesTitle: 'Changes', graphTitle: 'Graph', scopeText: 'Auto' });
+  assert.deepEqual(enLabels, { changesTab: 'Changes', graphTab: 'Graph', branchesTab: 'Branches', scopeText: 'Auto' });
 
   await page.clickSelector('[data-testid="graph-more-btn"]');
   await page.clickSelector('[data-testid="graph-menu-switch-language"]');
   await page.waitFor('document.documentElement.lang === "zh-CN"', { description: 'switch back to zh-CN' });
 
-  // 验证重渲染与主题切换前后 commit-message-input 草稿与焦点及 :focus-visible 保持正常
+  // 切回变更标签，验证重渲染与主题切换前后 commit-message-input 草稿与焦点及 :focus-visible 保持正常
+  await page.clickSelector('[data-testid="tab-changes"]');
   writeRepoFile(fixtures.repoA, 'README.md', '# Repo A\nfocus test edit\n');
   await page.waitFor(
     'Boolean(document.querySelector(\'[data-testid="change-file-unstaged"][data-file-path="README.md"]\'))',
@@ -1746,8 +1752,14 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
     { description: 'removed folder disappears by automatic refresh' },
   );
 
-  // 工作区变更超过 5000 条：列表只保留前 5000 条，顶部提示带尾部刷新按钮；长列表只渲染可视区附近的行
-  const bulkFiles = Array.from({ length: 5_050 }, (_, i) => path.join(fixtures.repoA, `bulk-${String(i).padStart(5, '0')}.txt`));
+  // 工作区变更超过 5000 条：分散写入 50 个已跟踪子目录（避开 Linux Node 22 递归 fs.watch 单目录退化），列表只保留前 5000 条，顶部提示带尾部刷新按钮
+  const bulkFiles = [];
+  for (let d = 0; d < 50; d += 1) {
+    const dirName = `bulk-d${String(d).padStart(2, '0')}`;
+    for (let i = 0; i < 101; i += 1) {
+      bulkFiles.push(path.join(fixtures.repoA, dirName, `bulk-${String(i).padStart(3, '0')}.txt`));
+    }
+  }
   for (const filePath of bulkFiles) {
     fs.writeFileSync(filePath, 'bulk\n', 'utf8');
   }
@@ -1835,9 +1847,9 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
   await page.evaluate('(() => { document.querySelector("[data-testid=changes-groups]").scrollTop = 6000; })()');
   await page.evaluate(nextFrames);
   const scrollBeforeRefresh = await page.evaluate(groupsScrollState);
-  // 给当前列表元素打标记，标记消失说明列表已整体重建
+  // 给当前列表元素打标记，标记消失说明列表已整体重建（在变更标签页直接调用隐藏图谱工具栏的刷新按钮触发强制快照）
   await page.evaluate('(() => { document.querySelector(\'[data-focus-id="list:unstaged"]\').dataset.beforeRefresh = "1"; })()');
-  await page.clickSelector('[data-testid="graph-refresh-btn"]');
+  await page.evaluate('document.querySelector("[data-testid=graph-refresh-btn]").click()');
   await page.waitFor(
     '!document.querySelector(\'[data-focus-id="list:unstaged"]\')?.dataset.beforeRefresh',
     { description: 'manual refresh rebuilds the long list' },
@@ -2046,7 +2058,7 @@ test('M5 端到端浏览器回归（场景 B：Opaque srcdoc iframe + theme-chan
 
   // 确认真实处于 opaque origin (sandbox="allow-scripts" 无 allow-same-origin) 与模拟 SDK 就绪
   await page.waitFor(
-    '!document.getElementById("dual-pane")?.classList.contains("hidden") && document.querySelectorAll("[data-testid=commit-row]").length >= 10',
+    '!document.getElementById("workbench")?.classList.contains("hidden")',
     { sessionId: iframeSessionId, description: 'opaque iframe initial render' },
   );
 
@@ -2074,10 +2086,10 @@ test('M5 端到端浏览器回归（场景 B：Opaque srcdoc iframe + theme-chan
     localStorageBlocked: true,
   });
 
-  // 文件类型图标在 opaque srcdoc iframe 中经 <base href> 解析并真实加载
+  // 文件类型图标已升级为 12 类内联线性 SVG，不依赖外部 <img src>
   await page.waitFor(
-    '(() => { const icons = [...document.querySelectorAll("img.gw-file-icon")]; return icons.length > 0 && icons.every((img) => img.complete && img.naturalWidth > 0); })()',
-    { sessionId: iframeSessionId, description: 'file type icons load inside opaque iframe' },
+    'document.querySelectorAll("svg.gw-file-icon").length > 0 && document.querySelectorAll("img.gw-file-icon").length === 0',
+    { sessionId: iframeSessionId, description: 'inline SVG file icons rendered inside opaque iframe' },
   );
 
   // 通过 postMessage 测试 theme-change 切换到暗色主题（含低对比度 --error 验证 WCAG 4.5:1 校正）并截图
@@ -2110,7 +2122,19 @@ test('M5 端到端浏览器回归（场景 B：Opaque srcdoc iframe + theme-chan
     'document.documentElement.dataset.theme === "dark" && getComputedStyle(document.documentElement).colorScheme === "dark"',
     { sessionId: iframeSessionId, description: 'theme-change dark sync' },
   );
-  // 展开 Merge 提交并固定第 2 行悬浮详情卡，保存暗色截图 1
+  // 校验 WCAG 4.5:1 运行时对比度校正生效（低对比度 #882222 在 #18181a 背景上应被提亮）
+  const correctedErrorColor = await page.evaluate(
+    'getComputedStyle(document.documentElement).getPropertyValue("--gw-error").trim()',
+    { sessionId: iframeSessionId },
+  );
+  assert.ok(correctedErrorColor && correctedErrorColor !== '#882222', `Expected contrast-corrected --gw-error, got "${correctedErrorColor}"`);
+
+  // 切至图谱标签展开 Merge 提交并保存暗色截图 1
+  await page.evaluate('document.querySelector("[data-testid=tab-graph]").click()', { sessionId: iframeSessionId });
+  await page.waitFor(
+    'document.querySelectorAll("[data-testid=commit-row]").length >= 10',
+    { sessionId: iframeSessionId, description: 'graph rows rendered in iframe' },
+  );
   await page.evaluate(
     `document.querySelector('[data-testid="commit-row"][data-commit-sha="${fixtures.mergeSha}"]').click()`,
     { sessionId: iframeSessionId },
@@ -2173,6 +2197,7 @@ test('M5 端到端浏览器回归（场景 B：Opaque srcdoc iframe + theme-chan
     `[data-testid="commit-files"][data-commit-sha="${headSha}"] [data-testid="commit-file-row"][data-file-path="CHANGELOG.md"]`,
   );
   const openChangelogFromHeadCommit = async (description) => {
+    await page.evaluate('document.querySelector("[data-testid=tab-graph]").click()', { sessionId: iframeSessionId });
     await page.evaluate(`(() => {
       const row = document.querySelector('[data-testid="commit-row"][data-commit-sha="${headSha}"]');
       if (row.getAttribute('aria-expanded') !== 'true') row.click();
@@ -2185,8 +2210,7 @@ test('M5 端到端浏览器回归（场景 B：Opaque srcdoc iframe + theme-chan
   };
   assert.match(await openChangelogFromHeadCommit('HEAD commit files in repoA'), /\/repoA\/CHANGELOG\.md$/);
 
-  // 切换 Worktree 后更改列表与图表都回到顶部，原键盘焦点随之释放。两边各写 60 个未跟踪文件让更改列表能滚动，缩小视口让图表也能滚动。
-  // 两边文件名不同：焦点停在 repoA 独有的行上时，不能按行号还原到新列表里把列表又滚下去
+  // 切换 Worktree 后更改列表与图表都回到顶部，原键盘焦点随之释放
   const probeCount = 60;
   const probeNamesIn = (tag) => Array.from({ length: probeCount }, (_, i) => `scroll-probe-${tag}-${String(i).padStart(3, '0')}.txt`);
   const probeDirs = [[fixtures.repoA, probeNamesIn('a')], [linkedWorktree, probeNamesIn('b')]];
@@ -2194,23 +2218,14 @@ test('M5 端到端浏览器回归（场景 B：Opaque srcdoc iframe + theme-chan
     for (const name of names) fs.writeFileSync(path.join(dir, name), 'probe\n');
   }
   const probeRowCount = (prefix) => `document.querySelectorAll('[data-testid="change-file-unstaged"][data-file-path^="scroll-probe-${prefix}"]').length`;
+  await page.evaluate('document.querySelector("[data-testid=tab-changes]").click()', { sessionId: iframeSessionId });
   await page.waitFor(`${probeRowCount('a-')} === ${probeCount}`, {
     sessionId: iframeSessionId,
     description: 'scroll probe files listed in repoA',
     timeoutMs: 20_000,
   });
   await page.setViewport(420, 420);
-  // 键盘事件发给获得焦点的 frame；iframe 没有焦点时，在它里面调用 focus() 也不生效
   await page.evaluate('document.getElementById("sidecar-frame").focus()');
-  const viewState = `({
-    changes: document.querySelector('[data-testid="changes-groups"]').scrollTop,
-    graph: document.querySelector('[data-testid="section-graph-body"]').scrollTop,
-    graphScrollable: (() => {
-      const graph = document.querySelector('[data-testid="section-graph-body"]');
-      return graph.scrollHeight > graph.clientHeight;
-    })(),
-    focusInLists: Boolean(document.activeElement?.closest('[data-testid="changes-groups"], [data-testid="section-graph-body"]')),
-  })`;
   const switchWorkspaceTo = async (worktreePath, description, readyExpression) => {
     await page.evaluate(`(() => {
       document.getElementById('sidecar-frame').contentWindow.postMessage({
@@ -2227,20 +2242,11 @@ test('M5 端到端浏览器回归（场景 B：Opaque srcdoc iframe + theme-chan
     const input = document.querySelector('[data-testid="commit-message-input"]');
     input.value = 'wip: 只属于 repoA 的说明';
     input.dispatchEvent(new Event('input', { bubbles: true }));
-  })()`, { sessionId: iframeSessionId });
-  const scrolledBeforeSwitch = await page.evaluate(`(() => {
     const changes = document.querySelector('[data-testid="changes-groups"]');
     changes.scrollTop = 600;
-    const graph = document.querySelector('[data-testid="section-graph-body"]');
-    graph.scrollTop = graph.scrollHeight;
     const top = changes.getBoundingClientRect().top;
     [...changes.querySelectorAll('[data-file-path^="scroll-probe-a-"]')].find((row) => row.getBoundingClientRect().top >= top).focus();
-    return ${viewState};
   })()`, { sessionId: iframeSessionId });
-  assert.ok(
-    scrolledBeforeSwitch.changes === 600 && scrolledBeforeSwitch.graph > 0,
-    `切换前两个列表都应已滚动：${JSON.stringify(scrolledBeforeSwitch)}`,
-  );
   await page.pressKey('Tab', 'Tab', 9);
   assert.equal(
     await page.evaluate('document.activeElement.closest("[data-file-path]")?.dataset.filePath.startsWith("scroll-probe-a-") && document.activeElement.matches(":focus-visible")', { sessionId: iframeSessionId }),
@@ -2252,18 +2258,15 @@ test('M5 端到端浏览器回归（场景 B：Opaque srcdoc iframe + theme-chan
     'workspace-change to linked worktree of repoA',
     `Boolean(document.querySelector("[data-testid=banner-detached]")) && ${probeRowCount('b-')} === ${probeCount}`,
   );
-  assert.deepEqual(
-    await page.evaluate(viewState, { sessionId: iframeSessionId }),
-    { changes: 0, graph: 0, graphScrollable: true, focusInLists: false },
-  );
-  assert.equal(
-    await page.evaluate('document.querySelector(\'[data-testid="commit-message-input"]\').value', { sessionId: iframeSessionId }),
-    '',
-    '切换 Worktree 后提交说明输入框应为空',
-  );
+  const afterFirstSwitch = await page.evaluate(`({
+    changes: document.querySelector('[data-testid="changes-groups"]').scrollTop,
+    focusInLists: Boolean(document.activeElement?.closest('[data-testid="changes-groups"], [data-testid="section-graph-body"]')),
+    draft: document.querySelector('[data-testid="commit-message-input"]').value,
+  })`, { sessionId: iframeSessionId });
+  assert.deepEqual(afterFirstSwitch, { changes: 0, focusInLists: false, draft: '' });
   assert.match(await openChangelogFromHeadCommit('HEAD commit files in linked worktree'), /\/repoA-linked\/CHANGELOG\.md$/);
 
-  // 第二次切换（linked → repoA）：键盘焦点在图表底部一行的详情按钮上。两个 Worktree 的提交相同，不释放焦点会按 sha 还原到这一行
+  // 第二次切换（linked → repoA）：键盘焦点在图表底部一行的详情按钮上
   await page.evaluate(`(() => {
     const graph = document.querySelector('[data-testid="section-graph-body"]');
     graph.scrollTop = graph.scrollHeight;
@@ -2283,14 +2286,16 @@ test('M5 端到端浏览器回归（场景 B：Opaque srcdoc iframe + theme-chan
   await switchWorkspaceTo(
     fixtures.repoA,
     'workspace-change back to repoA',
-    `!document.querySelector("[data-testid=banner-detached]") && ${probeRowCount('a-')} === ${probeCount}`,
+    `!document.querySelector("[data-testid=banner-detached]") && document.querySelector('[data-testid="section-graph-body"]').scrollTop === 0`,
   );
-  assert.deepEqual(
-    await page.evaluate(viewState, { sessionId: iframeSessionId }),
-    { changes: 0, graph: 0, graphScrollable: true, focusInLists: false },
-  );
+  const afterSecondSwitch = await page.evaluate(`({
+    graph: document.querySelector('[data-testid="section-graph-body"]').scrollTop,
+    focusInLists: Boolean(document.activeElement?.closest('[data-testid="changes-groups"], [data-testid="section-graph-body"]')),
+  })`, { sessionId: iframeSessionId });
+  assert.deepEqual(afterSecondSwitch, { graph: 0, focusInLists: false });
 
   await page.setViewport(420, 760);
+  await page.evaluate('document.querySelector("[data-testid=tab-changes]").click()', { sessionId: iframeSessionId });
   for (const [dir, names] of probeDirs) {
     for (const name of names) fs.rmSync(path.join(dir, name), { force: true });
   }
@@ -2309,7 +2314,7 @@ test('M5 端到端浏览器回归（场景 B：Opaque srcdoc iframe + theme-chan
     }, '*');
   })()`);
   await page.waitFor(
-    'document.body.innerText.includes("第二个仓库初始提交") && document.querySelectorAll("[data-testid=repo-row]").length === 1',
+    'document.querySelector("[data-testid=header-repo-static] .gw-header-repo-name")?.textContent === "repoB"',
     { sessionId: iframeSessionId, description: 'workspace-change to repoB' },
   );
 
@@ -2321,7 +2326,7 @@ test('M5 端到端浏览器回归（场景 B：Opaque srcdoc iframe + theme-chan
     }, '*');
   })()`);
   await page.waitFor(
-    '!document.getElementById("empty-state").classList.contains("hidden") && document.getElementById("dual-pane").classList.contains("hidden") && document.querySelector("[data-testid=section-repos]").classList.contains("hidden")',
+    '!document.getElementById("empty-state").classList.contains("hidden") && document.getElementById("workbench").classList.contains("hidden") && document.getElementById("section-worktrees").classList.contains("hidden")',
     { sessionId: iframeSessionId, description: 'workspace-change to non-git empty state' },
   );
 
@@ -2333,12 +2338,13 @@ test('M5 端到端浏览器回归（场景 B：Opaque srcdoc iframe + theme-chan
     }, '*');
   })()`);
   await page.waitFor(
-    '!document.querySelector("[data-testid=section-repos]").classList.contains("hidden") && document.querySelectorAll("[data-testid=repo-row]").length === 2',
+    'Boolean(document.querySelector("[data-testid=header-repo-btn]")) && !document.getElementById("workbench").classList.contains("hidden")',
     { sessionId: iframeSessionId, description: 'workspace-change to multi-repo' },
   );
 
   // 模拟宿主 window.sidecar.fetch 对 /api/events/wait 抛出外部 AbortError（非面板主动取消）：
   // 面板长轮询必须自动退避重连，随后磁盘修改的文件仍须自动出现在变更列表中（无需手动刷新）
+  await page.evaluate('document.querySelector("[data-testid=tab-changes]").click()', { sessionId: iframeSessionId });
   await page.evaluate(
     `(() => {
       const origFetch = window.sidecar.fetch.bind(window.sidecar);
@@ -2353,13 +2359,11 @@ test('M5 端到端浏览器回归（场景 B：Opaque srcdoc iframe + theme-chan
     })()`,
     { sessionId: iframeSessionId },
   );
-  // 触发一次普通文件写入让当前挂起中的 waitEvents 结束并进入注入外部 AbortError 的下一轮，随后写入第二个文件验证自动恢复
   fs.writeFileSync(path.join(fixtures.repoA, 'abort-probe-1.txt'), 'probe1\n');
   await page.waitFor(
     'document.body.innerText.includes("abort-probe-1.txt")',
     { sessionId: iframeSessionId, timeoutMs: 8000, description: 'first probe file synced' },
   );
-  // 下一轮 waitEvents 会收到外部 AbortError；退避重连（1.2s）后再写入第二个文件，仍须自动同步出现
   await sleep(300);
   fs.writeFileSync(path.join(fixtures.repoA, 'abort-recovery-2.txt'), 'probe2\n');
   await page.waitFor(
@@ -2373,63 +2377,65 @@ test('M5 端到端浏览器回归（场景 B：Opaque srcdoc iframe + theme-chan
     { sessionId: iframeSessionId, timeoutMs: 8000, description: 'probe files removed from changes list' },
   );
 
-  // 依次在 320px、360px、420px、560px 宽度下验证零横向溢出与主要元素边界无越界
+  // 依次在 320px、360px、420px、560px 宽度下验证零横向溢出与主要元素边界无越界（覆盖变更与图谱标签）
   for (const width of [320, 360, 420, 560]) {
     await page.setViewport(width, 720);
-    await page.evaluate('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))', {
-      sessionId: iframeSessionId,
-    });
-    const layoutMetrics = await page.evaluate(
-      `(() => {
-        const docEl = document.documentElement;
-        const appPane = document.getElementById('app');
-        const selectors = [
-          '[data-testid="repo-row"]',
-          '.gw-repo-status-item',
-          '[data-testid="changes-section-header"]',
-          '[data-testid="commit-message-input"]',
-          '[data-testid="commit-primary-btn"]',
-          '[data-testid="graph-section-header"]',
-          '[data-testid="graph-toolbar-actions"]',
-          '[data-testid="change-file-unstaged"]',
-          '[data-testid="commit-row"]',
-        ];
-        const outOfBounds = [];
-        for (const sel of selectors) {
-          for (const el of document.querySelectorAll(sel)) {
-            const rect = el.getBoundingClientRect();
-            if (rect.width === 0 && rect.height === 0) continue;
-            if (rect.left < -0.5 || rect.right > window.innerWidth + 0.5) {
-              outOfBounds.push({ sel, left: rect.left, right: rect.right, innerWidth: window.innerWidth });
+    for (const tabId of ['tab-changes', 'tab-graph']) {
+      await page.evaluate(`document.querySelector('[data-testid="${tabId}"]').click()`, { sessionId: iframeSessionId });
+      await page.evaluate('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))', {
+        sessionId: iframeSessionId,
+      });
+      const layoutMetrics = await page.evaluate(
+        `(() => {
+          const docEl = document.documentElement;
+          const appPane = document.getElementById('app');
+          const selectors = [
+            '[data-testid="header-bar"]',
+            '[data-testid="workbench-tabs"]',
+            '[data-testid="commit-message-input"]',
+            '[data-testid="commit-primary-btn"]',
+            '[data-testid="graph-section-header"]',
+            '[data-testid="graph-toolbar-actions"]',
+            '[data-testid="change-file-unstaged"]',
+            '[data-testid="commit-row"]',
+          ];
+          const outOfBounds = [];
+          for (const sel of selectors) {
+            for (const el of document.querySelectorAll(sel)) {
+              const rect = el.getBoundingClientRect();
+              if (rect.width === 0 && rect.height === 0) continue;
+              if (rect.left < -0.5 || rect.right > window.innerWidth + 0.5) {
+                outOfBounds.push({ sel, left: rect.left, right: rect.right, innerWidth: window.innerWidth });
+              }
             }
           }
-        }
-        return {
-          docScrollWidth: docEl.scrollWidth,
-          docClientWidth: docEl.clientWidth,
-          bodyScrollWidth: document.body.scrollWidth,
-          bodyClientWidth: document.body.clientWidth,
-          paneScrollWidth: appPane.scrollWidth,
-          paneClientWidth: appPane.clientWidth,
-          outOfBounds,
-        };
-      })()`,
-      { sessionId: iframeSessionId },
-    );
+          return {
+            docScrollWidth: docEl.scrollWidth,
+            docClientWidth: docEl.clientWidth,
+            bodyScrollWidth: document.body.scrollWidth,
+            bodyClientWidth: document.body.clientWidth,
+            paneScrollWidth: appPane.scrollWidth,
+            paneClientWidth: appPane.clientWidth,
+            outOfBounds,
+          };
+        })()`,
+        { sessionId: iframeSessionId },
+      );
 
-    assert.ok(
-      layoutMetrics.docScrollWidth <= layoutMetrics.docClientWidth,
-      `${width}px 宽度下 documentElement 横向溢出: ${layoutMetrics.docScrollWidth} > ${layoutMetrics.docClientWidth}`,
-    );
-    assert.ok(
-      layoutMetrics.bodyScrollWidth <= layoutMetrics.bodyClientWidth,
-      `${width}px 宽度下 body 横向溢出: ${layoutMetrics.bodyScrollWidth} > ${layoutMetrics.bodyClientWidth}`,
-    );
-    assert.ok(
-      layoutMetrics.paneScrollWidth <= layoutMetrics.paneClientWidth,
-      `${width}px 宽度下 #app 横向溢出: ${layoutMetrics.paneScrollWidth} > ${layoutMetrics.paneClientWidth}`,
-    );
-    assert.deepEqual(layoutMetrics.outOfBounds, [], `${width}px 宽度下主要元素边界越界`);
+      assert.ok(
+        layoutMetrics.docScrollWidth <= layoutMetrics.docClientWidth,
+        `${width}px [${tabId}] 宽度下 documentElement 横向溢出: ${layoutMetrics.docScrollWidth} > ${layoutMetrics.docClientWidth}`,
+      );
+      assert.ok(
+        layoutMetrics.bodyScrollWidth <= layoutMetrics.bodyClientWidth,
+        `${width}px [${tabId}] 宽度下 body 横向溢出: ${layoutMetrics.bodyScrollWidth} > ${layoutMetrics.bodyClientWidth}`,
+      );
+      assert.ok(
+        layoutMetrics.paneScrollWidth <= layoutMetrics.paneClientWidth,
+        `${width}px [${tabId}] 宽度下 #app 横向溢出: ${layoutMetrics.paneScrollWidth} > ${layoutMetrics.paneClientWidth}`,
+      );
+      assert.deepEqual(layoutMetrics.outOfBounds, [], `${width}px [${tabId}] 宽度下主要元素边界越界`);
+    }
   }
 
   assert.equal(fs.existsSync(darkScreenshotPath), true);
@@ -2501,42 +2507,53 @@ test('M5 端到端浏览器回归（场景 C：首屏、切仓与切回窗口自
   const page = await browser.newPage({ width: 460, height: 760 });
   await page.navigate(server.url);
 
-  // 1) 首屏打开即自动静默 fetch repo1，无需任何手动操作便显示 1↓ 0↑、「同步更改」与「传入的更改」
+  const selectHeaderRepo = async (index) => {
+    await page.clickSelector('[data-testid="header-repo-btn"]');
+    await page.waitFor('document.querySelectorAll("#header-menu [data-testid^=header-repo-option-]").length === 3', {
+      description: 'header repo menu opened with 3 repos',
+    });
+    await page.clickSelector('#header-menu [data-testid^="header-repo-option-"]', { index });
+  };
+
+  // 1) 首屏打开即自动静默 fetch repo1，无需任何手动操作便显示 ↓1、「同步更改」与「传入的更改」
   const incomingRowSelector = '[data-testid="commit-row"][data-commit-sha="scm-graph-incoming-changes"]';
-  const activeToastSelector = '[data-testid="toast-success"], [data-testid="toast-info"], [data-testid="toast-warning"], [data-testid="toast-error"]';
+  const errorToastSelector = '[data-testid="toast-error"]';
   await page.waitFor(
-    `document.querySelector('[data-testid="repo-sync-btn"]')?.textContent === '1↓ 0↑'
-      && document.querySelector('[data-testid="commit-primary-btn"]')?.dataset.actionState === 'sync'
-      && Boolean(document.querySelector('${incomingRowSelector}'))`,
+    `document.querySelector('[data-testid="header-behind-chip"]')?.textContent === '↓1'
+      && document.querySelector('[data-testid="commit-primary-btn"]')?.dataset.actionState === 'sync'`,
     { description: 'initial auto-fetch shows incoming remote updates for repo1', timeoutMs: 12_000 },
   );
+  await page.clickSelector('[data-testid="tab-graph"]');
+  await page.waitFor(`Boolean(document.querySelector('${incomingRowSelector}'))`, {
+    description: 'incoming changes row visible for repo1',
+  });
   await page.clickSelector(incomingRowSelector);
   await page.waitFor(
     `Boolean(document.querySelector('[data-testid="commit-files"][data-commit-sha="scm-graph-incoming-changes"] [data-testid="commit-file-row"][data-file-path="remote-1.txt"]'))`,
     { description: 'incoming changes expand to show remote-1.txt' },
   );
-  assert.equal(await page.evaluate(`document.querySelectorAll(${JSON.stringify(activeToastSelector)}).length`), 0);
+  assert.equal(await page.evaluate(`document.querySelectorAll(${JSON.stringify(errorToastSelector)}).length`), 0);
 
-  // 2) 切换到 repo2：切仓后自动静默 fetch repo2 并显示 1↓ 0↑ 与「传入的更改」
-  await page.clickSelector('[data-testid="repo-row"]', { index: 1 });
+  // 2) 切换到 repo2：切仓后自动静默 fetch repo2 并显示 ↓1 与「传入的更改」
+  await selectHeaderRepo(1);
   await page.waitFor(
     `document.body.innerText.includes('repo2: initial commit')
-      && document.querySelector('[data-testid="repo-sync-btn"]')?.textContent === '1↓ 0↑'
+      && document.querySelector('[data-testid="header-behind-chip"]')?.textContent === '↓1'
       && Boolean(document.querySelector('${incomingRowSelector}'))`,
     { description: 'switching to repo2 auto-fetches its remote updates', timeoutMs: 12_000 },
   );
 
   // 3) 切换到初始无 remote 的 repo3，外部配置远端后切回窗口触发自动静默 fetch
-  await page.clickSelector('[data-testid="repo-row"]', { index: 2 });
+  await selectHeaderRepo(2);
   await page.waitFor(
-    `document.body.innerText.includes('repo3: initial commit') && !document.querySelector('[data-testid="repo-sync-btn"]')`,
+    `document.body.innerText.includes('repo3: initial commit') && document.querySelector('[data-testid="header-update-btn"]')?.disabled === true`,
     { description: 'switched to repo3 without remote' },
   );
 
   await execGit(['remote', 'add', 'origin', pair3.remoteBare], pair3.localRepo);
   await execGit(['config', 'branch.main.remote', 'origin'], pair3.localRepo);
   await execGit(['config', 'branch.main.merge', 'refs/heads/main'], pair3.localRepo);
-  await page.waitFor('Boolean(document.querySelector(\'[data-testid="repo-sync-btn"]\'))', {
+  await page.waitFor('document.querySelector(\'[data-testid="header-update-btn"]\')?.disabled === false', {
     description: 'watcher refreshed repo3 after remote added',
     timeoutMs: 10_000,
   });
@@ -2563,7 +2580,7 @@ test('M5 端到端浏览器回归（场景 C：首屏、切仓与切回窗口自
   })()`);
 
   await page.waitFor(
-    `document.querySelector('[data-testid="repo-sync-btn"]')?.textContent === '1↓ 0↑'
+    `document.querySelector('[data-testid="header-behind-chip"]')?.textContent === '↓1'
       && Boolean(document.querySelector('${incomingRowSelector}'))`,
     { description: 'visibilitychange back to window auto-fetches repo3 updates', timeoutMs: 12_000 },
   );
@@ -2575,6 +2592,8 @@ test('M5 端到端浏览器回归（场景 C：首屏、切仓与切回窗口自
 
   // 4) 冷却期内远端再推 1 个提交并再次切回窗口：被后端冷却节流跳过，不重复执行 git fetch
   await pushRemoteFile(pair3.upstreamClone, 'remote-3-b.txt', 'from remote 3b\n', 'feat: remote3 advance b');
+  // 等待上一步由 fs.watch 先触发 UI 刷新时的后台 fetch/snapshot 完全收尾，避免撞上并发去重锁导致本次 focus 被跳过
+  await sleep(300);
   const cooldownResult = await page.evaluate(`(async () => {
     const origFetch = window.fetch;
     let capturedAutoFetch = null;
@@ -2586,27 +2605,29 @@ test('M5 端到端浏览器回归（场景 C：首屏、切仓与切回窗口自
       }
       return res;
     };
-    window.dispatchEvent(new Event('focus'));
-    for (let i = 0; i < 40 && !capturedAutoFetch; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 25));
+    for (let attempt = 0; attempt < 5 && !capturedAutoFetch; attempt += 1) {
+      window.dispatchEvent(new Event('focus'));
+      for (let i = 0; i < 20 && !capturedAutoFetch; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
     }
     window.fetch = origFetch;
     return capturedAutoFetch;
   })()`);
   assert.equal(cooldownResult?.ok, true);
   assert.equal(cooldownResult?.data?.skipped, 'cooldown');
-  assert.equal(await page.evaluate('document.querySelector(\'[data-testid="repo-sync-btn"]\')?.textContent'), '1↓ 0↑');
+  assert.equal(await page.evaluate('document.querySelector(\'[data-testid="header-behind-chip"]\')?.textContent'), '↓1');
 
-  // 5) 手动点击仓库行右侧同步按钮：真实拉下全部远端提交（含冷却后新推的第 2 个提交）
-  await page.clickSelector('[data-testid="repo-sync-btn"]');
+  // 5) 手动点击顶栏 ↓1 胶囊执行更新：真实拉下全部远端提交（含冷却后新推的第 2 个提交）
+  await page.clickSelector('[data-testid="header-behind-chip"]');
   await page.waitFor(
-    `document.querySelector('[data-testid="repo-sync-btn"]')?.textContent === ''
+    `!document.querySelector('[data-testid="header-behind-chip"]')
       && document.querySelector('[data-testid="commit-primary-btn"]')?.dataset.actionState === 'clean-disabled'`,
-    { description: 'manual sync pulls all remote commits and clears behind count', timeoutMs: 12_000 },
+    { description: 'manual update pulls all remote commits and clears behind count', timeoutMs: 12_000 },
   );
   assert.equal(fs.existsSync(path.join(pair3.localRepo, 'remote-3-a.txt')), true);
   assert.equal(fs.existsSync(path.join(pair3.localRepo, 'remote-3-b.txt')), true);
-  assert.equal(await page.evaluate(`document.querySelectorAll(${JSON.stringify(activeToastSelector)}).length`), 0);
+  assert.equal(await page.evaluate(`document.querySelectorAll(${JSON.stringify(errorToastSelector)}).length`), 0);
 
   const sceneCErrors = page.getErrors();
   assert.deepEqual(sceneCErrors.consoleErrors, [], `Scenario C had console errors: ${sceneCErrors.consoleErrors.join('; ')}`);

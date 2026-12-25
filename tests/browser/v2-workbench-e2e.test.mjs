@@ -1,0 +1,1074 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { toFileUri } from '../../sidecars/panel/backend/discovery.mjs';
+
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(TEST_DIR, '..', '..');
+const MAIN_MJS_PATH = path.join(REPO_ROOT, 'sidecars', 'panel', 'main.mjs');
+
+const findBrowserExecutable = () => {
+  const envOverride = process.env.AG_BROWSER_PATH?.trim();
+  if (envOverride) {
+    if (fs.existsSync(envOverride)) {
+      return envOverride;
+    }
+    throw new Error(`AG_BROWSER_PATH points to a non-existent binary: ${envOverride}`);
+  }
+
+  const candidates = [];
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA ?? '';
+    const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files';
+    const programFilesX86 = process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)';
+    candidates.push(
+      path.join(programFilesX86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.join(programFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(programFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    );
+  } else if (process.platform === 'darwin') {
+    candidates.push(
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    );
+  } else {
+    candidates.push(
+      '/usr/bin/google-chrome',
+      '/usr/bin/microsoft-edge',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+    );
+    for (const cmd of ['google-chrome', 'microsoft-edge', 'chromium', 'chromium-browser']) {
+      try {
+        const found = execFileSync('which', [cmd], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        if (found.trim()) candidates.push(found.trim());
+      } catch {
+        // ignore missing candidate
+      }
+    }
+  }
+
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  throw new Error(
+    'Headless browser E2E tests require Google Chrome or Microsoft Edge. Set AG_BROWSER_PATH to specify one.',
+  );
+};
+
+const execGit = (args, cwd, { env = {} } = {}) =>
+  new Promise((resolve, reject) => {
+    const child = spawn('git', args, {
+      cwd,
+      env: {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: '0',
+        GCM_INTERACTIVE: 'never',
+        ...env,
+      },
+      windowsHide: true,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const stdout = [];
+    const stderr = [];
+    child.stdout.on('data', (chunk) => stdout.push(chunk));
+    child.stderr.on('data', (chunk) => stderr.push(chunk));
+    child.once('error', reject);
+    child.once('close', (code) => {
+      const outText = Buffer.concat(stdout).toString('utf8');
+      const errText = Buffer.concat(stderr).toString('utf8');
+      if (code !== 0) {
+        reject(new Error(`git ${args.join(' ')} failed (${code}) in ${cwd}: ${errText}`));
+        return;
+      }
+      resolve(outText.trim());
+    });
+  });
+
+const initConfiguredRepo = async (repoDir, branch = 'main') => {
+  fs.mkdirSync(repoDir, { recursive: true });
+  await execGit(['init', '-b', branch], repoDir);
+  await execGit(['config', 'user.name', 'Lynn'], repoDir);
+  await execGit(['config', 'user.email', 'lynn@example.com'], repoDir);
+  await execGit(['config', 'core.autocrlf', 'false'], repoDir);
+  await execGit(['config', 'core.quotepath', 'false'], repoDir);
+};
+
+const writeRepoFile = (repoDir, relPath, content) => {
+  const fullPath = path.join(repoDir, ...relPath.split('/'));
+  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+  fs.writeFileSync(fullPath, content, 'utf8');
+  return fullPath;
+};
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const spawnPanelServer = async ({ workspacePaths = [], preferencesDir, env = {} }) => {
+  fs.mkdirSync(preferencesDir, { recursive: true });
+  const child = spawn(process.execPath, [MAIN_MJS_PATH], {
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      AG_GIT_PORT: '0',
+      AG_GIT_PATHS: workspacePaths.join(path.delimiter),
+      ANTIGRAVITY_EXECUTABLE_DATA_DIR: preferencesDir,
+      ...env,
+    },
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const url = await new Promise((resolve, reject) => {
+    let logs = '';
+    const timer = setTimeout(() => {
+      reject(new Error(`Timed out waiting for Standalone server startup. Logs:\n${logs}`));
+    }, 10_000);
+
+    const handleChunk = (chunk) => {
+      logs += chunk.toString('utf8');
+      const match = logs.match(/http:\/\/127\.0\.0\.1:\d+/);
+      if (match) {
+        clearTimeout(timer);
+        resolve(match[0]);
+      }
+    };
+
+    child.stdout.on('data', handleChunk);
+    child.stderr.on('data', handleChunk);
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Standalone server exited early with code ${code}. Logs:\n${logs}`));
+    });
+  });
+
+  const close = async () => {
+    if (child.exitCode !== null || child.killed) return;
+    const exitPromise = new Promise((resolve) => child.once('exit', resolve));
+    child.kill('SIGTERM');
+    const settled = await Promise.race([
+      exitPromise.then(() => true),
+      sleep(3000).then(() => false),
+    ]);
+    if (!settled && child.exitCode === null) {
+      child.kill('SIGKILL');
+      await Promise.race([exitPromise, sleep(1500)]);
+    }
+  };
+
+  return { url, child, close };
+};
+
+const launchHeadlessBrowser = async ({ width = 440, height = 760 } = {}) => {
+  const executablePath = findBrowserExecutable();
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-gw-v2-cdp-'));
+
+  const browserProc = spawn(
+    executablePath,
+    [
+      '--headless=new',
+      '--remote-debugging-port=0',
+      `--user-data-dir=${userDataDir}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-extensions',
+      '--disable-background-networking',
+      '--disable-background-timer-throttling',
+      '--disable-renderer-backgrounding',
+      '--disable-default-apps',
+      '--lang=zh-CN',
+      `--window-size=${width},${height}`,
+      'about:blank',
+    ],
+    {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+
+  const browserWsUrl = await new Promise((resolve, reject) => {
+    let stderrBuf = '';
+    const timer = setTimeout(() => {
+      reject(new Error(`Timed out waiting for browser CDP WebSocket. stderr:\n${stderrBuf}`));
+    }, 15_000);
+
+    browserProc.stderr.on('data', (chunk) => {
+      stderrBuf += chunk.toString('utf8');
+      const match = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (match) {
+        clearTimeout(timer);
+        resolve(match[1]);
+      }
+    });
+    browserProc.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Browser process exited early (${code}). stderr:\n${stderrBuf}`));
+    });
+  });
+
+  const ws = new WebSocket(browserWsUrl);
+  await new Promise((resolve, reject) => {
+    ws.addEventListener('open', resolve, { once: true });
+    ws.addEventListener('error', (err) => reject(err?.error ?? new Error('CDP WebSocket connection error')), { once: true });
+  });
+
+  let nextCommandId = 1;
+  const pendingCommands = new Map();
+  const eventListeners = new Set();
+
+  ws.addEventListener('message', (event) => {
+    const msg = JSON.parse(String(event.data));
+    if (typeof msg.id === 'number') {
+      const pending = pendingCommands.get(msg.id);
+      if (pending) {
+        pendingCommands.delete(msg.id);
+        if (msg.error) {
+          pending.reject(new Error(`CDP ${pending.method} failed: ${msg.error.message}`));
+        } else {
+          pending.resolve(msg.result);
+        }
+      }
+      return;
+    }
+    for (const listener of eventListeners) {
+      listener(msg);
+    }
+  });
+
+  const send = (method, params = {}, sessionId = undefined) => {
+    const id = nextCommandId++;
+    const payload = { id, method, params };
+    if (sessionId) payload.sessionId = sessionId;
+    return new Promise((resolve, reject) => {
+      pendingCommands.set(id, { resolve, reject, method });
+      ws.send(JSON.stringify(payload));
+    });
+  };
+
+  const newPage = async ({ width: pageWidth = width, height: pageHeight = height } = {}) => {
+    const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
+    const { sessionId: mainSessionId } = await send('Target.attachToTarget', {
+      targetId,
+      flatten: true,
+    });
+
+    const consoleErrors = [];
+    const pageErrors = [];
+    const failedRequests = [];
+    const trackedSessions = new Set([mainSessionId]);
+    const attachedFrames = [];
+
+    const onEvent = (msg) => {
+      if (msg.method === 'Target.attachedToTarget' && msg.sessionId === mainSessionId) {
+        const childSessionId = msg.params?.sessionId;
+        const targetInfo = msg.params?.targetInfo;
+        if (childSessionId) {
+          trackedSessions.add(childSessionId);
+          attachedFrames.push({ sessionId: childSessionId, targetInfo });
+          void Promise.all([
+            send('Runtime.enable', {}, childSessionId),
+            send('Log.enable', {}, childSessionId),
+            send('Network.enable', {}, childSessionId),
+          ]).catch(() => {});
+        }
+        return;
+      }
+
+      if (msg.sessionId && !trackedSessions.has(msg.sessionId)) return;
+
+      if (msg.method === 'Runtime.consoleAPICalled' && msg.params?.type === 'error') {
+        const text = (msg.params.args ?? [])
+          .map((arg) => arg.value ?? arg.description ?? '[object]')
+          .join(' ');
+        consoleErrors.push(text);
+      } else if (msg.method === 'Runtime.exceptionThrown') {
+        const details = msg.params?.exceptionDetails;
+        pageErrors.push(details?.exception?.description || details?.text || 'Uncaught page exception');
+      } else if (msg.method === 'Log.entryAdded' && msg.params?.entry?.level === 'error') {
+        const entry = msg.params.entry;
+        const isFaviconNoise = entry.source === 'network' && typeof entry.url === 'string' && entry.url.endsWith('/favicon.ico');
+        if (!isFaviconNoise) {
+          consoleErrors.push(`[Log:${entry.source}] ${entry.text} (${entry.url || ''})`);
+        }
+      } else if (msg.method === 'Network.responseReceived') {
+        const resp = msg.params?.response;
+        const isFaviconNoise = typeof resp?.url === 'string' && resp.url.endsWith('/favicon.ico');
+        if (resp && resp.status >= 400 && !isFaviconNoise) {
+          failedRequests.push({ status: resp.status, url: resp.url });
+        }
+      }
+    };
+
+    eventListeners.add(onEvent);
+
+    await send('Page.enable', {}, mainSessionId);
+    await send('Runtime.enable', {}, mainSessionId);
+    await send('Log.enable', {}, mainSessionId);
+    await send('Network.enable', {}, mainSessionId);
+    await send('Target.setAutoAttach', {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    }, mainSessionId);
+    await send('Emulation.setDeviceMetricsOverride', {
+      width: pageWidth,
+      height: pageHeight,
+      deviceScaleFactor: 1,
+      mobile: false,
+    }, mainSessionId);
+
+    const evaluate = async (expression, { sessionId = mainSessionId, awaitPromise = true } = {}) => {
+      const response = await send(
+        'Runtime.evaluate',
+        { expression, returnByValue: true, awaitPromise },
+        sessionId,
+      );
+      if (response.exceptionDetails) {
+        const msg = response.exceptionDetails.exception?.description
+          || response.exceptionDetails.text
+          || 'Runtime.evaluate exception';
+        throw new Error(msg);
+      }
+      return response.result?.value;
+    };
+
+    const waitFor = async (predicateExpr, {
+      timeoutMs = 10_000,
+      intervalMs = 60,
+      sessionId = mainSessionId,
+      description = predicateExpr,
+    } = {}) => {
+      const deadline = Date.now() + timeoutMs;
+      let lastError = null;
+      while (Date.now() < deadline) {
+        try {
+          const ok = await evaluate(predicateExpr, { sessionId });
+          if (ok) return ok;
+        } catch (err) {
+          lastError = err;
+        }
+        await sleep(intervalMs);
+      }
+      throw new Error(
+        `Timed out after ${timeoutMs}ms waiting for: ${description}${lastError ? ` (last error: ${lastError.message})` : ''}`,
+      );
+    };
+
+    const navigate = async (url) => {
+      const loaded = new Promise((resolve) => {
+        const listener = (msg) => {
+          if (msg.sessionId === mainSessionId && msg.method === 'Page.loadEventFired') {
+            eventListeners.delete(listener);
+            resolve();
+          }
+        };
+        eventListeners.add(listener);
+      });
+      await send('Page.navigate', { url }, mainSessionId);
+      await Promise.race([loaded, sleep(6000)]);
+    };
+
+    const setViewport = async (nextWidth, nextHeight) => {
+      await send('Emulation.setDeviceMetricsOverride', {
+        width: nextWidth,
+        height: nextHeight,
+        deviceScaleFactor: 1,
+        mobile: false,
+      }, mainSessionId);
+      await evaluate('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
+    };
+
+    const getCenterPoint = async (selector, { index = 0, sessionId = mainSessionId, timeoutMs = 4000 } = {}) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const point = await evaluate(
+          `(() => {
+            const el = document.querySelectorAll(${JSON.stringify(selector)})[${index}];
+            if (!el) return null;
+            const hoverContainer = el.closest('.gw-file-row, .gw-commit-row, .gw-wt-row, .gw-branch-row');
+            if (hoverContainer && hoverContainer !== el && typeof hoverContainer.focus === 'function') {
+              hoverContainer.focus({ preventScroll: true });
+            }
+            el.scrollIntoView({ block: 'center', inline: 'nearest' });
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) return null;
+            return {
+              x: rect.left + rect.width / 2,
+              y: rect.top + rect.height / 2,
+              width: rect.width,
+              height: rect.height,
+            };
+          })()`,
+          { sessionId },
+        );
+        if (point) return point;
+        await sleep(50);
+      }
+      throw new Error(`Element not found or zero-sized: ${selector}[${index}]`);
+    };
+
+    const moveMouse = async (x, y) => {
+      await send('Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x,
+        y,
+        button: 'none',
+        buttons: 0,
+        pointerType: 'mouse',
+      }, mainSessionId);
+    };
+
+    const hoverSelector = async (selector, { index = 0, sessionId = mainSessionId } = {}) => {
+      const pt = await getCenterPoint(selector, { index, sessionId });
+      await moveMouse(pt.x, pt.y);
+      return pt;
+    };
+
+    const clickSelector = async (selector, { index = 0, sessionId = mainSessionId } = {}) => {
+      const pt = await getCenterPoint(selector, { index, sessionId });
+      await moveMouse(pt.x, pt.y);
+      await send('Input.dispatchMouseEvent', {
+        type: 'mousePressed',
+        x: pt.x,
+        y: pt.y,
+        button: 'left',
+        clickCount: 1,
+        buttons: 1,
+        pointerType: 'mouse',
+      }, mainSessionId);
+      await send('Input.dispatchMouseEvent', {
+        type: 'mouseReleased',
+        x: pt.x,
+        y: pt.y,
+        button: 'left',
+        clickCount: 1,
+        buttons: 0,
+        pointerType: 'mouse',
+      }, mainSessionId);
+      return pt;
+    };
+
+    const insertText = async (text) => {
+      await send('Input.insertText', { text }, mainSessionId);
+    };
+
+    const waitForIframeSession = async (urlPrefix = 'about:srcdoc') => {
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline) {
+        const hit = attachedFrames.find((item) => item.targetInfo?.url === urlPrefix);
+        if (hit) return hit.sessionId;
+        await sleep(50);
+      }
+      throw new Error(`Timed out waiting for CDP auto-attach on iframe (${urlPrefix})`);
+    };
+
+    const closePage = async () => {
+      eventListeners.delete(onEvent);
+      await send('Target.closeTarget', { targetId }).catch(() => {});
+    };
+
+    return {
+      mainSessionId,
+      navigate,
+      setViewport,
+      evaluate,
+      waitFor,
+      hoverSelector,
+      clickSelector,
+      insertText,
+      waitForIframeSession,
+      getErrors: () => ({
+        consoleErrors: [...consoleErrors],
+        pageErrors: [...pageErrors],
+        failedRequests: [...failedRequests],
+      }),
+      close: closePage,
+    };
+  };
+
+  const close = async () => {
+    try {
+      await send('Browser.close');
+    } catch {
+      // ignore close error
+    }
+    try {
+      ws.close();
+    } catch {
+      // ignore close error
+    }
+    const exited = await Promise.race([
+      new Promise((resolve) => {
+        if (browserProc.exitCode !== null) resolve(true);
+        else browserProc.once('exit', () => resolve(true));
+      }),
+      sleep(2500).then(() => false),
+    ]);
+    if (!exited && browserProc.exitCode === null) {
+      browserProc.kill('SIGKILL');
+    }
+    fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 120 });
+  };
+
+  return { newPage, close };
+};
+
+const assertNoOverflow = async (page, label, { sessionId } = {}) => {
+  for (const width of [320, 360, 420, 560]) {
+    await page.setViewport(width, 760);
+    const metrics = await page.evaluate(
+      `(() => ({
+        docScroll: document.documentElement.scrollWidth,
+        docClient: document.documentElement.clientWidth,
+        bodyScroll: document.body.scrollWidth,
+        bodyClient: document.body.clientWidth,
+        appScroll: document.getElementById('app').scrollWidth,
+        appClient: document.getElementById('app').clientWidth,
+      }))()`,
+      sessionId ? { sessionId } : {},
+    );
+    assert.ok(
+      metrics.docScroll <= metrics.docClient,
+      `[${label}] ${width}px documentElement horizontal overflow: ${metrics.docScroll} > ${metrics.docClient}`,
+    );
+    assert.ok(
+      metrics.bodyScroll <= metrics.bodyClient,
+      `[${label}] ${width}px body horizontal overflow: ${metrics.bodyScroll} > ${metrics.bodyClient}`,
+    );
+    assert.ok(
+      metrics.appScroll <= metrics.appClient,
+      `[${label}] ${width}px #app horizontal overflow: ${metrics.appScroll} > ${metrics.appClient}`,
+    );
+  }
+  await page.setViewport(440, 760);
+};
+
+test('V2 E2E (mock fixture): responsive dark/light matrix, worktrees dock, branches, 26px graph, conflict loop, and persisted popovers', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'v2-e2e-mock-'));
+  const prefsDir = path.join(tempRoot, 'prefs');
+  const server = await spawnPanelServer({
+    preferencesDir: prefsDir,
+    env: { AG_GIT_FIXTURE: 'mock' },
+  });
+  const browser = await launchHeadlessBrowser({ width: 440, height: 760 });
+
+  t.after(async () => {
+    await browser.close();
+    await server.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  const page = await browser.newPage({ width: 440, height: 760 });
+  await page.navigate(`${server.url}/?fixture=mock&theme=dark`);
+  await page.waitFor(
+    '!document.getElementById("workbench")?.classList.contains("hidden") && document.querySelectorAll("[data-testid=worktree-row]").length === 3',
+    { description: 'V2 mock workbench initial load with 3 worktrees' },
+  );
+
+  // 确认 styles.css 正常加载
+  const stylesLoaded = await page.evaluate(`(() => {
+    const sheets = [...document.styleSheets];
+    const css = sheets.find((s) => typeof s.href === 'string' && s.href.includes('/styles.css'));
+    return Boolean(css && css.cssRules.length > 0);
+  })()`);
+  assert.equal(stylesLoaded, true, 'styles.css must load with non-empty CSS rules');
+
+  // 1) 320 / 360 / 420 / 560 响应式 × Dark / Light 双主题零横向溢出（覆盖三个标签）
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(`(() => {
+      document.documentElement.setAttribute('data-theme-mode', ${JSON.stringify(theme)});
+      document.documentElement.setAttribute('data-theme', ${JSON.stringify(theme)});
+    })()`);
+    await page.evaluate('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
+
+    await page.clickSelector('[data-testid="tab-changes"]');
+    await assertNoOverflow(page, `changes-${theme}`);
+
+    await page.clickSelector('[data-testid="tab-graph"]');
+    await page.waitFor('document.querySelectorAll("[data-testid=commit-row]").length > 0', { description: 'graph rows rendered' });
+    await assertNoOverflow(page, `graph-${theme}`);
+
+    await page.clickSelector('[data-testid="tab-branches"]');
+    await page.waitFor('document.querySelectorAll("[data-testid=branch-row-remote]").length > 0', { description: 'branch rows rendered' });
+    await assertNoOverflow(page, `branches-${theme}`);
+  }
+  await page.clickSelector('[data-testid="tab-changes"]');
+  await page.evaluate(`(() => {
+    document.documentElement.setAttribute('data-theme-mode', 'dark');
+    document.documentElement.setAttribute('data-theme', 'dark');
+  })()`);
+
+  // 2) Worktree 态势条：默认显示 3 项（main, feat/auth, fix/gap），折叠为 28px 单行摘要且偏好持久化
+  const initialWtNames = await page.evaluate(
+    '[...document.querySelectorAll("[data-testid=worktree-row] .gw-wt-name")].map((el) => el.textContent)',
+  );
+  assert.deepEqual(initialWtNames, ['main', 'feat/auth', 'fix/gap']);
+
+  await page.clickSelector('[data-testid="worktrees-toggle-btn"]');
+  await page.waitFor(
+    'document.querySelector("[data-testid=section-worktrees]").classList.contains("is-collapsed") && document.querySelector("[data-testid=section-worktrees-body]").classList.contains("hidden")',
+    { description: 'worktrees dock collapsed' },
+  );
+  const collapsedHeight = await page.evaluate(
+    'Math.round(document.querySelector("[data-testid=section-worktrees]").getBoundingClientRect().height)',
+  );
+  assert.ok(collapsedHeight >= 26 && collapsedHeight <= 32, `Collapsed worktrees dock height should be ~28px, got ${collapsedHeight}`);
+
+  // 等待防抖写入 prefs.json，刷新后确认折叠状态持久化
+  await sleep(260);
+  await page.navigate(`${server.url}/?fixture=mock&theme=dark`);
+  await page.waitFor(
+    '!document.getElementById("workbench")?.classList.contains("hidden") && document.querySelector("[data-testid=section-worktrees]").classList.contains("is-collapsed")',
+    { description: 'worktrees collapsed preference persisted across reload' },
+  );
+  await page.clickSelector('[data-testid="worktrees-toggle-btn"]');
+  await page.waitFor(
+    'document.querySelectorAll("[data-testid=worktree-row]").length === 3',
+    { description: 'worktrees dock expanded again' },
+  );
+  await sleep(260);
+
+  // 3) Worktree 切换视角（feat/auth -> 显示「回对话」-> 返回 main）与安全清理 fix/gap
+  await page.clickSelector('[data-testid="worktree-row"][data-worktree-path="D:/mock-workspace/antigravity-git-worktree-auth"]');
+  await page.waitFor(
+    'Boolean(document.querySelector("[data-testid=header-return-conversation-btn]")) && document.querySelector("[data-testid=header-branch-btn]")?.textContent?.includes("feat/auth")',
+    { description: 'inspecting feat/auth shows back-to-chat button' },
+  );
+  await page.clickSelector('[data-testid="header-return-conversation-btn"]');
+  await page.waitFor(
+    '!document.querySelector("[data-testid=header-return-conversation-btn]") && document.querySelector("[data-testid=header-branch-btn]")?.textContent?.includes("main")',
+    { description: 'returned to conversation worktree main' },
+  );
+
+  // 安全清理 fix/gap（验证删除本地分支复选框默认勾选）
+  await page.clickSelector('[data-testid="worktree-row"][data-worktree-path="D:/mock-workspace/antigravity-git-worktree-gap"] [data-testid="worktree-clean-btn"]');
+  await page.waitFor('!document.querySelector("[data-testid=modal-overlay]").classList.contains("hidden")', {
+    description: 'clean worktree confirm modal opened',
+  });
+  const deleteBranchChecked = await page.evaluate(
+    'Boolean(document.querySelector("[data-testid=modal-checkbox]")?.checked)',
+  );
+  assert.equal(deleteBranchChecked, true, 'delete-branch checkbox must be checked by default');
+  await page.clickSelector('[data-testid="modal-confirm-btn"]');
+  await page.waitFor(
+    'document.querySelectorAll("[data-testid=worktree-row]").length === 2',
+    { description: 'fix/gap removed from worktrees dock' },
+  );
+
+  // 4) 分支标签页：顶栏分支胶囊切换并聚焦搜索 -> 过滤 V1 -> 检出 origin/V1 -> 检出 origin/feature/v1-auth（Review Focus #1）-> 新建分支
+  await page.clickSelector('[data-testid="header-branch-btn"]');
+  await page.waitFor(
+    '!document.getElementById("tab-panel-branches").classList.contains("hidden") && document.querySelectorAll("[data-testid=branch-row-remote]").length >= 3',
+    { description: 'branches tab opened via header branch pill' },
+  );
+  await page.waitFor(
+    'document.activeElement?.dataset?.testid === "branches-search-input"',
+    { description: 'branch search input auto-focused' },
+  );
+  await page.insertText('V1');
+  await page.waitFor(
+    'document.querySelectorAll("[data-testid=branch-row-remote]").length === 2',
+    { description: 'filtered remote branches matching V1' },
+  );
+
+  // 检出 origin/V1 -> 本地跟踪分支 V1 创建并激活
+  await page.clickSelector('[data-testid="branch-row-remote"][data-branch-name="origin/V1"] [data-testid="branch-remote-checkout-btn"]');
+  await page.waitFor(
+    'document.querySelector("[data-testid=header-branch-btn]")?.textContent?.trim() === "V1"',
+    { description: 'origin/V1 checked out as local branch V1' },
+  );
+
+  // Review Focus #1: 检出含斜杠的 origin/feature/v1-auth -> 本地分支必须为 feature/v1-auth 而非 feature
+  await page.clickSelector('[data-testid="branches-search-clear"]');
+  await page.clickSelector('[data-testid="branches-search-input"]');
+  await page.insertText('v1-auth');
+  await page.waitFor(
+    'Boolean(document.querySelector(\'[data-testid="branch-row-remote"][data-branch-name="origin/feature/v1-auth"]\'))',
+    { description: 'origin/feature/v1-auth visible' },
+  );
+  await page.clickSelector('[data-testid="branch-row-remote"][data-branch-name="origin/feature/v1-auth"] [data-testid="branch-remote-checkout-btn"]');
+  await page.waitFor(
+    'document.querySelector("[data-testid=header-branch-btn]")?.textContent?.trim() === "feature/v1-auth"',
+    { description: 'origin/feature/v1-auth checked out with full slashed name feature/v1-auth' },
+  );
+  const hasTruncatedFeatureBranch = await page.evaluate(
+    'Boolean(document.querySelector(\'[data-testid="branch-row-local"][data-branch-name="feature"]\'))',
+  );
+  assert.equal(hasTruncatedFeatureBranch, false, 'Must NOT truncate origin/feature/v1-auth to "feature"');
+
+  // + 新建分支弹窗创建并切换
+  await page.clickSelector('[data-testid="branches-search-clear"]');
+  await page.clickSelector('[data-testid="branches-new-btn"]');
+  await page.waitFor('!document.querySelector("[data-testid=modal-overlay]").classList.contains("hidden")', {
+    description: 'create branch modal opened',
+  });
+  await page.clickSelector('[data-testid="modal-input"]');
+  await page.insertText('feat/e2e-branch');
+  await page.clickSelector('[data-testid="modal-confirm-btn"]');
+  await page.waitFor(
+    'document.querySelector("[data-testid=header-branch-btn]")?.textContent?.trim() === "feat/e2e-branch"',
+    { description: 'newly created branch active' },
+  );
+
+  // 5) 图谱标签页：26px 行高对齐、SVG 连续无断口、行悬停与详情卡暴露 Cherry-pick 按钮
+  await page.clickSelector('[data-testid="tab-graph"]');
+  await page.waitFor('document.querySelectorAll("[data-testid=commit-row]").length >= 4', {
+    description: 'graph tab loaded',
+  });
+  const graphMetrics = await page.evaluate(`(() => {
+    const rows = [...document.querySelectorAll('[data-testid="commit-row"]')];
+    const rowHeights = rows.map((r) => Math.round(r.getBoundingClientRect().height));
+    const svgHeights = rows.map((r) => r.querySelector('svg.gw-graph')?.getAttribute('height'));
+    return { rowHeights, svgHeights };
+  })()`);
+  assert.ok(graphMetrics.rowHeights.every((h) => h === 26), `Expected all commit rows to be 26px tall, got ${JSON.stringify(graphMetrics.rowHeights)}`);
+  assert.ok(graphMetrics.svgHeights.every((h) => h === '26'), `Expected all graph SVGs height="26", got ${JSON.stringify(graphMetrics.svgHeights)}`);
+
+  // 展开 merge 提交校验占位 SVG 竖线贯穿 0 -> 26
+  await page.clickSelector('[data-testid="commit-row"]', { index: 0 });
+  await page.waitFor('document.querySelectorAll("[data-testid=commit-file-row]").length >= 1', {
+    description: 'expanded commit files in graph',
+  });
+  const expandedSvgCheck = await page.evaluate(`(() => {
+    const paths = [...document.querySelectorAll('[data-testid="commit-file-row"] svg.gw-graph-placeholder path')];
+    return {
+      count: paths.length,
+      allContinuous: paths.every((p) => /^M \\d+ 0 V 26$/.test(p.getAttribute('d') || '')),
+    };
+  })()`);
+  assert.ok(expandedSvgCheck.count > 0, 'Expanded commit file row must render vertical SVG guide path');
+  assert.equal(expandedSvgCheck.allContinuous, true, 'Placeholder vertical SVG path must span y=0 to y=26 continuously');
+
+  // 悬停普通提交行暴露 Cherry-pick 按钮；打开详情卡暴露 Cherry-pick 按钮
+  await page.hoverSelector('[data-testid="commit-row"]', { index: 1 });
+  const rowCherryPickVisible = await page.waitFor(`(() => {
+    const btn = document.querySelectorAll('[data-testid="commit-row"]')[1]?.querySelector('[data-testid="commit-cherry-pick-btn"]');
+    if (!btn) return false;
+    const rect = btn.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  })()`, { description: 'row hover exposes cherry-pick button' });
+  assert.equal(rowCherryPickVisible, true);
+
+  const detailBtnTarget = await page.evaluate(`(() => {
+    const row = document.querySelectorAll('[data-testid="commit-row"]')[1];
+    return row?.dataset?.commitSha || null;
+  })()`);
+  assert.ok(detailBtnTarget, 'Second commit row should exist');
+  await page.clickSelector(`[data-testid="commit-row"][data-commit-sha="${detailBtnTarget}"] [data-testid="commit-detail-btn"]`);
+  await page.waitFor(
+    '!document.querySelector("[data-testid=commit-popover]").classList.contains("hidden") && Boolean(document.querySelector("[data-testid=popover-cherry-pick-btn]"))',
+    { description: 'commit popover exposes cherry-pick button' },
+  );
+  await page.clickSelector('[data-testid="popover-close-btn"]');
+
+  // 6) 冲突闭环：合并 origin/conflict-demo -> 冲突横幅 -> AI 解决（剪贴板降级提示）-> 逐文件标记为已解决 -> 继续解锁完成 -> 再次触发并中止恢复
+  await page.clickSelector('[data-testid="tab-branches"]');
+  await page.waitFor(
+    'Boolean(document.querySelector(\'[data-testid="branch-row-remote"][data-branch-name="origin/conflict-demo"]\'))',
+    { description: 'origin/conflict-demo visible in branches tab' },
+  );
+  await page.clickSelector('[data-testid="branch-row-remote"][data-branch-name="origin/conflict-demo"] [data-testid="branch-remote-merge-btn"]');
+  await page.waitFor('!document.querySelector("[data-testid=modal-overlay]").classList.contains("hidden")', {
+    description: 'merge conflict-demo confirm modal opened',
+  });
+  await page.clickSelector('[data-testid="modal-confirm-btn"]');
+  await page.waitFor(
+    '!document.getElementById("conflict-banner").classList.contains("hidden") && Boolean(document.querySelector("[data-testid=conflict-ai-resolve-btn]"))',
+    { description: 'conflict banner shown after merging origin/conflict-demo' },
+  );
+  // 冲突横幅显示时同样在 320px–560px 下零横向溢出
+  await assertNoOverflow(page, 'conflict-banner-dark');
+
+  // 点击 AI 解决 -> 剪贴板降级轻提示
+  await page.clickSelector('[data-testid="conflict-ai-resolve-btn"]');
+  await page.waitFor(
+    'Boolean(document.querySelector("[data-testid=toast-info], [data-testid=toast-warning]"))',
+    { description: 'AI resolve clipboard fallback toast displayed' },
+  );
+  const aiToastText = await page.evaluate(
+    '(document.querySelector("[data-testid=toast-info]") || document.querySelector("[data-testid=toast-warning]"))?.textContent || ""',
+  );
+  assert.match(aiToastText, /(已复制冲突解决提示词|复制提示词失败|Copied conflict prompt|Failed to copy prompt)/);
+
+  // 继续按钮在仍有冲突文件时禁用
+  const continueDisabledBefore = await page.evaluate(
+    'document.querySelector("[data-testid=conflict-continue-btn]")?.disabled',
+  );
+  assert.equal(continueDisabledBefore, true, 'Continue button must remain disabled while conflicts exist');
+
+  // 切到变更标签页，逐文件点击「标记为已解决」
+  await page.clickSelector('[data-testid="tab-changes"]');
+  await page.waitFor(
+    'document.querySelectorAll("[data-testid=file-mark-resolved-btn]").length >= 1',
+    { description: 'conflicted file rows with mark-resolved button visible' },
+  );
+  while (await page.evaluate('document.querySelectorAll("[data-testid=file-mark-resolved-btn]").length') > 0) {
+    await page.clickSelector('[data-testid="file-mark-resolved-btn"]', { index: 0 });
+    await sleep(120);
+  }
+  await page.waitFor(
+    'document.querySelector("[data-testid=conflict-continue-btn]") && !document.querySelector("[data-testid=conflict-continue-btn]").disabled',
+    { description: 'Continue button unlocked after resolving all conflicted files' },
+  );
+  await page.clickSelector('[data-testid="conflict-continue-btn"]');
+  await page.waitFor(
+    'document.getElementById("conflict-banner").classList.contains("hidden")',
+    { description: 'conflict banner hidden after Continue' },
+  );
+
+  // 再次触发冲突并演练中止确认弹窗
+  await page.clickSelector('[data-testid="tab-branches"]');
+  await page.clickSelector('[data-testid="branch-row-remote"][data-branch-name="origin/conflict-demo"] [data-testid="branch-remote-merge-btn"]');
+  await page.waitFor('!document.querySelector("[data-testid=modal-overlay]").classList.contains("hidden")', {
+    description: 'second merge confirm modal',
+  });
+  await page.clickSelector('[data-testid="modal-confirm-btn"]');
+  await page.waitFor(
+    '!document.getElementById("conflict-banner").classList.contains("hidden") && Boolean(document.querySelector("[data-testid=conflict-abort-btn]"))',
+    { description: 'conflict banner shown again' },
+  );
+  await page.clickSelector('[data-testid="conflict-abort-btn"]');
+  await page.waitFor('document.querySelector("[data-testid=modal-dialog]").classList.contains("is-danger")', {
+    description: 'abort danger confirm modal opened',
+  });
+  await page.clickSelector('[data-testid="modal-confirm-btn"]');
+  await page.waitFor(
+    'document.getElementById("conflict-banner").classList.contains("hidden")',
+    { description: 'conflict banner hidden after Abort' },
+  );
+
+  // 7) 顶栏「更新 ▾」分体菜单与「⚙」设置菜单偏好持久化
+  await page.clickSelector('[data-testid="header-update-menu-btn"]');
+  await page.waitFor('!document.getElementById("header-menu").classList.contains("hidden")', {
+    description: 'update split menu opened',
+  });
+  await page.clickSelector('[data-testid="header-strategy-rebase"]');
+  await sleep(160);
+  await page.clickSelector('[data-testid="header-update-menu-btn"]');
+  await page.waitFor('document.querySelector("[data-testid=header-strategy-rebase]")?.getAttribute("aria-checked") === "true"', {
+    description: 'rebase strategy selected',
+  });
+  await page.clickSelector('[data-testid="header-autostash-toggle"]');
+  await sleep(160);
+
+  await page.clickSelector('[data-testid="header-settings-btn"]');
+  await page.waitFor('Boolean(document.querySelector("[data-testid=header-autofetch-60]"))', {
+    description: 'settings menu opened',
+  });
+  await page.clickSelector('[data-testid="header-autofetch-60"]');
+  await sleep(300);
+
+  // 校验 prefs.json 真实落盘，并通过 reload 验证 UI 恢复
+  const persistedPrefs = JSON.parse(fs.readFileSync(path.join(prefsDir, 'prefs.json'), 'utf8'));
+  assert.equal(persistedPrefs.defaultUpdateStrategy, 'rebase');
+  assert.equal(persistedPrefs.autoStashOnUpdate, false);
+  assert.equal(persistedPrefs.autoFetchIntervalSec, 60);
+
+  await page.navigate(`${server.url}/?fixture=mock&theme=dark`);
+  await page.waitFor(
+    '!document.getElementById("workbench")?.classList.contains("hidden")',
+    { description: 'reloaded mock workbench' },
+  );
+  await page.clickSelector('[data-testid="header-settings-btn"]');
+  await page.waitFor('Boolean(document.querySelector("[data-testid=header-autofetch-60]"))', {
+    description: 'settings menu reopened after reload',
+  });
+  const afterReloadPrefsUi = await page.evaluate(`({
+    autoFetch60: document.querySelector('[data-testid="header-autofetch-60"]')?.getAttribute('aria-checked'),
+    strategyRebase: document.querySelector('[data-testid="header-settings-strategy-rebase"]')?.getAttribute('aria-checked'),
+    autoStash: document.querySelector('[data-testid="header-settings-autostash-toggle"]')?.getAttribute('aria-checked'),
+  })`);
+  assert.deepEqual(afterReloadPrefsUi, {
+    autoFetch60: 'true',
+    strategyRebase: 'true',
+    autoStash: 'false',
+  });
+
+  const errors = page.getErrors();
+  assert.deepEqual(errors.consoleErrors, [], `Console errors: ${errors.consoleErrors.join('; ')}`);
+  assert.deepEqual(errors.pageErrors, [], `Page errors: ${errors.pageErrors.join('; ')}`);
+  assert.deepEqual(errors.failedRequests, [], `Failed HTTP requests: ${JSON.stringify(errors.failedRequests)}`);
+  await page.close();
+});
+
+test('V2 E2E (real temp repos): single-worktree auto-hide and stale selectedWorktreePath graceful fallback', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'v2-e2e-real-'));
+  const singleRepo = path.join(tempRoot, 'single-wt-repo');
+  const multiRepo = path.join(tempRoot, 'multi-wt-repo');
+  const linkedWt = path.join(tempRoot, 'multi-wt-linked');
+
+  await initConfiguredRepo(singleRepo, 'main');
+  writeRepoFile(singleRepo, 'README.md', '# single\n');
+  await execGit(['add', '-A'], singleRepo);
+  await execGit(['commit', '-m', 'chore: single init'], singleRepo);
+
+  await initConfiguredRepo(multiRepo, 'main');
+  writeRepoFile(multiRepo, 'README.md', '# multi\n');
+  await execGit(['add', '-A'], multiRepo);
+  await execGit(['commit', '-m', 'chore: multi init'], multiRepo);
+  await execGit(['worktree', 'add', '-b', 'feat/linked', linkedWt, 'HEAD'], multiRepo);
+
+  const singleServer = await spawnPanelServer({
+    workspacePaths: [singleRepo],
+    preferencesDir: path.join(tempRoot, 'prefs-single'),
+  });
+
+  // 借助带 ?sdk=1 的 srcdoc iframe 测单仓与多仓切换及外部删除 Worktree 回退
+  let hostProxyUrl = '';
+  const multiServer = await spawnPanelServer({
+    workspacePaths: [multiRepo],
+    preferencesDir: path.join(tempRoot, 'prefs-multi'),
+  });
+  const hostProxyServer = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || '/', hostProxyUrl || 'http://127.0.0.1');
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type',
+      });
+      res.end();
+      return;
+    }
+    if (reqUrl.pathname === '/host.html') {
+      const rawHtml = await (await fetch(`${multiServer.url}/`)).text();
+      const srcdocHtml = rawHtml
+        .replace('<head>', `<head>\n  <base href="${hostProxyUrl}/" />`)
+        .replace('/preload.js', `/preload.js?sdk=1&workspaces=${encodeURIComponent(JSON.stringify([toFileUri(multiRepo)]))}`);
+      const escapedSrcdoc = srcdocHtml.replaceAll('&', '&amp;').replaceAll('"', '&quot;');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!DOCTYPE html><html><head><meta charset="utf-8"/></head><body style="margin:0;overflow:hidden"><iframe id="sidecar-frame" sandbox="allow-scripts" style="display:block;width:100%;height:100vh;border:0" srcdoc="${escapedSrcdoc}"></iframe></body></html>`);
+      return;
+    }
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const bodyBuffer = Buffer.concat(chunks);
+    const upstreamAbort = new AbortController();
+    res.once('close', () => {
+      if (!res.writableEnded) upstreamAbort.abort();
+    });
+    try {
+      const upstreamRes = await fetch(`${multiServer.url}${reqUrl.pathname}${reqUrl.search}`, {
+        method: req.method,
+        headers: {
+          Origin: multiServer.url,
+          ...(req.headers['content-type'] ? { 'Content-Type': String(req.headers['content-type']) } : {}),
+        },
+        body: req.method === 'POST' ? bodyBuffer : undefined,
+        signal: upstreamAbort.signal,
+      });
+      const payloadBuf = Buffer.from(await upstreamRes.arrayBuffer());
+      if (res.destroyed) return;
+      const headers = {
+        'Content-Type': upstreamRes.headers.get('content-type') || 'application/octet-stream',
+        'Cache-Control': upstreamRes.headers.get('cache-control') || 'no-store',
+      };
+      if (reqUrl.pathname.startsWith('/api/')) {
+        headers['Access-Control-Allow-Origin'] = '*';
+        headers['Access-Control-Allow-Methods'] = 'POST, OPTIONS';
+        headers['Access-Control-Allow-Headers'] = 'Content-Type';
+      }
+      res.writeHead(upstreamRes.status, headers);
+      res.end(payloadBuf);
+    } catch {
+      if (!res.headersSent && !res.destroyed) {
+        res.writeHead(502, { 'Access-Control-Allow-Origin': '*' });
+        res.end();
+      }
+    }
+  });
+  await new Promise((resolve) => hostProxyServer.listen(0, '127.0.0.1', resolve));
+  hostProxyUrl = `http://127.0.0.1:${hostProxyServer.address().port}`;
+
+  const browser = await launchHeadlessBrowser({ width: 420, height: 720 });
+  t.after(async () => {
+    await browser.close();
+    hostProxyServer.closeAllConnections?.();
+    await new Promise((resolve) => hostProxyServer.close(() => resolve()));
+    await multiServer.close();
+    await singleServer.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  // A) 单 Worktree 仓库：Worktrees 态势条自动隐藏且高度为 0
+  const singlePage = await browser.newPage({ width: 420, height: 720 });
+  await singlePage.navigate(singleServer.url);
+  await singlePage.waitFor(
+    '!document.getElementById("workbench")?.classList.contains("hidden")',
+    { description: 'single-worktree repo loaded' },
+  );
+  const singleDockState = await singlePage.evaluate(`(() => {
+    const dock = document.getElementById('section-worktrees');
+    return {
+      hidden: dock.classList.contains('hidden'),
+      height: dock.getBoundingClientRect().height,
+    };
+  })()`);
+  assert.deepEqual(singleDockState, { hidden: true, height: 0 }, 'Single-worktree repo must auto-hide worktrees dock');
+  const singleErrors = singlePage.getErrors();
+  assert.deepEqual(singleErrors.consoleErrors, []);
+  assert.deepEqual(singleErrors.pageErrors, []);
+  assert.deepEqual(singleErrors.failedRequests, []);
+  await singlePage.close();
+
+  // B) Review Focus #5: 选中 linked worktree 后外部删除它，刷新必须优雅回退至主对话工作树且无错误
+  const iframePage = await browser.newPage({ width: 420, height: 720 });
+  await iframePage.navigate(`${hostProxyUrl}/host.html`);
+  const iframeSessionId = await iframePage.waitForIframeSession('about:srcdoc');
+  await iframePage.waitFor(
+    '!document.getElementById("workbench")?.classList.contains("hidden") && document.querySelectorAll("[data-testid=worktree-row]").length === 2',
+    { sessionId: iframeSessionId, description: 'multi-worktree real repo loaded inside opaque iframe' },
+  );
+
+  // 点击切换到 linked worktree（feat/linked）
+  await iframePage.evaluate(
+    `document.querySelectorAll('[data-testid="worktree-row"]')[1].click()`,
+    { sessionId: iframeSessionId },
+  );
+  await iframePage.waitFor(
+    'Boolean(document.querySelector("[data-testid=header-return-conversation-btn]")) && document.querySelector("[data-testid=header-branch-btn]")?.textContent?.trim() === "feat/linked"',
+    { sessionId: iframeSessionId, description: 'switched to linked worktree feat/linked' },
+  );
+
+  // 模拟外部删除该 Worktree 后触发面板手动刷新
+  await execGit(['worktree', 'remove', linkedWt], multiRepo);
+  await iframePage.clickSelector('[data-testid="tab-graph"]', { sessionId: iframeSessionId });
+  await iframePage.waitFor(
+    'Boolean(document.querySelector("[data-testid=graph-refresh-btn]"))',
+    { sessionId: iframeSessionId, description: 'graph tab refresh button visible' },
+  );
+  await iframePage.evaluate(
+    'document.querySelector("[data-testid=graph-refresh-btn]").click()',
+    { sessionId: iframeSessionId },
+  );
+  await iframePage.waitFor(
+    '!document.querySelector("[data-testid=header-return-conversation-btn]") && document.querySelector("[data-testid=header-branch-btn]")?.textContent?.trim() === "main" && document.getElementById("section-worktrees").classList.contains("hidden")',
+    { sessionId: iframeSessionId, description: 'gracefully fell back to main conversation worktree after stale removal', timeoutMs: 12_000 },
+  );
+  const fallbackToast = await iframePage.evaluate(
+    'document.querySelector("[data-testid=toast-info]")?.textContent || ""',
+    { sessionId: iframeSessionId },
+  );
+  assert.match(fallbackToast, /(已自动切回当前对话工作树|Returned to the current conversation worktree)/);
+
+  const iframeErrors = iframePage.getErrors();
+  assert.deepEqual(iframeErrors.consoleErrors, [], `Iframe console errors: ${iframeErrors.consoleErrors.join('; ')}`);
+  assert.deepEqual(iframeErrors.pageErrors, [], `Iframe page errors: ${iframeErrors.pageErrors.join('; ')}`);
+  assert.deepEqual(iframeErrors.failedRequests, [], `Iframe failed HTTP requests: ${JSON.stringify(iframeErrors.failedRequests)}`);
+  await iframePage.close();
+});

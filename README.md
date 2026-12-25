@@ -98,30 +98,42 @@ node sidecars/panel/main.mjs
 - **文件系统自动同步：** 监听 `.git` 元数据与工作区文件变更。你在终端里执行任意 Git 命令，面板都会自动刷新。
 - **常驻存储库列表：** 顶部常驻列出当前 Workspace 命中的所有 Repository、对应分支以及当前仓库的同步状态（例如 `0↓ 2↑`）。多仓库场景下点击行即可切换；点击同步状态可直接同步或发布分支，工作区里未提交的改动不受影响。
 
-## 核心功能
+## 核心功能（V2 紧凑工作台）
 
-### 更改（上半区）
+面向 `320px–560px` 窄幅 `Auxiliary Pane`，V2 采用 **A + C 紧凑融合布局**：双行紧凑顶栏 + 冲突横幅（按需）+ 智能折叠 Worktree 态势条 + 三标签专注工作区（`变更 / 图谱 / 分支`）。
 
-- **状态自适应主按钮：** 输入提交说明后按 `Ctrl/Cmd + Enter` 提交。有已暂存文件时直接提交；只有未暂存更改时，确认后暂存全部再提交；工作区干净时，按 VS Code 顺序切换为「发布分支」或「同步更改（`N↓ M↑`）」。同步先执行 `git pull --ff-only`，之后仍领先上游再推送；本地与远端分叉时直接中止并提示到终端合并，不改动仓库。
-- **分组暂存与安全确认：** 支持单文件或按分组暂存、取消暂存。放弃已跟踪更改和永久删除未跟踪文件之前都会弹窗确认。
-- **大仓库防护：** 提交输入框固定在顶部，文件多时仅滚动文件列表。分组超过 `500` 行时启用可视区虚拟滚动；变更超过 `5000` 条时截断并只显示前 `5000` 条，文件监听触发的刷新至少间隔 `15` 秒。
-- **进度反馈：** Git 操作执行期间在标题栏底边显示移动进度条，成功不弹打扰提示，失败才弹出错误提示。
+### 紧凑顶栏与更新引擎（IDEA / GitToolBox 风格）
 
-### 提交图表（下半区）
+- **仓库与 Worktree 角色指示：** 单仓静态展示、多仓下拉切换；显示当前 `Worktree` 身份（`主` / `对话` / `查看中`），临时查看其他 Worktree 时出现 **`↩ 回对话`** 一键返回。
+- **GitToolBox 实时同步提醒与定时后台 Fetch：** 默认每 `3 分钟` 静默执行 `git fetch --all --prune`（可在右上角 `⚙` 菜单调整为 `1 / 3 / 5 / 10 分钟 / 关闭`），在顶栏实时展示 `↓N`（落后，点击更新）与 `↑M`（领先，点击推送）。
+- **真正可用的「更新 ▾」分体按钮：** 支持 **`Merge`**、**`Rebase`**、**`仅快进 (ff-only)`** 三种策略及 **`Auto-Stash` 自动暂存/恢复** 开关并持久化偏好；无上游或游离 HEAD 时提供快捷「发布」与清晰禁用原因。
 
-- **VS Code 泳道布局：** 泳道算法移植自 VS Code 的 `scmHistory.ts`，配色与引用徽标归组规则一致。支持「自动」（当前分支及其上游）与「全部」（所有分支与标签）两种范围切换。
-- **传出与传入的更改：** 领先上游时在 `HEAD` 上方显示「传出的更改」，落后上游时在合并基上方显示「传入的更改」，点击可展开相对合并基的改动文件列表。
-- **紧凑顶栏操作：** 依次提供转到当前提交、提取（`git fetch --all --prune`）、拉取（`git pull --ff-only`）、推送、刷新，以及 `⋯` 菜单（提交搜索、全部折叠、中英文界面切换）。
-- **原地展开与提交详情卡：** 点击提交行原地展开改动的全部文件。点击行尾详情按钮打开最小遮挡提交详情卡，包含作者与共同作者、相对与绝对时间、Markdown 渲染的提交说明、增删行数统计、引用胶囊和一键复制完整 SHA。
+### 智能 Worktree 态势条（A + C 融合）
 
-### 明暗主题与原生文件打开
+- **单 Worktree 自动隐藏（`0px`），多 Worktree 紧凑展示：** 汇总 `待合并`、`可清理`、`已失效` 数量，支持一键折叠为 `28px` 单行摘要并记忆折叠偏好。
+- **8 级生命周期状态机与安全清理：** 清晰区分已失效、冲突中、主工作树、进行中（含脏态补充 `+N 待合并` 与 `↗ 合并`）、待合并、待上传、可清理与干净；点击条目切换查看视角，`✕ 清理` 仅对干净、已合并、非主、非当前对话、未锁定的 Worktree 开放（默认勾选安全删除本地分支 `git branch -d`），失效条目支持标题栏 **`Prune`**。
+- **失效优雅回退：** 当正在查看的 Worktree 在外部被删除后刷新，自动回退到当前对话关联的默认 Worktree 并给出轻提示。
+
+### 三标签专注工作区
+
+- **变更（Working Tree Changes）：** 去重双标题、自适应提交说明框（`Ctrl/Cmd + Enter`）、智能主按钮（提交 / 自动暂存全部并提交 / 发布分支 / 同步更改）；`合并冲突` 分组置顶并提供 **`标记为已解决`**（`git add`）；`26px` 舒适行高、`MM` 双态保护、安全放弃与未跟踪文件危险删除确认、`>500` 行虚拟滚动及 `5000` 条变更截断防护。
+- **图谱（Commit Graph）：** 泳道算法移植自 VS Code `scmHistory.ts`，升级至 **`26px` 行高**；支持「自动 / 全部」范围、「传入 / 传出的更改」虚线行、原地展开文件列表、最小遮挡 Markdown 提交详情卡（含作者、共同作者、增删统计、复制完整 SHA），并在**提交行悬停与详情卡内新增 `Cherry-pick` 入口**。
+- **分支（Branches）：** 即时名称搜索过滤、**`+ 新建分支`** 弹窗、可折叠 `本地分支` / `远端分支` 分组与 `wt:` Worktree 占用标识；支持切本地分支、将远端分支（如 `origin/V1`、`origin/feature/v1-auth`）**保留完整斜杠名一键检出为本地跟踪分支**、`Merge` 与安全删除（未合并时二次确认强制删除 `-D`）。
+
+### 冲突闭环与 AI 解冲突
+
+- 发生 `merge` / `cherry-pick` / `rebase` / `stash-pop` 冲突或遗留 `antigravity-update-autostash` 时自动弹出顶部冲突横幅。
+- 提供 **`✦ AI 解决`**（优先经官方 `agentapi send-message` 发送结构化冲突上下文到当前对话，不可用或 Standalone 模式下自动复制提示词到剪贴板并轻提示）、在冲突清零后解锁 **`继续`**、以及带二次确认的 **`中止`** 恢复。
+
+### 视觉系统与原生文件打开
 
 <p align="center">
-  <img src="./docs/images/themes-zh.png" width="100%" alt="浅色主题（左）与深色主题（右）实拍对比，展示常驻存储库列表、更改区与原地展开两个文件的提交图表" />
+  <img src="./docs/images/themes-zh.png" width="100%" alt="浅色主题（左）与深色主题（右）实拍对比" />
 </p>
 
-- **跟随宿主主题：** 颜色取自宿主注入的 CSS 变量，配合 1×1 Canvas 亮度检测自动同步浅色、深色与高对比度主题。成功、警告、错误三种状态色自动校正到与背景至少 `4.5:1` 的对比度。
-- **宿主原生打开文件：** 点击更改区或提交里的文件，统一调用宿主 `fileView` 在辅助栏中打开。文件与文件夹图标来自 `vscode-icons`。
+- **统一 `1.5px` 圆角线性图标与现代排版：** 全量替换为内联 SVG `1.5px` 线性图标与 **12 类低饱和线性文件类别图标**（消除旧图标库与 `<img src>` 闪烁）；优化中英混排字体栈、`tabular-nums` 等宽数字、`6px–8px` 柔和圆角与 `color-mix` 半透明语义胶囊。
+- **跟随宿主主题与 WCAG 对比度校正：** 读取宿主注入 CSS 变量并配合 1×1 Canvas 亮度检测自动同步浅色 / 深色主题，语义状态色自动校正至与背景至少 `4.5:1` 对比度。
+- **宿主原生打开文件：** 点击更改区或提交展开的文件，统一调用宿主 `fileView` 在辅助栏中打开。
 
 ## 浏览器独立预览与环境变量
 
@@ -135,7 +147,7 @@ node sidecars/panel/main.mjs /path/to/repo-a /path/to/repo-b
 
 | URL 参数                    | 说明                                                                            |
 | --------------------------- | ------------------------------------------------------------------------------- |
-| `fixture=mock`              | 使用内置内存演示数据（`antigravity-git-worktree` 与 `docs-portal`）             |
+| `fixture=mock`              | 使用内置内存演示数据（多 Worktree `main` / `feat/auth` / `fix/gap`、分支与冲突演示） |
 | `theme=dark`、`theme=light` | 在独立预览模式中指定深色或浅色主题                                              |
 | `sdk=1`                     | 注入模拟的 `window.sidecar`，用于调试 `theme-change` 与 `workspace-change` 消息 |
 
@@ -148,21 +160,26 @@ node sidecars/panel/main.mjs /path/to/repo-a /path/to/repo-b
 
 ## 刻意不做的事
 
-为了保持窄幅辅助栏的轻量与稳定，当前 V1 版本明确不包含以下能力（完整清单见 [docs/spec.md](./docs/spec.md#13-明确不在-v1-范围)）：
+为了保持窄幅辅助栏的安全、轻量与可预测，以下边界持续生效（详见 [ADR 0001](./docs/adr/0001-pure-official-sidecar-and-scope-focus.md) 与 [V2 设计规格](./docs/superpowers/specs/2026-12-25-git-workbench-v2-design.md)）：
 
-- **Worktree 与分支切换：** 不负责新建、锁定、删除 Worktree 或切换分支。Worktree 和对话切换由 Antigravity 宿主承担，切换分支请使用终端或 IDE。
+- **CDP 或非公开宿主注入：** 不连接 `DevToolsActivePort`，不修改宿主渲染进程，也不向 Antigravity 自带「概括（Overview）」面板注入自定义窗口。
 - **内建 Diff 查看器：** 查看文件统一交给宿主原生 `fileView`。
-- **复杂历史改写操作：** 不支持行级或 Hunk 级暂存、Stash、Rebase、`--amend` 和 Force Push。需要这些操作时请直接使用终端 Git CLI。
-- **CDP 或非公开宿主注入：** 不连接 `DevToolsActivePort`，不修改宿主渲染进程（见 [ADR 0001](./docs/adr/0001-pure-official-sidecar-and-scope-focus.md)）。
+- **高风险历史改写与强删：** 不支持强制推送（`--force` / `--force-with-lease`）、`--force` 移除 Worktree、交互式 Rebase 或行级/Hunk 级局部暂存。
+- **面板内新建 Worktree：** 新建 Worktree 继续由 Antigravity 对话创建承担。
+
+## 路线图 / TODO
+
+- **Git Flow（高优先级 TODO）：** 保持零外部依赖，通过纯 `git` 命令读写 `.git/config` 中的 `gitflow.*` 配置，支持仓库初始化及 `feature / release / hotfix` 分支的开始与完成。
+- **可选增强：** 面板内新建 Worktree、分支批量清理、Stash 队列查看与管理、Cherry-pick 合并提交 `-m` 支持。
 
 ## 项目状态与开发
 
-**当前状态：** `v0.1.0`，积极维护中。V1 架构规格定义的全部能力已实现，包含单元测试、真实多仓库后端集成测试与无头浏览器端到端测试。
+**当前状态：** `v0.1.0` — V2 Git & Worktree 紧凑工作台已实现，包含单元测试、真实多 Worktree 后端集成测试与无头浏览器端到端测试。
 
 <details>
 <summary>运行测试（无需 npm install）</summary>
 
-全部测试使用 Node.js 内置 `node:test`。浏览器端到端测试需要 Node.js `>= 22`（使用内置 `WebSocket` 与 `fetch`）以及本机安装的 Microsoft Edge 或 Google Chrome。
+全部测试使用 Node.js 内置 `node:test`。浏览器端到端测试需要 Node.js `>= 22`（使用内置 `WebSocket` 与 `fetch`）以及本机安装的 Google Chrome 或 Microsoft Edge。
 
 ```bash
 # 运行全部三层测试：单元测试、集成测试与无头浏览器端到端测试
@@ -171,28 +188,15 @@ node --test tests/unit/*.test.mjs tests/integration/*.test.mjs tests/browser/*.t
 # 按层单独运行
 node --test tests/unit/*.test.mjs
 node --test tests/integration/*.test.mjs
-node --test tests/browser/m5-e2e-browser.test.mjs
+node --test tests/browser/v2-workbench-e2e.test.mjs tests/browser/m5-e2e-browser.test.mjs
 ```
 
 </details>
 
-<details>
-<summary>重新生成图标数据</summary>
-
-`codicons.js`、`file-icon-map.js` 与 `sidecars/panel/public/file-icons/` 下的 SVG 均由脚本从固定提交的上游仓库生成，请勿手改。升级上游时，修改脚本顶部的提交 SHA 后重新执行：
-
-```bash
-# 需要 Node.js 22.18+、git、tar 与 GitHub 网络访问
-node scripts/gen-codicons.mjs
-node scripts/gen-file-icons.mjs
-```
-
-</details>
-
-**项目文档：** [V1 架构规格](./docs/spec.md) · [领域词汇表](./GLOSSARY.md) · [架构决策记录](./docs/adr/) · [协作约定](./AGENTS.md)
+**项目文档：** [V2 设计规格](./docs/superpowers/specs/2026-12-25-git-workbench-v2-design.md) · [V1 架构规格](./docs/spec.md) · [领域词汇表](./GLOSSARY.md) · [架构决策记录](./docs/adr/) · [协作约定](./AGENTS.md)
 
 ## 许可证与第三方声明
 
 本项目采用 [MIT 许可证](./LICENSE) 开源。
 
-泳道布局算法移植自 Visual Studio Code，图标来自 VS Code Codicons 与 vscode-icons，完整归属与许可证全文见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
+泳道布局算法移植自 Visual Studio Code，完整归属与许可证全文见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
