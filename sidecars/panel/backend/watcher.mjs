@@ -19,6 +19,8 @@ const WATCHED_GIT_ROOT_FILES = new Set([
   'MERGE_HEAD',
   'REBASE_HEAD',
   'CHERRY_PICK_HEAD',
+  'rebase-merge',
+  'rebase-apply',
 ]);
 
 const IGNORED_GIT_FILES = new Set([

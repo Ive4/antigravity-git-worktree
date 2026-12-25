@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
+import path from 'node:path';
 import { AppError, ERROR_CODES } from './git-runner.mjs';
+import { buildConflictResolvePrompt } from './git-workbench-mutations.mjs';
 
 const SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
 const MAX_GRAPH_LIMIT = 2000;
@@ -7,6 +9,12 @@ const DEFAULT_GRAPH_LIMIT = 150;
 
 function makeMockSha(seed) {
   return createHash('sha1').update(String(seed)).digest('hex');
+}
+
+function normalizeMockKey(p) {
+  return typeof p === 'string'
+    ? p.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase()
+    : '';
 }
 
 function buildMockFileUri(worktreePath, relPath) {
@@ -80,6 +88,8 @@ function collectMockRangeFiles(repo, sha, parentSha) {
 function createInitialMockRepositories() {
   const mainWorktree = 'D:/mock-workspace/antigravity-git-worktree';
   const mainCommonDir = `${mainWorktree}/.git`;
+  const authWorktree = 'D:/mock-workspace/antigravity-git-worktree-auth';
+  const gapWorktree = 'D:/mock-workspace/antigravity-git-worktree-gap';
 
   const shaMerge = makeMockSha('mock-merge-head');
   const shaMainAhead = makeMockSha('mock-main-ahead');
@@ -87,6 +97,11 @@ function createInitialMockRepositories() {
   const shaFeat1 = makeMockSha('mock-feat-1');
   const shaOriginMain = makeMockSha('mock-origin-main');
   const shaRoot = makeMockSha('mock-root');
+  const shaSideBranch = makeMockSha('mock-side-experiment');
+  const shaAuth = makeMockSha('mock-auth-head');
+  const shaV1 = makeMockSha('mock-origin-v1');
+  const shaV1Auth = makeMockSha('mock-origin-v1-auth');
+  const shaConflictDemo = makeMockSha('mock-conflict-demo');
 
   const mainCommits = [
     {
@@ -200,7 +215,6 @@ function createInitialMockRepositories() {
   ];
 
   // 为 all 范围追加一条仅在其它分支出现的提交，体现 Auto / All 切换差异
-  const shaSideBranch = makeMockSha('mock-side-experiment');
   const sideBranchCommit = {
     sha: shaSideBranch,
     shortSha: shaSideBranch.slice(0, 7),
@@ -220,88 +234,335 @@ function createInitialMockRepositories() {
     ],
   };
 
+  const mainChanges = {
+    conflicted: [],
+    staged: [
+      {
+        path: 'docs/使用说明.md',
+        origPath: null,
+        status: 'M',
+        fileUri: buildMockFileUri(mainWorktree, 'docs/使用说明.md'),
+      },
+      {
+        path: 'src/组件/中文面板.js',
+        origPath: null,
+        status: 'M',
+        fileUri: buildMockFileUri(mainWorktree, 'src/组件/中文面板.js'),
+      },
+    ],
+    unstaged: [
+      {
+        path: 'src/组件/中文面板.js',
+        origPath: null,
+        status: 'M',
+        untracked: false,
+        fileUri: buildMockFileUri(mainWorktree, 'src/组件/中文面板.js'),
+      },
+      {
+        path: 'README.md',
+        origPath: null,
+        status: 'M',
+        untracked: false,
+        fileUri: buildMockFileUri(mainWorktree, 'README.md'),
+      },
+      {
+        path: '临时草稿/新建笔记.txt',
+        origPath: null,
+        status: 'U',
+        untracked: true,
+        fileUri: buildMockFileUri(mainWorktree, '临时草稿/新建笔记.txt'),
+      },
+    ],
+  };
+
+  const authChanges = {
+    conflicted: [],
+    staged: [],
+    unstaged: [
+      {
+        path: 'sidecars/panel/backend/auth.mjs',
+        origPath: null,
+        status: 'M',
+        untracked: false,
+        fileUri: buildMockFileUri(authWorktree, 'sidecars/panel/backend/auth.mjs'),
+      },
+      {
+        path: 'tests/unit/auth.test.mjs',
+        origPath: null,
+        status: 'U',
+        untracked: true,
+        fileUri: buildMockFileUri(authWorktree, 'tests/unit/auth.test.mjs'),
+      },
+    ],
+  };
+
   const repoMain = {
     id: 'd:/mock-workspace/antigravity-git-worktree/.git',
     name: 'antigravity-git-worktree',
     gitCommonDir: mainCommonDir,
     gitDir: mainCommonDir,
     worktreePath: mainWorktree,
+    conversationWorktreePath: mainWorktree,
     isBare: false,
     isUnborn: false,
     isDetached: false,
     headOid: shaMerge,
     branch: 'main',
     upstream: 'origin/main',
+    baseBranch: 'main',
+    baseRef: 'refs/heads/main',
     ahead: 2,
     behind: 0,
     remotes: ['origin'],
-    changes: {
-      conflicted: [],
-      staged: [
-        {
-          path: 'docs/使用说明.md',
-          origPath: null,
-          status: 'M',
-          fileUri: buildMockFileUri(mainWorktree, 'docs/使用说明.md'),
-        },
-        {
-          path: 'src/组件/中文面板.js',
-          origPath: null,
-          status: 'M',
-          fileUri: buildMockFileUri(mainWorktree, 'src/组件/中文面板.js'),
-        },
-      ],
-      unstaged: [
-        {
-          path: 'src/组件/中文面板.js',
-          origPath: null,
-          status: 'M',
-          untracked: false,
-          fileUri: buildMockFileUri(mainWorktree, 'src/组件/中文面板.js'),
-        },
-        {
-          path: 'README.md',
-          origPath: null,
-          status: 'M',
-          untracked: false,
-          fileUri: buildMockFileUri(mainWorktree, 'README.md'),
-        },
-        {
-          path: '临时草稿/新建笔记.txt',
-          origPath: null,
-          status: 'U',
-          untracked: true,
-          fileUri: buildMockFileUri(mainWorktree, '临时草稿/新建笔记.txt'),
-        },
-      ],
-    },
+    lastFetchedAt: 1795251000000,
+    inProgressOp: null,
+    hasAutoStash: false,
+    changes: mainChanges,
     commits: [sideBranchCommit, ...mainCommits],
+    worktrees: [
+      {
+        path: mainWorktree,
+        gitDir: mainCommonDir,
+        name: path.posix.basename(mainWorktree),
+        branch: 'main',
+        headOid: shaMerge,
+        isDetached: false,
+        isMain: true,
+        isConversation: true,
+        isLocked: false,
+        prunable: false,
+        lockReason: null,
+        lastCommitSubject: 'merge: integrate feat/svg-graph into main',
+        lastCommitTime: 1795251200,
+        upstream: 'origin/main',
+        ahead: 2,
+        behind: 0,
+        unmergedCommits: 0,
+        isMergedIntoBase: true,
+        inProgressOp: null,
+        hasAutoStash: false,
+        changes: mainChanges,
+      },
+      {
+        path: authWorktree,
+        gitDir: `${mainCommonDir}/worktrees/antigravity-git-worktree-auth`,
+        name: path.posix.basename(authWorktree),
+        branch: 'feat/auth',
+        headOid: shaAuth,
+        isDetached: false,
+        isMain: false,
+        isConversation: false,
+        isLocked: false,
+        prunable: false,
+        lockReason: null,
+        lastCommitSubject: 'feat(auth): wire session token check',
+        lastCommitTime: 1795250900,
+        upstream: 'origin/feature/v1-auth',
+        ahead: 1,
+        behind: 0,
+        unmergedCommits: 2,
+        isMergedIntoBase: false,
+        inProgressOp: null,
+        hasAutoStash: false,
+        changes: authChanges,
+      },
+      {
+        path: gapWorktree,
+        gitDir: `${mainCommonDir}/worktrees/antigravity-git-worktree-gap`,
+        name: path.posix.basename(gapWorktree),
+        branch: 'fix/gap',
+        headOid: shaOriginMain,
+        isDetached: false,
+        isMain: false,
+        isConversation: false,
+        isLocked: false,
+        prunable: false,
+        lockReason: null,
+        lastCommitSubject: 'fix(layout): align row gap on narrow panes',
+        lastCommitTime: 1795239000,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        unmergedCommits: 0,
+        isMergedIntoBase: true,
+        inProgressOp: null,
+        hasAutoStash: false,
+        changes: { conflicted: [], staged: [], unstaged: [] },
+      },
+    ],
+    localBranches: [
+      {
+        name: 'main',
+        fullRef: 'refs/heads/main',
+        oid: shaMerge,
+        upstream: 'origin/main',
+        ahead: 2,
+        behind: 0,
+        lastCommitSubject: 'merge: integrate feat/svg-graph into main',
+        lastCommitTime: 1795251200,
+        isMergedIntoBase: true,
+      },
+      {
+        name: 'feat/auth',
+        fullRef: 'refs/heads/feat/auth',
+        oid: shaAuth,
+        upstream: 'origin/feature/v1-auth',
+        ahead: 1,
+        behind: 0,
+        lastCommitSubject: 'feat(auth): wire session token check',
+        lastCommitTime: 1795250900,
+        isMergedIntoBase: false,
+      },
+      {
+        name: 'fix/gap',
+        fullRef: 'refs/heads/fix/gap',
+        oid: shaOriginMain,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        lastCommitSubject: 'fix(layout): align row gap on narrow panes',
+        lastCommitTime: 1795239000,
+        isMergedIntoBase: true,
+      },
+      {
+        name: 'feat/svg-graph',
+        fullRef: 'refs/heads/feat/svg-graph',
+        oid: shaFeat2,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        lastCommitSubject: 'feat(ui): compute minimal-occlusion commit popover',
+        lastCommitTime: 1795244000,
+        isMergedIntoBase: true,
+      },
+      {
+        name: 'chore/docs-cleanup',
+        fullRef: 'refs/heads/chore/docs-cleanup',
+        oid: shaSideBranch,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        lastCommitSubject: 'docs: polish glossary examples on side branch',
+        lastCommitTime: 1795249000,
+        isMergedIntoBase: false,
+      },
+    ],
+    remoteBranches: [
+      {
+        name: 'origin/main',
+        remote: 'origin',
+        shortName: 'main',
+        fullRef: 'refs/remotes/origin/main',
+        oid: shaOriginMain,
+        lastCommitSubject: 'docs: finalize V1 architecture spec',
+        lastCommitTime: 1795236800,
+      },
+      {
+        name: 'origin/V1',
+        remote: 'origin',
+        shortName: 'V1',
+        fullRef: 'refs/remotes/origin/V1',
+        oid: shaV1,
+        lastCommitSubject: 'release: V1 stable snapshot',
+        lastCommitTime: 1795245000,
+      },
+      {
+        name: 'origin/feature/v1-auth',
+        remote: 'origin',
+        shortName: 'feature/v1-auth',
+        fullRef: 'refs/remotes/origin/feature/v1-auth',
+        oid: shaV1Auth,
+        lastCommitSubject: 'feat(auth): OAuth session flow',
+        lastCommitTime: 1795248000,
+      },
+      {
+        name: 'origin/conflict-demo',
+        remote: 'origin',
+        shortName: 'conflict-demo',
+        fullRef: 'refs/remotes/origin/conflict-demo',
+        oid: shaConflictDemo,
+        lastCommitSubject: 'feat(demo): simulate merge conflict',
+        lastCommitTime: 1795251100,
+      },
+    ],
   };
 
   const docsWorktree = 'D:/mock-workspace/docs-portal';
   const docsHeadSha = makeMockSha('mock-docs-head');
   const docsUpstreamSha = makeMockSha('mock-docs-upstream');
 
+  const docsChanges = { conflicted: [], staged: [], unstaged: [] };
   const repoDocs = {
     id: 'd:/mock-workspace/docs-portal/.git',
     name: 'docs-portal',
     gitCommonDir: `${docsWorktree}/.git`,
     gitDir: `${docsWorktree}/.git`,
     worktreePath: docsWorktree,
+    conversationWorktreePath: docsWorktree,
     isBare: false,
     isUnborn: false,
     isDetached: false,
     headOid: docsHeadSha,
     branch: 'main',
     upstream: 'origin/main',
+    baseBranch: 'main',
+    baseRef: 'refs/heads/main',
     ahead: 0,
     behind: 1,
     remotes: ['origin'],
-    changes: {
-      conflicted: [],
-      staged: [],
-      unstaged: [],
-    },
+    lastFetchedAt: 1795250800000,
+    inProgressOp: null,
+    hasAutoStash: false,
+    changes: docsChanges,
+    worktrees: [
+      {
+        path: docsWorktree,
+        gitDir: `${docsWorktree}/.git`,
+        name: path.posix.basename(docsWorktree),
+        branch: 'main',
+        headOid: docsHeadSha,
+        isDetached: false,
+        isMain: true,
+        isConversation: true,
+        isLocked: false,
+        prunable: false,
+        lockReason: null,
+        lastCommitSubject: 'docs: initialize portal pages',
+        lastCommitTime: 1795240000,
+        upstream: 'origin/main',
+        ahead: 0,
+        behind: 1,
+        unmergedCommits: 0,
+        isMergedIntoBase: true,
+        inProgressOp: null,
+        hasAutoStash: false,
+        changes: docsChanges,
+      },
+    ],
+    localBranches: [
+      {
+        name: 'main',
+        fullRef: 'refs/heads/main',
+        oid: docsHeadSha,
+        upstream: 'origin/main',
+        ahead: 0,
+        behind: 1,
+        lastCommitSubject: 'docs: initialize portal pages',
+        lastCommitTime: 1795240000,
+        isMergedIntoBase: true,
+      },
+    ],
+    remoteBranches: [
+      {
+        name: 'origin/main',
+        remote: 'origin',
+        shortName: 'main',
+        fullRef: 'refs/remotes/origin/main',
+        oid: docsUpstreamSha,
+        lastCommitSubject: 'docs: sync upstream changelog',
+        lastCommitTime: 1795250800,
+      },
+    ],
     commits: [
       {
         sha: docsUpstreamSha,
@@ -337,25 +598,82 @@ function createInitialMockRepositories() {
   return [repoMain, repoDocs];
 }
 
+function countUniqueDirty(changes) {
+  const seen = new Set();
+  for (const item of changes.conflicted) seen.add(item.path);
+  for (const item of changes.staged) seen.add(item.path);
+  for (const item of changes.unstaged) seen.add(item.path);
+  return seen.size;
+}
+
+function classifyMockWt(wt, baseBranch) {
+  const dirtyCount = countUniqueDirty(wt.changes);
+  const conflictedCount = wt.changes.conflicted.length;
+  if (wt.prunable) return { status: 'prunable', canRemove: false, dirtyCount, conflictedCount };
+  if (conflictedCount > 0 || wt.inProgressOp !== null) return { status: 'conflicted', canRemove: false, dirtyCount, conflictedCount };
+  if (wt.isMain) return { status: 'main', canRemove: false, dirtyCount, conflictedCount };
+  if (dirtyCount > 0) return { status: 'active_dirty', canRemove: false, dirtyCount, conflictedCount };
+  if (baseBranch !== null && wt.unmergedCommits !== null && wt.unmergedCommits > 0) return { status: 'unmerged', canRemove: false, dirtyCount, conflictedCount };
+  if (wt.upstream !== null && wt.ahead > 0) return { status: 'unpushed', canRemove: false, dirtyCount, conflictedCount };
+  if (!wt.isMain && !wt.isConversation && !wt.isLocked && dirtyCount === 0 && baseBranch !== null && wt.isMergedIntoBase === true && wt.ahead === 0) {
+    return { status: 'safe_to_clean', canRemove: true, dirtyCount, conflictedCount };
+  }
+  return { status: 'clean_active', canRemove: false, dirtyCount, conflictedCount };
+}
+
+function buildWorktreeSummaries(repo, selectedWorktreePath) {
+  const selectedKey = normalizeMockKey(selectedWorktreePath);
+  return repo.worktrees.map((wt) => {
+    const { status, canRemove, dirtyCount, conflictedCount } = classifyMockWt(wt, repo.baseBranch);
+    return {
+      path: wt.path,
+      gitDir: wt.gitDir,
+      name: wt.name,
+      branch: wt.branch,
+      headOid: wt.headOid,
+      isDetached: wt.isDetached,
+      isMain: wt.isMain,
+      isConversation: wt.isConversation,
+      isSelected: normalizeMockKey(wt.path) === selectedKey,
+      isLocked: wt.isLocked,
+      prunable: wt.prunable,
+      lockReason: wt.lockReason,
+      lastCommitSubject: wt.lastCommitSubject,
+      lastCommitTime: wt.lastCommitTime,
+      dirtyCount,
+      conflictedCount,
+      inProgressOp: wt.inProgressOp,
+      upstream: wt.upstream,
+      ahead: wt.ahead,
+      behind: wt.behind,
+      unmergedCommits: wt.unmergedCommits,
+      isMergedIntoBase: wt.isMergedIntoBase,
+      status,
+      canRemove,
+    };
+  });
+}
+
+function syncMainRepoMirror(repo, wt) {
+  if (wt.isMain) {
+    repo.branch = wt.branch;
+    repo.headOid = wt.headOid;
+    repo.upstream = wt.upstream;
+    repo.ahead = wt.ahead;
+    repo.behind = wt.behind;
+    repo.changes = wt.changes;
+    repo.inProgressOp = wt.inProgressOp;
+    repo.hasAutoStash = wt.hasAutoStash;
+  }
+}
+
 /**
  * 创建隔离的内存离线 Mock 演示状态机，供 `?fixture=mock` 与 `AG_GIT_FIXTURE=mock` 驱动无仓演示与回归测试。
- * 支持多分支 Merge、中文路径、`MM` 双态、未跟踪、领先/落后上游计数，以及内存内全链路写操作流转。
+ * 支持多 Worktree（`main` / `feat/auth` / `fix/gap`）、本地/远端分支（含 `origin/V1` 与 `origin/feature/v1-auth`）、
+ * Merge/Cherry-pick/Update/冲突态/AI 剪贴板降级/安全移除与 Prune。
  *
  * @param {{ eventBus?: import('./event-bus.mjs').EventBus }} [options] 可选共享事件总线
- * @returns {{
- *   reset: () => void,
- *   getSnapshot: (params?: object, preferences?: object) => object,
- *   getCommitDetail: (params: object) => object,
- *   getCommitStats: (params: object) => { files: number, insertions: number, deletions: number },
- *   stage: (params: object) => { revision: number },
- *   unstage: (params: object) => { revision: number },
- *   discard: (params: object) => { revision: number },
- *   commit: (params: object) => { revision: number, sha: string },
- *   fetch: (params: object) => { revision: number },
- *   pull: (params: object) => { revision: number },
- *   push: (params: object) => { revision: number },
- *   sync: (params: object) => { revision: number }
- * }} Mock 夹具控制器
+ * @returns {object} Mock 夹具控制器
  */
 export function createMockFixtureStore(options = {}) {
   let repositories = createInitialMockRepositories();
@@ -372,24 +690,23 @@ export function createMockFixtureStore(options = {}) {
 
   const currentRevision = () => (options.eventBus ? options.eventBus.revision : localRevision);
 
-  const findRepoByWorktreeOrId = (worktreePath, repoId) => {
-    const normalizedWt = typeof worktreePath === 'string'
-      ? worktreePath.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase()
-      : null;
-    const hit = repositories.find((repo) => {
+  const findRepoAndWorktree = (worktreePath, repoId) => {
+    const targetKey = normalizeMockKey(worktreePath);
+    for (const repo of repositories) {
+      if (targetKey) {
+        const matchedWt = repo.worktrees.find((wt) => !wt.prunable && normalizeMockKey(wt.path) === targetKey);
+        if (matchedWt) {
+          return { repo, wt: matchedWt };
+        }
+      }
       if (repoId && repo.id === repoId) {
-        return true;
+        return { repo, wt: repo.worktrees[0] };
       }
-      if (normalizedWt && repo.worktreePath) {
-        return repo.worktreePath.toLowerCase() === normalizedWt;
-      }
-      return false;
-    });
-    if (!hit) {
-      throw new AppError(ERROR_CODES.NO_REPOSITORY, 'Mock repository not found for given worktreePath.');
     }
-    return hit;
+    throw new AppError(ERROR_CODES.NO_REPOSITORY, 'Mock repository not found for given worktreePath.');
   };
+
+  const findRepoByWorktreeOrId = (worktreePath, repoId) => findRepoAndWorktree(worktreePath, repoId).repo;
 
   const reset = () => {
     repositories = createInitialMockRepositories();
@@ -409,6 +726,11 @@ export function createMockFixtureStore(options = {}) {
     const limit = Math.min(Math.trunc(rawLimit), MAX_GRAPH_LIMIT);
 
     const active = (selectedRepoId ? repositories.find((r) => r.id === selectedRepoId) : null) ?? repositories[0];
+    const requestedWtKey = normalizeMockKey(params.selectedWorktreePath);
+    const activeWt = (requestedWtKey
+      ? active.worktrees.find((wt) => !wt.prunable && normalizeMockKey(wt.path) === requestedWtKey)
+      : null) ?? active.worktrees.find((wt) => wt.isConversation) ?? active.worktrees[0];
+
     const filteredCommits = active.commits.filter((c) => c.scopeTags.includes(rawScope));
     const hasMore = filteredCommits.length > limit;
     const slicedCommits = filteredCommits.slice(0, limit).map((c) => ({
@@ -423,8 +745,10 @@ export function createMockFixtureStore(options = {}) {
     }));
 
     const workspaceKey = createHash('sha256')
-      .update(`${active.id}\0${(active.worktreePath ?? '').toLowerCase()}`)
+      .update(`${active.id}\0${normalizeMockKey(activeWt.path)}`)
       .digest('hex');
+
+    const worktrees = buildWorktreeSummaries(active, activeWt.path);
 
     return {
       workspaceKey,
@@ -442,22 +766,34 @@ export function createMockFixtureStore(options = {}) {
         id: active.id,
         name: active.name,
         gitCommonDir: active.gitCommonDir,
-        gitDir: active.gitDir,
-        worktreePath: active.worktreePath,
+        gitDir: activeWt.gitDir,
+        worktreePath: activeWt.path,
         isBare: active.isBare,
         isUnborn: active.isUnborn,
-        isDetached: active.isDetached,
-        headOid: active.headOid,
-        branch: active.branch,
-        upstream: active.upstream,
-        ahead: active.ahead,
-        behind: active.behind,
+        isDetached: activeWt.isDetached,
+        headOid: activeWt.headOid,
+        branch: activeWt.branch,
+        upstream: activeWt.upstream,
+        ahead: activeWt.ahead,
+        behind: activeWt.behind,
         remotes: [...active.remotes],
+        baseBranch: active.baseBranch,
+        baseRef: active.baseRef,
+        isMainWorktree: activeWt.isMain,
+        conversationWorktreePath: active.conversationWorktreePath,
+        inProgressOp: activeWt.inProgressOp,
+        hasAutoStash: Boolean(activeWt.hasAutoStash),
+        lastFetchedAt: active.lastFetchedAt,
+        branchCounts: {
+          local: active.localBranches.length,
+          remote: active.remoteBranches.length,
+        },
       },
+      worktrees,
       changes: {
-        conflicted: active.changes.conflicted.map((item) => ({ ...item })),
-        staged: active.changes.staged.map((item) => ({ ...item })),
-        unstaged: active.changes.unstaged.map((item) => ({ ...item })),
+        conflicted: activeWt.changes.conflicted.map((item) => ({ ...item })),
+        staged: activeWt.changes.staged.map((item) => ({ ...item })),
+        unstaged: activeWt.changes.unstaged.map((item) => ({ ...item })),
         truncated: false,
       },
       graph: {
@@ -466,7 +802,7 @@ export function createMockFixtureStore(options = {}) {
         hasMore,
         reachedSoftLimit: limit >= MAX_GRAPH_LIMIT,
         commits: slicedCommits,
-        mergeBase: findMockMergeBase(active),
+        mergeBase: findMockMergeBase({ ...active, upstream: activeWt.upstream, ahead: activeWt.ahead, behind: activeWt.behind, headOid: activeWt.headOid }),
       },
       watchState: {
         active: true,
@@ -482,12 +818,12 @@ export function createMockFixtureStore(options = {}) {
     if (typeof sha !== 'string' || !SHA_PATTERN.test(sha)) {
       throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Invalid commit SHA.');
     }
-    const repo = findRepoByWorktreeOrId(params.worktreePath, params.repoId);
+    const { repo, wt } = findRepoAndWorktree(params.worktreePath, params.repoId);
     const target = repo.commits.find((c) => c.sha === sha || c.sha.startsWith(sha));
     if (!target) {
       throw new AppError(ERROR_CODES.GIT_ERROR, `Commit "${sha}" not found in mock fixture.`);
     }
-    return { repo, target };
+    return { repo, wt, target };
   };
 
   const getCommitStats = (params = {}) => {
@@ -496,7 +832,7 @@ export function createMockFixtureStore(options = {}) {
   };
 
   const getCommitDetail = (params = {}) => {
-    const { repo, target } = findMockCommit(params);
+    const { repo, wt, target } = findMockCommit(params);
     const files = params.parentSha ? collectMockRangeFiles(repo, target.sha, params.parentSha) : target.files;
     return {
       sha: target.sha,
@@ -504,23 +840,23 @@ export function createMockFixtureStore(options = {}) {
       body: target.body,
       coAuthors: target.coAuthors.map((item) => ({ ...item })),
       files: files.map((item) => {
-        const canBuildFileUri = Boolean(repo.worktreePath) && !repo.isBare && item.existsInWorktree;
+        const canBuildFileUri = Boolean(wt.path) && !repo.isBare && item.existsInWorktree;
         return {
           status: item.status,
           path: item.path,
           origPath: item.origPath,
           existsInWorktree: canBuildFileUri,
-          fileUri: canBuildFileUri ? buildMockFileUri(repo.worktreePath, item.path) : null,
+          fileUri: canBuildFileUri ? buildMockFileUri(wt.path, item.path) : null,
         };
       }),
     };
   };
 
   const stage = (params = {}) => {
-    const repo = findRepoByWorktreeOrId(params.worktreePath);
+    const { repo, wt } = findRepoAndWorktree(params.worktreePath);
     const all = Boolean(params.all);
     const targets = all
-      ? repo.changes.unstaged.map((item) => item.path)
+      ? wt.changes.unstaged.map((item) => item.path)
       : (() => {
           if (!Array.isArray(params.paths) || params.paths.length === 0) {
             throw new AppError(ERROR_CODES.INVALID_REQUEST, 'paths must be a non-empty array.');
@@ -529,14 +865,26 @@ export function createMockFixtureStore(options = {}) {
         })();
 
     const targetSet = new Set(targets);
+    wt.changes.conflicted = wt.changes.conflicted.filter((item) => {
+      if (!targetSet.has(item.path)) return true;
+      if (!wt.changes.staged.some((s) => s.path === item.path)) {
+        wt.changes.staged.push({
+          path: item.path,
+          origPath: null,
+          status: 'M',
+          fileUri: item.fileUri,
+        });
+      }
+      return false;
+    });
     const remainingUnstaged = [];
-    for (const item of repo.changes.unstaged) {
+    for (const item of wt.changes.unstaged) {
       if (!targetSet.has(item.path)) {
         remainingUnstaged.push(item);
         continue;
       }
-      if (!repo.changes.staged.some((s) => s.path === item.path)) {
-        repo.changes.staged.push({
+      if (!wt.changes.staged.some((s) => s.path === item.path)) {
+        wt.changes.staged.push({
           path: item.path,
           origPath: item.origPath,
           status: item.untracked ? 'A' : item.status,
@@ -544,15 +892,16 @@ export function createMockFixtureStore(options = {}) {
         });
       }
     }
-    repo.changes.unstaged = remainingUnstaged;
+    wt.changes.unstaged = remainingUnstaged;
+    syncMainRepoMirror(repo, wt);
     return { revision: bump() };
   };
 
   const unstage = (params = {}) => {
-    const repo = findRepoByWorktreeOrId(params.worktreePath);
+    const { repo, wt } = findRepoAndWorktree(params.worktreePath);
     const all = Boolean(params.all);
     const targets = all
-      ? repo.changes.staged.map((item) => item.path)
+      ? wt.changes.staged.map((item) => item.path)
       : (() => {
           if (!Array.isArray(params.paths) || params.paths.length === 0) {
             throw new AppError(ERROR_CODES.INVALID_REQUEST, 'paths must be a non-empty array.');
@@ -562,13 +911,13 @@ export function createMockFixtureStore(options = {}) {
 
     const targetSet = new Set(targets);
     const remainingStaged = [];
-    for (const item of repo.changes.staged) {
+    for (const item of wt.changes.staged) {
       if (!targetSet.has(item.path)) {
         remainingStaged.push(item);
         continue;
       }
-      if (!repo.changes.unstaged.some((u) => u.path === item.path)) {
-        repo.changes.unstaged.push({
+      if (!wt.changes.unstaged.some((u) => u.path === item.path)) {
+        wt.changes.unstaged.push({
           path: item.path,
           origPath: null,
           status: item.status === 'A' ? 'U' : item.status,
@@ -577,12 +926,13 @@ export function createMockFixtureStore(options = {}) {
         });
       }
     }
-    repo.changes.staged = remainingStaged;
+    wt.changes.staged = remainingStaged;
+    syncMainRepoMirror(repo, wt);
     return { revision: bump() };
   };
 
   const discard = (params = {}) => {
-    const repo = findRepoByWorktreeOrId(params.worktreePath);
+    const { repo, wt } = findRepoAndWorktree(params.worktreePath);
     const allTracked = Boolean(params.allTracked);
     const untracked = Boolean(params.untracked);
 
@@ -595,19 +945,21 @@ export function createMockFixtureStore(options = {}) {
         throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Deleting an untracked file requires paths.length === 1.');
       }
       const targetPath = validateMockRelativePath(params.paths[0]);
-      const index = repo.changes.unstaged.findIndex((item) => item.untracked && item.path === targetPath);
+      const index = wt.changes.unstaged.findIndex((item) => item.untracked && item.path === targetPath);
       if (index === -1) {
         throw new AppError(ERROR_CODES.INVALID_REQUEST, `Target "${targetPath}" is not untracked.`);
       }
-      repo.changes.unstaged.splice(index, 1);
+      wt.changes.unstaged.splice(index, 1);
+      syncMainRepoMirror(repo, wt);
       return { revision: bump() };
     }
 
     if (allTracked) {
-      if (repo.changes.conflicted.length > 0) {
+      if (wt.changes.conflicted.length > 0) {
         throw new AppError(ERROR_CODES.CONFLICT_BLOCKED, 'Conflicted files prevent discard.');
       }
-      repo.changes.unstaged = repo.changes.unstaged.filter((item) => item.untracked);
+      wt.changes.unstaged = wt.changes.unstaged.filter((item) => item.untracked);
+      syncMainRepoMirror(repo, wt);
       return { revision: bump() };
     }
 
@@ -616,18 +968,19 @@ export function createMockFixtureStore(options = {}) {
     }
     const targets = new Set(params.paths.map(validateMockRelativePath));
     for (const p of targets) {
-      if (repo.changes.conflicted.some((c) => c.path === p)) {
+      if (wt.changes.conflicted.some((c) => c.path === p)) {
         throw new AppError(ERROR_CODES.CONFLICT_BLOCKED, `File "${p}" is conflicted.`);
       }
     }
-    repo.changes.unstaged = repo.changes.unstaged.filter(
+    wt.changes.unstaged = wt.changes.unstaged.filter(
       (item) => item.untracked || !targets.has(item.path),
     );
+    syncMainRepoMirror(repo, wt);
     return { revision: bump() };
   };
 
   const commit = (params = {}) => {
-    const repo = findRepoByWorktreeOrId(params.worktreePath);
+    const { repo, wt } = findRepoAndWorktree(params.worktreePath);
     const message = params.message;
     const autoStageAll = Boolean(params.autoStageAll);
 
@@ -637,16 +990,16 @@ export function createMockFixtureStore(options = {}) {
     if (message.trim().length === 0) {
       throw new AppError(ERROR_CODES.EMPTY_COMMIT_MESSAGE, '提交说明不能为空。');
     }
-    if (repo.changes.conflicted.length > 0) {
+    if (wt.changes.conflicted.length > 0) {
       throw new AppError(ERROR_CODES.CONFLICT_BLOCKED, '存在未解决冲突，无法提交。');
     }
 
     if (autoStageAll) {
-      if (repo.changes.staged.length === 0 && repo.changes.unstaged.length === 0) {
+      if (wt.changes.staged.length === 0 && wt.changes.unstaged.length === 0) {
         throw new AppError(ERROR_CODES.NOTHING_TO_COMMIT, '没有可提交的更改。');
       }
-      stage({ worktreePath: repo.worktreePath, all: true });
-    } else if (repo.changes.staged.length === 0) {
+      stage({ worktreePath: wt.path, all: true });
+    } else if (wt.changes.staged.length === 0) {
       throw new AppError(ERROR_CODES.NOTHING_TO_COMMIT, '暂存区为空。');
     }
 
@@ -660,7 +1013,7 @@ export function createMockFixtureStore(options = {}) {
       existing.refs = existing.refs.filter((r) => r.type !== 'head');
     }
 
-    const committedFiles = repo.changes.staged.map((item) => ({
+    const committedFiles = wt.changes.staged.map((item) => ({
       status: item.status,
       path: item.path,
       origPath: item.origPath,
@@ -670,8 +1023,8 @@ export function createMockFixtureStore(options = {}) {
     const newCommit = {
       sha: newSha,
       shortSha: newSha.slice(0, 7),
-      parents: repo.headOid ? [repo.headOid] : [],
-      refs: [{ type: 'head', name: repo.branch ?? 'HEAD', fullRef: repo.branch ? `refs/heads/${repo.branch}` : 'HEAD' }],
+      parents: wt.headOid ? [wt.headOid] : [],
+      refs: [{ type: 'head', name: wt.branch ?? 'HEAD', fullRef: wt.branch ? `refs/heads/${wt.branch}` : 'HEAD' }],
       authorName: 'Developer',
       authorEmail: 'dev@example.com',
       timestamp: 1795251200 + commitCounter * 60,
@@ -683,12 +1036,15 @@ export function createMockFixtureStore(options = {}) {
     };
 
     repo.commits.unshift(newCommit);
-    repo.headOid = newSha;
+    wt.headOid = newSha;
+    wt.lastCommitSubject = subject;
+    wt.lastCommitTime = newCommit.timestamp;
     repo.isUnborn = false;
-    repo.changes.staged = [];
-    if (repo.upstream) {
-      repo.ahead += 1;
+    wt.changes.staged = [];
+    if (wt.upstream) {
+      wt.ahead += 1;
     }
+    syncMainRepoMirror(repo, wt);
 
     return {
       revision: bump(),
@@ -701,22 +1057,28 @@ export function createMockFixtureStore(options = {}) {
     if (repo.remotes.length === 0) {
       throw new AppError(ERROR_CODES.NO_REMOTE, 'No remote configured.');
     }
-    return { revision: bump() };
+    repo.lastFetchedAt = Date.now();
+    return { revision: bump(), lastFetchedAt: repo.lastFetchedAt };
   };
 
-  const pull = (params = {}) => {
-    const repo = findRepoByWorktreeOrId(params.worktreePath);
+  const update = (params = {}) => {
+    const { repo, wt } = findRepoAndWorktree(params.worktreePath);
+    const strategy = params.strategy ?? 'merge';
     if (repo.remotes.length === 0) {
       throw new AppError(ERROR_CODES.NO_REMOTE, 'No remote configured.');
     }
-    if (repo.isUnborn || repo.isDetached || !repo.upstream) {
-      throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Branch cannot pull without upstream.');
+    if (wt.changes.conflicted.length > 0 || wt.inProgressOp !== null) {
+      throw new AppError(ERROR_CODES.CONFLICT_BLOCKED, 'Conflict in progress.');
     }
-    if (repo.ahead > 0 && repo.behind > 0) {
+    if (repo.isUnborn || wt.isDetached || !wt.upstream) {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Branch cannot update without upstream.');
+    }
+    if (strategy === 'ff-only' && wt.ahead > 0 && wt.behind > 0) {
       throw new AppError(ERROR_CODES.NON_FAST_FORWARD, 'Cannot fast-forward diverged mock branch.');
     }
-    if (repo.behind > 0) {
-      const upstreamRefName = repo.upstream;
+    const hadBehind = wt.behind > 0;
+    if (wt.behind > 0) {
+      const upstreamRefName = wt.upstream;
       const upstreamCommit = repo.commits.find((c) =>
         c.refs.some((r) => r.type === 'remote' && r.name === upstreamRefName),
       );
@@ -726,45 +1088,59 @@ export function createMockFixtureStore(options = {}) {
         }
         upstreamCommit.refs.unshift({
           type: 'head',
-          name: repo.branch,
-          fullRef: `refs/heads/${repo.branch}`,
+          name: wt.branch,
+          fullRef: `refs/heads/${wt.branch}`,
         });
-        repo.headOid = upstreamCommit.sha;
+        wt.headOid = upstreamCommit.sha;
       }
-      repo.behind = 0;
+      wt.behind = 0;
     }
-    return { revision: bump() };
+    syncMainRepoMirror(repo, wt);
+    return {
+      revision: bump(),
+      outcome: hadBehind ? 'updated' : 'up-to-date',
+      strategy,
+      autoStashed: false,
+    };
+  };
+
+  const pull = (params = {}) => {
+    if (params.strategy !== undefined || params.autoStash !== undefined) {
+      return update(params);
+    }
+    const res = update({ ...params, strategy: 'ff-only' });
+    return { revision: res.revision };
   };
 
   const push = (params = {}) => {
     if (params.force || params.forceWithLease) {
       throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Force push is disabled.');
     }
-    const repo = findRepoByWorktreeOrId(params.worktreePath);
+    const { repo, wt } = findRepoAndWorktree(params.worktreePath);
     if (repo.remotes.length === 0) {
       throw new AppError(ERROR_CODES.NO_REMOTE, 'No remote configured.');
     }
-    if (repo.isUnborn || repo.isDetached || !repo.branch) {
+    if (repo.isUnborn || wt.isDetached || !wt.branch) {
       throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Cannot push unborn or detached HEAD.');
     }
 
-    const remoteName = repo.upstream
-      ? repo.upstream.split('/')[0]
+    const remoteName = wt.upstream
+      ? wt.upstream.split('/')[0]
       : params.remote;
 
     if (!remoteName || !repo.remotes.includes(remoteName)) {
       throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Valid remote is required to publish branch.');
     }
 
-    if (!repo.upstream) {
-      repo.upstream = `${remoteName}/${repo.branch}`;
+    if (!wt.upstream) {
+      wt.upstream = `${remoteName}/${wt.branch}`;
     }
 
-    const remoteFullName = `${remoteName}/${repo.branch}`;
+    const remoteFullName = `${remoteName}/${wt.branch}`;
     for (const c of repo.commits) {
       c.refs = c.refs.filter((r) => !(r.type === 'remote' && r.name === remoteFullName));
     }
-    const headCommit = repo.commits.find((c) => c.sha === repo.headOid);
+    const headCommit = repo.commits.find((c) => c.sha === wt.headOid);
     if (headCommit) {
       headCommit.refs.push({
         type: 'remote',
@@ -772,16 +1148,317 @@ export function createMockFixtureStore(options = {}) {
         fullRef: `refs/remotes/${remoteFullName}`,
       });
     }
-    repo.ahead = 0;
+    wt.ahead = 0;
+    syncMainRepoMirror(repo, wt);
     return { revision: bump() };
   };
 
   const sync = (params = {}) => {
-    let { revision } = pull(params);
-    if (findRepoByWorktreeOrId(params.worktreePath).ahead > 0) {
-      ({ revision } = push(params));
+    const updateRes = update(params);
+    if (updateRes.outcome === 'conflict') {
+      return { ...updateRes, pushed: false };
     }
-    return { revision };
+    const { wt } = findRepoAndWorktree(params.worktreePath);
+    if (wt.ahead > 0) {
+      const pushRes = push(params);
+      return { ...updateRes, revision: pushRes.revision, pushed: true };
+    }
+    return { ...updateRes, pushed: false };
+  };
+
+  const getBranches = (params = {}) => {
+    const { repo, wt } = findRepoAndWorktree(params.worktreePath, params.repoId);
+    const worktreeByBranch = new Map();
+    for (const item of repo.worktrees) {
+      if (!item.prunable && !item.isDetached && item.branch) {
+        worktreeByBranch.set(item.branch, item.path);
+      }
+    }
+    const localNames = new Set(repo.localBranches.map((b) => b.name));
+    return {
+      baseBranch: repo.baseBranch,
+      local: repo.localBranches.map((b) => ({
+        ...b,
+        isCurrent: b.name === wt.branch,
+        checkedOutWorktreePath: worktreeByBranch.get(b.name) ?? null,
+      })),
+      remote: repo.remoteBranches.map((b) => ({
+        ...b,
+        matchingLocalBranch: localNames.has(b.shortName) ? b.shortName : null,
+      })),
+    };
+  };
+
+  const checkoutBranch = (params = {}) => {
+    const { repo, wt } = findRepoAndWorktree(params.worktreePath);
+    if (wt.changes.conflicted.length > 0 || wt.inProgressOp !== null) {
+      throw new AppError(ERROR_CODES.CONFLICT_BLOCKED, 'Conflict in progress.');
+    }
+    if (params.isRemote) {
+      const remoteRef = params.remoteRef ?? params.branch;
+      const remoteObj = repo.remoteBranches.find((b) => b.name === remoteRef);
+      if (!remoteObj) {
+        throw new AppError(ERROR_CODES.INVALID_REQUEST, `Remote branch "${remoteRef}" not found.`);
+      }
+      const localName = params.localName ?? remoteObj.shortName;
+      const occupier = repo.worktrees.find(
+        (item) => !item.prunable && item.branch === localName && normalizeMockKey(item.path) !== normalizeMockKey(wt.path),
+      );
+      if (occupier) {
+        throw new AppError(ERROR_CODES.BRANCH_IN_OTHER_WORKTREE, `Branch "${localName}" occupied.`, { detail: occupier.path });
+      }
+      let existingLocal = repo.localBranches.find((b) => b.name === localName);
+      let createdTracking = false;
+      if (existingLocal) {
+        if (existingLocal.upstream !== remoteRef) {
+          throw new AppError(ERROR_CODES.INVALID_REQUEST, `Local branch "${localName}" does not track "${remoteRef}".`);
+        }
+      } else {
+        existingLocal = {
+          name: localName,
+          fullRef: `refs/heads/${localName}`,
+          oid: remoteObj.oid,
+          upstream: remoteRef,
+          ahead: 0,
+          behind: 0,
+          lastCommitSubject: remoteObj.lastCommitSubject,
+          lastCommitTime: remoteObj.lastCommitTime,
+          isMergedIntoBase: false,
+        };
+        repo.localBranches.push(existingLocal);
+        createdTracking = true;
+      }
+      wt.branch = localName;
+      wt.headOid = existingLocal.oid;
+      wt.upstream = remoteRef;
+      wt.ahead = existingLocal.ahead;
+      wt.behind = existingLocal.behind;
+      syncMainRepoMirror(repo, wt);
+      return { revision: bump(), branch: localName, createdTracking, remoteRef };
+    }
+
+    const branchName = params.branch;
+    const localObj = repo.localBranches.find((b) => b.name === branchName);
+    if (!localObj) {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, `Branch "${branchName}" not found.`);
+    }
+    const occupier = repo.worktrees.find(
+      (item) => !item.prunable && item.branch === branchName && normalizeMockKey(item.path) !== normalizeMockKey(wt.path),
+    );
+    if (occupier) {
+      throw new AppError(ERROR_CODES.BRANCH_IN_OTHER_WORKTREE, `Branch "${branchName}" occupied.`, { detail: occupier.path });
+    }
+    wt.branch = localObj.name;
+    wt.headOid = localObj.oid;
+    wt.upstream = localObj.upstream;
+    wt.ahead = localObj.ahead;
+    wt.behind = localObj.behind;
+    syncMainRepoMirror(repo, wt);
+    return { revision: bump(), branch: branchName, createdTracking: false, remoteRef: null };
+  };
+
+  const createBranch = (params = {}) => {
+    const { repo, wt } = findRepoAndWorktree(params.worktreePath);
+    const name = params.name;
+    if (typeof name !== 'string' || !name.trim() || name.startsWith('-') || /\s|\.\./.test(name)) {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, `Invalid branch name "${name}".`);
+    }
+    if (repo.localBranches.some((b) => b.name === name)) {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, `Branch "${name}" already exists.`);
+    }
+    const checkout = params.checkout ?? true;
+    repo.localBranches.push({
+      name,
+      fullRef: `refs/heads/${name}`,
+      oid: wt.headOid,
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      lastCommitSubject: wt.lastCommitSubject,
+      lastCommitTime: wt.lastCommitTime,
+      isMergedIntoBase: true,
+    });
+    if (checkout) {
+      wt.branch = name;
+      wt.upstream = null;
+      wt.ahead = 0;
+      wt.behind = 0;
+      syncMainRepoMirror(repo, wt);
+    }
+    return { revision: bump(), branch: name, checkedOut: checkout };
+  };
+
+  const deleteBranch = (params = {}) => {
+    const { repo, wt } = findRepoAndWorktree(params.worktreePath);
+    const name = params.name;
+    const force = Boolean(params.force);
+    if (wt.branch === name) {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Cannot delete current branch.');
+    }
+    const occupier = repo.worktrees.find((item) => !item.prunable && item.branch === name);
+    if (occupier) {
+      throw new AppError(ERROR_CODES.BRANCH_IN_OTHER_WORKTREE, 'Branch is checked out in another worktree.', { detail: occupier.path });
+    }
+    const idx = repo.localBranches.findIndex((b) => b.name === name);
+    if (idx === -1) {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, `Branch "${name}" not found.`);
+    }
+    if (!force && !repo.localBranches[idx].isMergedIntoBase) {
+      throw new AppError(ERROR_CODES.BRANCH_NOT_MERGED, `Branch "${name}" is not fully merged.`);
+    }
+    repo.localBranches.splice(idx, 1);
+    return { revision: bump(), deleted: name, forced: force };
+  };
+
+  const mergeBranch = (params = {}) => {
+    const { repo, wt } = findRepoAndWorktree(params.worktreePath);
+    if (wt.changes.conflicted.length > 0 || wt.inProgressOp !== null) {
+      throw new AppError(ERROR_CODES.CONFLICT_BLOCKED, 'Conflict in progress.');
+    }
+    const sourceRef = params.sourceRef;
+    if (typeof sourceRef !== 'string' || !sourceRef.trim()) {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, 'sourceRef is required.');
+    }
+    if (sourceRef.includes('conflict')) {
+      const conflictPath = 'src/组件/中文面板.js';
+      wt.changes.conflicted = [
+        {
+          path: conflictPath,
+          origPath: null,
+          status: 'UU',
+          fileUri: buildMockFileUri(wt.path, conflictPath),
+        },
+      ];
+      wt.inProgressOp = { type: 'merge', targetSha: makeMockSha('mock-conflict-demo') };
+      syncMainRepoMirror(repo, wt);
+      return {
+        revision: bump(),
+        outcome: 'conflict',
+        operation: 'merge',
+        conflictedFiles: [conflictPath],
+      };
+    }
+    return {
+      revision: bump(),
+      outcome: params.noFf ? 'merged' : 'fast-forward',
+    };
+  };
+
+  const cherryPickCommit = (params = {}) => {
+    const { repo, wt, target } = findMockCommit(params);
+    if (wt.changes.conflicted.length > 0 || wt.inProgressOp !== null) {
+      throw new AppError(ERROR_CODES.CONFLICT_BLOCKED, 'Conflict in progress.');
+    }
+    if (target.parents.length > 1) {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Merge commits cannot be cherry-picked.');
+    }
+    syncMainRepoMirror(repo, wt);
+    return { revision: bump(), outcome: 'applied' };
+  };
+
+  const continueConflict = (params = {}) => {
+    const { repo, wt } = findRepoAndWorktree(params.worktreePath);
+    if (wt.inProgressOp?.type === 'stash-pop') {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, 'stash-pop cannot be continued.');
+    }
+    if (!wt.inProgressOp) {
+      throw new AppError(ERROR_CODES.NO_CONFLICT_IN_PROGRESS, 'No conflict in progress.');
+    }
+    if (wt.changes.conflicted.length > 0) {
+      throw new AppError(ERROR_CODES.CONFLICT_BLOCKED, 'Unresolved conflicts remain.');
+    }
+    const op = wt.inProgressOp.type;
+    wt.inProgressOp = null;
+    syncMainRepoMirror(repo, wt);
+    return { revision: bump(), outcome: 'completed', operation: op };
+  };
+
+  const abortConflict = (params = {}) => {
+    const { repo, wt } = findRepoAndWorktree(params.worktreePath);
+    if (wt.inProgressOp?.type === 'stash-pop') {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, 'stash-pop cannot be aborted.');
+    }
+    if (!wt.inProgressOp) {
+      throw new AppError(ERROR_CODES.NO_CONFLICT_IN_PROGRESS, 'No conflict in progress.');
+    }
+    const op = wt.inProgressOp.type;
+    wt.changes.conflicted = [];
+    wt.inProgressOp = null;
+    syncMainRepoMirror(repo, wt);
+    return { revision: bump(), outcome: 'aborted', operation: op };
+  };
+
+  const resolveConflictWithAi = (params = {}) => {
+    const { wt } = findRepoAndWorktree(params.worktreePath);
+    const conflictedFiles = wt.changes.conflicted.map((c) => c.path);
+    if (conflictedFiles.length === 0 && !wt.inProgressOp) {
+      throw new AppError(ERROR_CODES.NO_CONFLICT_IN_PROGRESS, 'No conflict in progress.');
+    }
+    const prompt = buildConflictResolvePrompt({
+      worktreePath: wt.path,
+      branch: wt.branch,
+      operation: wt.inProgressOp?.type ?? 'conflict',
+      conflictedFiles,
+      locale: params.locale ?? 'zh-CN',
+    });
+    return {
+      mode: 'clipboard_fallback',
+      prompt,
+      reason: 'MOCK_FIXTURE',
+    };
+  };
+
+  const dismissStash = (params = {}) => {
+    const { repo, wt } = findRepoAndWorktree(params.worktreePath);
+    if (wt.inProgressOp?.type === 'stash-pop') {
+      wt.inProgressOp = null;
+    }
+    wt.hasAutoStash = false;
+    syncMainRepoMirror(repo, wt);
+    return { revision: bump(), dismissed: true };
+  };
+
+  const removeWorktree = (params = {}) => {
+    const { repo } = findRepoAndWorktree(params.worktreePath);
+    const targetKey = normalizeMockKey(params.targetWorktreePath);
+    const idx = repo.worktrees.findIndex((item) => normalizeMockKey(item.path) === targetKey);
+    if (idx === -1) {
+      throw new AppError(ERROR_CODES.NO_REPOSITORY, 'Worktree not found.');
+    }
+    const target = repo.worktrees[idx];
+    const classified = classifyMockWt(target, repo.baseBranch);
+    if (!classified.canRemove) {
+      throw new AppError(
+        classified.dirtyCount > 0 || classified.conflictedCount > 0
+          ? ERROR_CODES.WORKTREE_NOT_CLEAN
+          : ERROR_CODES.INVALID_REQUEST,
+        'Worktree cannot be safely removed.',
+      );
+    }
+    repo.worktrees.splice(idx, 1);
+    let deletedBranch = null;
+    const warnings = [];
+    if (params.deleteBranch && target.branch && target.branch !== repo.baseBranch) {
+      const bIdx = repo.localBranches.findIndex((b) => b.name === target.branch);
+      if (bIdx !== -1 && repo.localBranches[bIdx].isMergedIntoBase) {
+        repo.localBranches.splice(bIdx, 1);
+        deletedBranch = target.branch;
+      } else {
+        warnings.push(`Branch "${target.branch}" could not be safely deleted.`);
+      }
+    }
+    return {
+      revision: bump(),
+      removedPath: target.path,
+      deletedBranch,
+      warnings,
+    };
+  };
+
+  const pruneWorktrees = (params = {}) => {
+    const { repo } = findRepoAndWorktree(params.worktreePath);
+    repo.worktrees = repo.worktrees.filter((item) => !item.prunable);
+    return { revision: bump(), pruned: true };
   };
 
   return {
@@ -797,5 +1474,18 @@ export function createMockFixtureStore(options = {}) {
     pull,
     push,
     sync,
+    update,
+    getBranches,
+    checkoutBranch,
+    createBranch,
+    deleteBranch,
+    mergeBranch,
+    cherryPickCommit,
+    continueConflict,
+    abortConflict,
+    resolveConflictWithAi,
+    dismissStash,
+    removeWorktree,
+    pruneWorktrees,
   };
 }

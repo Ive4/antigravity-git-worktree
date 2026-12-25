@@ -1,6 +1,7 @@
 import {
   discoverRepositories,
   normalizeWorkspaceUri,
+  parseWorktreeListPorcelainZ,
   toPathKey,
 } from './discovery.mjs';
 import {
@@ -15,7 +16,11 @@ import {
 } from './git-mutations.mjs';
 import {
   DEFAULT_GRAPH_LIMIT,
+  detectBaseBranch,
+  detectInProgressOp,
   discoverAndBuildSnapshotBase,
+  hasAutoStashEntry,
+  queryBranches,
   queryCommitDetail,
   queryCommitStats,
   queryWorktreeStatus,
@@ -25,8 +30,25 @@ import {
   AppError,
   ERROR_CODES,
   hasPendingRepositoryWrite,
+  runGitRead,
   toAppError,
 } from './git-runner.mjs';
+import {
+  abortConflict,
+  checkoutBranch,
+  cherryPickCommit,
+  continueConflict,
+  createBranch,
+  deleteBranch,
+  mergeBranch,
+  pruneWorktrees,
+  removeWorktree,
+  resolveConflictWithAi,
+  updateBranch,
+} from './git-workbench-mutations.mjs';
+import {
+  ALLOWED_UPDATE_STRATEGIES,
+} from './preferences.mjs';
 
 export const API_ROUTES = Object.freeze([
   '/api/snapshot',
@@ -43,6 +65,19 @@ export const API_ROUTES = Object.freeze([
   '/api/remote/push',
   '/api/remote/sync',
   '/api/preferences',
+  '/api/branches',
+  '/api/branch/checkout',
+  '/api/branch/create',
+  '/api/branch/delete',
+  '/api/branch/merge',
+  '/api/commit/cherry-pick',
+  '/api/remote/update',
+  '/api/conflict/continue',
+  '/api/conflict/abort',
+  '/api/conflict/ai-resolve',
+  '/api/conflict/dismiss-stash',
+  '/api/worktree/remove',
+  '/api/worktree/prune',
 ]);
 
 const SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
@@ -54,12 +89,15 @@ const MAX_FETCH_COOLDOWN_ENTRIES = 64;
 const DEFAULT_AUTO_FETCH_COOLDOWN_MS = 60_000;
 const DEFAULT_AUTO_FETCH_TIMEOUT_MS = 15_000;
 
-function buildSnapshotCacheKey({ effectiveUris, selectedRepoId, graphScope, graphLimit }) {
+function buildSnapshotCacheKey({ effectiveUris, selectedRepoId, selectedWorktreePath, graphScope, graphLimit }) {
   const uriKeys = effectiveUris.map((uri) => {
     const fsPath = normalizeWorkspaceUri(uri, { resolveRealpath: false });
     return fsPath ? (toPathKey(fsPath, { resolveRealpath: false }) ?? fsPath) : uri.trim();
   });
-  return JSON.stringify([uriKeys, selectedRepoId ?? '', graphScope, graphLimit]);
+  const selectedWtKey = selectedWorktreePath
+    ? (toPathKey(selectedWorktreePath, { resolveRealpath: false }) ?? selectedWorktreePath)
+    : '';
+  return JSON.stringify([uriKeys, selectedRepoId ?? '', selectedWtKey, graphScope, graphLimit]);
 }
 
 function setLruMapEntry(map, key, value, maxEntries) {
@@ -112,6 +150,19 @@ function assertRequiredNonEmptyString(value, fieldName) {
   return value;
 }
 
+function assertOptionalUpdateStrategy(value) {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'string' || !ALLOWED_UPDATE_STRATEGIES.includes(value)) {
+    throw new AppError(
+      ERROR_CODES.INVALID_REQUEST,
+      `Invalid strategy "${String(value)}". Allowed: ${ALLOWED_UPDATE_STRATEGIES.join(', ')}.`,
+    );
+  }
+  return value;
+}
+
 function assertOptionalStringArray(value, fieldName) {
   if (value === undefined) {
     return undefined;
@@ -151,9 +202,33 @@ function assertWorkspaceUris(value) {
   return clean;
 }
 
+async function queryWorktreesSummary(worktreePath) {
+  try {
+    const res = await runGitRead(['worktree', 'list', '--porcelain', '-z'], {
+      cwd: worktreePath,
+      allowNonZero: true,
+    });
+    if (res.exitCode !== 0) {
+      return null;
+    }
+    const items = parseWorktreeListPorcelainZ(res.stdout).filter((wt) => !wt.isBare);
+    const prunableCount = items.filter((wt) => wt.prunable).length;
+    const signature = items
+      .map((wt) => `${wt.pathKey ?? wt.path}|${wt.branch ?? ''}|${wt.head ?? ''}|${wt.isLocked ? 1 : 0}|${wt.prunable ? 1 : 0}`)
+      .join('\n');
+    return {
+      count: items.length,
+      prunableCount,
+      signature,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 创建统一 API 路由调度器，负责全部 `POST /api/*` 端点入参白名单校验、
- * 多仓库上下文授权、Git 读写调用、`eventBus` 修订通知与错误 HTTP 状态映射。
+ * 多仓库与多 Worktree 上下文授权、Git 读写调用、`eventBus` 修订通知与错误 HTTP 状态映射。
  *
  * @param {{
  *   eventBus: import('./event-bus.mjs').EventBus,
@@ -168,10 +243,12 @@ function assertWorkspaceUris(value) {
  *   nowFn?: () => number,
  *   discoverAndBuildSnapshot?: typeof discoverAndBuildSnapshotBase,
  *   fetchRepositoryFn?: typeof fetchRepository,
- *   hasPendingRepositoryWriteFn?: typeof hasPendingRepositoryWrite
+ *   hasPendingRepositoryWriteFn?: typeof hasPendingRepositoryWrite,
+ *   runAgentApiFn?: typeof import('./git-runner.mjs').runAgentApi
  * }} deps 后端核心组件依赖
  * @returns {{
- *   dispatch: (pathname: string, rawBody: unknown, context?: { fixture?: string | null, signal?: AbortSignal }) => Promise<{ statusCode: number, body: { ok: boolean, data?: unknown, error?: object } }>
+ *   dispatch: (pathname: string, rawBody: unknown, context?: { fixture?: string | null, signal?: AbortSignal }) => Promise<{ statusCode: number, body: { ok: boolean, data?: unknown, error?: object } }>,
+ *   resolveAffectedWorkspaceKeys: (info: object) => string[]
  * }} 路由分发控制器
  */
 export function createApiRouter(deps) {
@@ -189,6 +266,7 @@ export function createApiRouter(deps) {
     discoverAndBuildSnapshot = discoverAndBuildSnapshotBase,
     fetchRepositoryFn = fetchRepository,
     hasPendingRepositoryWriteFn = hasPendingRepositoryWrite,
+    runAgentApiFn,
   } = deps;
 
   let currentActiveRepo = null;
@@ -198,6 +276,9 @@ export function createApiRouter(deps) {
   const knownWorkspaces = new Map();
   const snapshotCache = new Map();
   const lastFetchAtByRepo = new Map();
+  const lastFetchedAtByRepo = new Map();
+  const stashPopWorktreeKeys = new Set();
+  const dismissedAutoStashKeys = new Set();
   const inFlightFetchCounts = new Map();
   const authorizedEntries = new Map();
   const authorizedById = new Map();
@@ -301,6 +382,23 @@ export function createApiRouter(deps) {
     }
     for (const repo of repos) {
       cacheRepoRecord(repo);
+      if (!repo?.isBare && Array.isArray(repo?.worktrees)) {
+        // 授权同仓全部非裸、非 prunable 的 sibling worktree（仍严格拒绝不在 git worktree list 中的外部路径）
+        for (const wt of repo.worktrees) {
+          if (!wt || wt.prunable || !wt.path || wt.gitDir === null) {
+            continue;
+          }
+          cacheRepoRecord({
+            ...repo,
+            worktreePath: wt.path,
+            gitDir: wt.gitDir,
+            branch: wt.branch,
+            headOid: wt.headOid,
+            isDetached: wt.isDetached,
+            conversationWorktreePath: repo.conversationWorktreePath ?? repo.worktreePath,
+          });
+        }
+      }
     }
   };
 
@@ -377,6 +475,49 @@ export function createApiRouter(deps) {
     return matched;
   };
 
+  const resolveCommonDirKey = (repo) => (repo.gitCommonDir ? (toPathKey(repo.gitCommonDir) ?? repo.id) : repo.id);
+
+  const applyActiveRepoRuntimeFlags = (activeRepo) => {
+    if (!activeRepo || activeRepo.isBare) {
+      return activeRepo;
+    }
+    const commonDirKey = resolveCommonDirKey(activeRepo);
+    const wtKey = activeRepo.worktreePath ? toPathKey(activeRepo.worktreePath) : null;
+    const latestFetched = lastFetchedAtByRepo.get(commonDirKey) ?? activeRepo.lastFetchedAt ?? null;
+    const hideAutoStash = Boolean(wtKey && dismissedAutoStashKeys.has(wtKey) && !stashPopWorktreeKeys.has(wtKey));
+    return {
+      ...activeRepo,
+      lastFetchedAt: latestFetched,
+      hasAutoStash: hideAutoStash ? false : Boolean(activeRepo.hasAutoStash),
+    };
+  };
+
+  const syncStashTrackingAfterOp = (worktreePath, result) => {
+    const wtKey = worktreePath ? toPathKey(worktreePath) : null;
+    if (!wtKey) {
+      return;
+    }
+    if (result?.autoStashed) {
+      dismissedAutoStashKeys.delete(wtKey);
+    }
+    if (result?.outcome === 'conflict') {
+      if (result.operation === 'stash-pop') {
+        stashPopWorktreeKeys.add(wtKey);
+      } else {
+        stashPopWorktreeKeys.delete(wtKey);
+      }
+      return;
+    }
+    stashPopWorktreeKeys.delete(wtKey);
+  };
+
+  const clearStashPopForWorktree = (worktreePath) => {
+    const wtKey = worktreePath ? toPathKey(worktreePath) : null;
+    if (wtKey) {
+      stashPopWorktreeKeys.delete(wtKey);
+    }
+  };
+
   const hasPendingWatcherChange = (repoTarget) => (
     typeof watcher.hasPendingChange === 'function' && watcher.hasPendingChange(repoTarget)
   );
@@ -420,6 +561,7 @@ export function createApiRouter(deps) {
     const body = assertPlainObject(rawBody);
     const providedUris = assertWorkspaceUris(body.workspaceUris);
     const selectedRepoId = assertOptionalNonEmptyString(body.selectedRepoId, 'selectedRepoId');
+    const selectedWorktreePath = assertOptionalNonEmptyString(body.selectedWorktreePath, 'selectedWorktreePath');
     const forceRefresh = assertOptionalBoolean(body.forceRefresh, 'forceRefresh') ?? false;
     const allowCached = assertOptionalBoolean(body.allowCached, 'allowCached') ?? false;
 
@@ -438,6 +580,7 @@ export function createApiRouter(deps) {
       const mockSnapshot = mockFixture.getSnapshot(
         {
           selectedRepoId,
+          selectedWorktreePath,
           graphScope,
           graphLimit,
         },
@@ -460,7 +603,7 @@ export function createApiRouter(deps) {
     const reqSeq = snapshotSeq;
 
     const cacheKey = effectiveUris.length > 0
-      ? buildSnapshotCacheKey({ effectiveUris, selectedRepoId, graphScope, graphLimit })
+      ? buildSnapshotCacheKey({ effectiveUris, selectedRepoId, selectedWorktreePath, graphScope, graphLimit })
       : null;
 
     if (allowCached && !forceRefresh && cacheKey) {
@@ -477,6 +620,7 @@ export function createApiRouter(deps) {
         }
         return {
           ...entry.snapshotData,
+          activeRepo: applyActiveRepoRuntimeFlags(entry.snapshotData.activeRepo),
           watchState,
           preferences,
         };
@@ -490,6 +634,9 @@ export function createApiRouter(deps) {
     const snapshotBase = await discoverAndBuildSnapshot({
       workspaceUris: effectiveUris,
       selectedRepoId,
+      selectedWorktreePath,
+      lastFetchedAtByRepo,
+      stashPopWorktreeKeys,
       graphScope,
       graphLimit,
       onActiveRepoDiscovered: (activeDiscovery, discoveredRepos) => {
@@ -501,21 +648,23 @@ export function createApiRouter(deps) {
       },
     });
 
-    if (snapshotBase.activeRepo) {
-      cacheRepoRecord(snapshotBase.activeRepo);
-      recordWorkspaceSession(snapshotBase.workspaceKey, snapshotBase.activeRepo);
-      watcher.applyStatusBudget(snapshotBase.changes, snapshotBase.activeRepo);
+    const normalizedActiveRepo = applyActiveRepoRuntimeFlags(snapshotBase.activeRepo);
+
+    if (normalizedActiveRepo) {
+      cacheRepoRecord(normalizedActiveRepo);
+      recordWorkspaceSession(snapshotBase.workspaceKey, normalizedActiveRepo);
+      watcher.applyStatusBudget(snapshotBase.changes, normalizedActiveRepo);
     }
 
     // 仅最新快照更新默认回退上下文，避免并发乱序覆盖
     if (reqSeq === snapshotSeq) {
       lastWorkspaceUris = [...effectiveUris];
       lastDiscoveredSummaries = snapshotBase.repositories;
-      currentActiveRepo = snapshotBase.activeRepo;
+      currentActiveRepo = normalizedActiveRepo;
     }
 
-    const watchState = snapshotBase.activeRepo
-      ? watcher.getWatchState(snapshotBase.activeRepo)
+    const watchState = normalizedActiveRepo
+      ? watcher.getWatchState(normalizedActiveRepo)
       : { active: false, degraded: false, reason: null };
 
     const scopedRevision = snapshotBase.workspaceKey
@@ -528,25 +677,26 @@ export function createApiRouter(deps) {
       workspaceKey: snapshotBase.workspaceKey,
       revision: snapshotRevision,
       repositories: snapshotBase.repositories,
-      activeRepo: snapshotBase.activeRepo,
+      activeRepo: normalizedActiveRepo,
+      worktrees: snapshotBase.worktrees ?? [],
       changes: snapshotBase.changes,
       graph: snapshotBase.graph,
     };
 
     if (cacheKey) {
       if (
-        snapshotBase.activeRepo &&
+        normalizedActiveRepo &&
         snapshotBase.workspaceKey &&
         !changedDuringQuery &&
         watchState.active &&
         !watchState.degraded &&
-        !hasPendingWatcherChange(snapshotBase.activeRepo)
+        !hasPendingWatcherChange(normalizedActiveRepo)
       ) {
         writeCachedSnapshot(cacheKey, {
           cachedAt: nowFn(),
           workspaceKey: snapshotBase.workspaceKey,
           revision: snapshotRevision,
-          activeRepo: snapshotBase.activeRepo,
+          activeRepo: normalizedActiveRepo,
           discoveredRepos: discoveredForCache,
           snapshotData,
         });
@@ -578,14 +728,32 @@ export function createApiRouter(deps) {
       ? sinceRevision
       : eventBus.getRevision(workspaceKey);
     watcher.setTarget(repo);
-    const { branchInfo, changes } = await queryWorktreeStatus(repo.worktreePath);
+    const [{ branchInfo, changes }, detectedOp, stashFound, worktreesSummary] = await Promise.all([
+      queryWorktreeStatus(repo.worktreePath),
+      detectInProgressOp(repo.gitDir),
+      hasAutoStashEntry(repo.worktreePath),
+      queryWorktreesSummary(repo.worktreePath),
+    ]);
     const watchState = watcher.applyStatusBudget(changes, repo);
+    const wtKey = toPathKey(repo.worktreePath);
+    const hasStashPop = Boolean(wtKey && stashPopWorktreeKeys.has(wtKey));
+    const inProgressOp = detectedOp ?? (hasStashPop ? { type: 'stash-pop', targetSha: null } : null);
+    const hideAutoStash = Boolean(wtKey && dismissedAutoStashKeys.has(wtKey) && !hasStashPop);
+    const hasAutoStash = hideAutoStash ? false : Boolean(stashFound || hasStashPop);
+    const lastFetchedAt = lastFetchedAtByRepo.get(resolveCommonDirKey(repo)) ?? null;
+
     return {
       workspaceKey,
       revision,
-      activeRepo: withHeadInfo(repo, branchInfo),
+      activeRepo: {
+        ...withHeadInfo(repo, branchInfo),
+        inProgressOp,
+        hasAutoStash,
+        lastFetchedAt,
+      },
       changes,
       watchState,
+      worktreesSummary,
     };
   };
 
@@ -763,14 +931,13 @@ export function createApiRouter(deps) {
       message: body.message,
       autoStageAll,
     });
+    clearStashPopForWorktree(repo.worktreePath);
     const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
     return {
       revision,
       sha: result.sha,
     };
   };
-
-  const resolveCommonDirKey = (repo) => (repo.gitCommonDir ? (toPathKey(repo.gitCommonDir) ?? repo.id) : repo.id);
 
   const getRepoRevision = (repo) => {
     const scopeKeys = resolveAffectedWorkspaceKeys({ channel: 'metadata', target: repo });
@@ -786,6 +953,11 @@ export function createApiRouter(deps) {
 
   const recordFetchAttempt = (commonDirKey, timestamp) => {
     setLruMapEntry(lastFetchAtByRepo, commonDirKey, timestamp, MAX_FETCH_COOLDOWN_ENTRIES);
+  };
+
+  const recordSuccessfulFetch = (commonDirKey, timestamp) => {
+    recordFetchAttempt(commonDirKey, timestamp);
+    setLruMapEntry(lastFetchedAtByRepo, commonDirKey, timestamp, MAX_FETCH_COOLDOWN_ENTRIES);
   };
 
   const trackInFlightFetch = async (commonDirKey, task) => {
@@ -841,12 +1013,13 @@ export function createApiRouter(deps) {
           timeoutMs: autoFetchTimeoutMs,
           detectChanges: true,
         });
-        recordFetchAttempt(commonDirKey, nowFn());
+        const fetchedAt = nowFn();
+        recordSuccessfulFetch(commonDirKey, fetchedAt);
         if (!updated) {
-          return { fetched: true, updated: false, skipped: null, revision: getRepoRevision(repo) };
+          return { fetched: true, updated: false, skipped: null, revision: getRepoRevision(repo), lastFetchedAt: fetchedAt };
         }
         const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
-        return { fetched: true, updated: true, skipped: null, revision };
+        return { fetched: true, updated: true, skipped: null, revision, lastFetchedAt: fetchedAt };
       } catch (error) {
         recordFetchAttempt(commonDirKey, nowFn());
         const appError = toAppError(error);
@@ -881,33 +1054,41 @@ export function createApiRouter(deps) {
 
     const repo = await resolveAuthorizedRepo({ worktreePath, repoId, workspaceUris, allowBare: true });
     const commonDirKey = resolveCommonDirKey(repo);
+    let lastFetchedAt = null;
     await trackInFlightFetch(commonDirKey, async () => {
       await fetchRepositoryFn({
         worktreePath: repo.worktreePath,
         gitCommonDir: repo.gitCommonDir,
       });
-      recordFetchAttempt(commonDirKey, nowFn());
+      lastFetchedAt = nowFn();
+      recordSuccessfulFetch(commonDirKey, lastFetchedAt);
     });
     const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
-    return { revision };
+    return { revision, lastFetchedAt };
   };
 
   const handleRemotePull = async (rawBody, context) => {
     const body = assertPlainObject(rawBody);
     const worktreePath = assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
     const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+    const strategy = assertOptionalUpdateStrategy(body.strategy);
+    const autoStash = assertOptionalBoolean(body.autoStash, 'autoStash');
 
     if (context?.fixture === 'mock') {
-      return mockFixture.pull({ worktreePath });
+      return mockFixture.pull({ worktreePath, strategy, autoStash });
     }
 
     const repo = await resolveAuthorizedRepo({ worktreePath, workspaceUris });
-    await pullBranch({
+    const result = await pullBranch({
       worktreePath: repo.worktreePath,
       gitCommonDir: repo.gitCommonDir,
+      gitDir: repo.gitDir,
+      strategy,
+      autoStash,
     });
+    syncStashTrackingAfterOp(repo.worktreePath, result);
     const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
-    return { revision };
+    return { ...result, revision };
   };
 
   const handleRemotePush = async (rawBody, context) => {
@@ -937,31 +1118,360 @@ export function createApiRouter(deps) {
     const body = assertPlainObject(rawBody);
     const worktreePath = assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
     const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+    const prefs = await preferencesStore.load();
+    const strategy = assertOptionalUpdateStrategy(body.strategy) ?? prefs.defaultUpdateStrategy ?? 'merge';
+    const autoStash = assertOptionalBoolean(body.autoStash, 'autoStash') ?? prefs.autoStashOnUpdate ?? true;
 
     if (context?.fixture === 'mock') {
-      return mockFixture.sync({ worktreePath });
+      return mockFixture.sync({ worktreePath, strategy, autoStash });
     }
 
     const repo = await resolveAuthorizedRepo({ worktreePath, workspaceUris });
-    await syncBranch({
+    const result = await syncBranch({
+      worktreePath: repo.worktreePath,
+      gitCommonDir: repo.gitCommonDir,
+      gitDir: repo.gitDir,
+      strategy,
+      autoStash,
+    });
+    syncStashTrackingAfterOp(repo.worktreePath, result);
+    const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
+    return { ...result, revision };
+  };
+
+  const handleRemoteUpdate = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePath = assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+    const prefs = await preferencesStore.load();
+    const strategy = assertOptionalUpdateStrategy(body.strategy) ?? prefs.defaultUpdateStrategy ?? 'merge';
+    const autoStash = assertOptionalBoolean(body.autoStash, 'autoStash') ?? prefs.autoStashOnUpdate ?? true;
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.update({ worktreePath, strategy, autoStash });
+    }
+
+    const repo = await resolveAuthorizedRepo({ worktreePath, workspaceUris });
+    const result = await updateBranch({
+      worktreePath: repo.worktreePath,
+      gitCommonDir: repo.gitCommonDir,
+      gitDir: repo.gitDir,
+      strategy,
+      autoStash,
+    });
+    syncStashTrackingAfterOp(repo.worktreePath, result);
+    const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
+    return { ...result, revision };
+  };
+
+  const handleBranches = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePath = body.worktreePath == null ? null : assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
+    const repoId = assertOptionalNonEmptyString(body.repoId, 'repoId');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.getBranches({ worktreePath, repoId });
+    }
+
+    const repo = await resolveAuthorizedRepo({ worktreePath, repoId, workspaceUris, allowBare: true });
+    const repoCwd = repo.isBare ? repo.gitCommonDir : repo.worktreePath;
+    const discoveredWorktrees = repo.isBare ? [] : (repo.worktrees ?? []);
+    const baseInfo = repo.isBare
+      ? { baseBranch: null, baseRef: null }
+      : await detectBaseBranch(repoCwd, discoveredWorktrees);
+    return queryBranches(repoCwd, discoveredWorktrees, {
+      baseBranch: baseInfo.baseBranch,
+      baseRef: baseInfo.baseRef,
+    });
+  };
+
+  const handleBranchCheckout = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePath = assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+    const isRemote = assertOptionalBoolean(body.isRemote, 'isRemote') ?? false;
+    const branch = assertOptionalNonEmptyString(body.branch, 'branch');
+    const localName = assertOptionalNonEmptyString(body.localName, 'localName');
+    const remoteRef = assertOptionalNonEmptyString(body.remoteRef, 'remoteRef');
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.checkoutBranch({
+        worktreePath,
+        isRemote,
+        branch: branch ?? undefined,
+        localName: localName ?? undefined,
+        remoteRef: remoteRef ?? undefined,
+      });
+    }
+
+    const repo = await resolveAuthorizedRepo({ worktreePath, workspaceUris });
+    const result = await checkoutBranch({
+      worktreePath: repo.worktreePath,
+      gitCommonDir: repo.gitCommonDir,
+      gitDir: repo.gitDir,
+      isRemote,
+      branch: branch ?? undefined,
+      localName: localName ?? undefined,
+      remoteRef: remoteRef ?? undefined,
+      discoveredWorktrees: repo.worktrees,
+    });
+    clearStashPopForWorktree(repo.worktreePath);
+    const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
+    return { ...result, revision };
+  };
+
+  const handleBranchCreate = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePath = assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+    const name = assertRequiredNonEmptyString(body.name, 'name');
+    const startPoint = assertOptionalNonEmptyString(body.startPoint, 'startPoint');
+    const checkout = assertOptionalBoolean(body.checkout, 'checkout') ?? true;
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.createBranch({ worktreePath, name, startPoint, checkout });
+    }
+
+    const repo = await resolveAuthorizedRepo({ worktreePath, workspaceUris });
+    const result = await createBranch({
+      worktreePath: repo.worktreePath,
+      gitCommonDir: repo.gitCommonDir,
+      name,
+      startPoint,
+      checkout,
+    });
+    const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
+    return { ...result, revision };
+  };
+
+  const handleBranchDelete = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePath = assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+    const name = assertRequiredNonEmptyString(body.name, 'name');
+    const force = assertOptionalBoolean(body.force, 'force') ?? false;
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.deleteBranch({ worktreePath, name, force });
+    }
+
+    const repo = await resolveAuthorizedRepo({ worktreePath, workspaceUris });
+    const result = await deleteBranch({
+      worktreePath: repo.worktreePath,
+      gitCommonDir: repo.gitCommonDir,
+      name,
+      force,
+      discoveredWorktrees: repo.worktrees,
+    });
+    const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
+    return { ...result, revision };
+  };
+
+  const handleBranchMerge = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePath = assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+    const sourceRef = assertRequiredNonEmptyString(body.sourceRef, 'sourceRef');
+    const noFf = assertOptionalBoolean(body.noFf, 'noFf') ?? false;
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.mergeBranch({ worktreePath, sourceRef, noFf });
+    }
+
+    const repo = await resolveAuthorizedRepo({ worktreePath, workspaceUris });
+    const result = await mergeBranch({
+      worktreePath: repo.worktreePath,
+      gitCommonDir: repo.gitCommonDir,
+      gitDir: repo.gitDir,
+      sourceRef,
+      noFf,
+    });
+    syncStashTrackingAfterOp(repo.worktreePath, result);
+    const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
+    return { ...result, revision };
+  };
+
+  const handleCherryPick = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePath = assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+    const sha = assertRequiredNonEmptyString(body.sha, 'sha');
+    if (!SHA_PATTERN.test(sha)) {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, 'sha must be a 7-64 character hexadecimal string.');
+    }
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.cherryPickCommit({ worktreePath, sha });
+    }
+
+    const repo = await resolveAuthorizedRepo({ worktreePath, workspaceUris });
+    const result = await cherryPickCommit({
+      worktreePath: repo.worktreePath,
+      gitCommonDir: repo.gitCommonDir,
+      gitDir: repo.gitDir,
+      sha,
+    });
+    syncStashTrackingAfterOp(repo.worktreePath, result);
+    const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
+    return { ...result, revision };
+  };
+
+  const handleConflictContinue = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePath = assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.continueConflict({ worktreePath });
+    }
+
+    const repo = await resolveAuthorizedRepo({ worktreePath, workspaceUris });
+    const wtKey = toPathKey(repo.worktreePath);
+    const result = await continueConflict({
+      worktreePath: repo.worktreePath,
+      gitCommonDir: repo.gitCommonDir,
+      gitDir: repo.gitDir,
+      isStashPop: Boolean(wtKey && stashPopWorktreeKeys.has(wtKey)),
+    });
+    syncStashTrackingAfterOp(repo.worktreePath, result);
+    const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
+    return { ...result, revision };
+  };
+
+  const handleConflictAbort = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePath = assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.abortConflict({ worktreePath });
+    }
+
+    const repo = await resolveAuthorizedRepo({ worktreePath, workspaceUris });
+    const wtKey = toPathKey(repo.worktreePath);
+    const result = await abortConflict({
+      worktreePath: repo.worktreePath,
+      gitCommonDir: repo.gitCommonDir,
+      gitDir: repo.gitDir,
+      isStashPop: Boolean(wtKey && stashPopWorktreeKeys.has(wtKey)),
+    });
+    clearStashPopForWorktree(repo.worktreePath);
+    const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
+    return { ...result, revision };
+  };
+
+  const handleConflictAiResolve = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePath = assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+    const conversationId = body.conversationId === undefined || body.conversationId === null
+      ? undefined
+      : (typeof body.conversationId === 'string' ? body.conversationId : undefined);
+    const localeRaw = assertOptionalNonEmptyString(body.locale, 'locale');
+    const prefs = await preferencesStore.load();
+    const locale = localeRaw ?? (prefs.locale === 'en' ? 'en' : 'zh-CN');
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.resolveConflictWithAi({ worktreePath, conversationId, locale });
+    }
+
+    const repo = await resolveAuthorizedRepo({ worktreePath, workspaceUris });
+    const wtKey = toPathKey(repo.worktreePath);
+    return resolveConflictWithAi({
+      worktreePath: repo.worktreePath,
+      gitDir: repo.gitDir,
+      conversationId,
+      locale,
+      isStandalone,
+      inProgressOp: wtKey && stashPopWorktreeKeys.has(wtKey) ? { type: 'stash-pop' } : null,
+      runAgentApiFn,
+    });
+  };
+
+  const handleConflictDismissStash = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePath = assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.dismissStash({ worktreePath });
+    }
+
+    const repo = await resolveAuthorizedRepo({ worktreePath, workspaceUris });
+    const wtKey = toPathKey(repo.worktreePath);
+    if (wtKey) {
+      stashPopWorktreeKeys.delete(wtKey);
+      dismissedAutoStashKeys.add(wtKey);
+    }
+    const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
+    return { revision, dismissed: true };
+  };
+
+  const handleWorktreeRemove = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePath = assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
+    const targetWorktreePath = assertRequiredNonEmptyString(body.targetWorktreePath, 'targetWorktreePath');
+    const deleteBranchFlag = assertOptionalBoolean(body.deleteBranch, 'deleteBranch') ?? false;
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.removeWorktree({ worktreePath, targetWorktreePath, deleteBranch: deleteBranchFlag });
+    }
+
+    const repo = await resolveAuthorizedRepo({ worktreePath, workspaceUris });
+    const result = await removeWorktree({
+      worktreePath: repo.worktreePath,
+      gitCommonDir: repo.gitCommonDir,
+      targetWorktreePath,
+      conversationWorktreePath: repo.conversationWorktreePath ?? repo.worktreePath,
+      deleteBranch: deleteBranchFlag,
+    });
+    const removedKey = toPathKey(result.removedPath);
+    if (removedKey) {
+      stashPopWorktreeKeys.delete(removedKey);
+      dismissedAutoStashKeys.delete(removedKey);
+      authorizedByWorktreeKey.delete(removedKey);
+      authorizedEntries.delete(`wt:${removedKey}`);
+    }
+    const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
+    return { ...result, revision };
+  };
+
+  const handleWorktreePrune = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePath = assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.pruneWorktrees({ worktreePath });
+    }
+
+    const repo = await resolveAuthorizedRepo({ worktreePath, workspaceUris });
+    const result = await pruneWorktrees({
       worktreePath: repo.worktreePath,
       gitCommonDir: repo.gitCommonDir,
     });
     const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
-    return { revision };
+    return { ...result, revision };
   };
 
   const handlePreferences = async (rawBody) => {
     const body = assertPlainObject(rawBody);
     const allowedPatch = {};
-    if (body.locale !== undefined) {
-      allowedPatch.locale = body.locale;
-    }
-    if (body.graphScope !== undefined) {
-      allowedPatch.graphScope = body.graphScope;
-    }
-    if (body.splitRatio !== undefined) {
-      allowedPatch.splitRatio = body.splitRatio;
+    for (const key of [
+      'locale',
+      'graphScope',
+      'splitRatio',
+      'activeTab',
+      'worktreesCollapsed',
+      'defaultUpdateStrategy',
+      'autoStashOnUpdate',
+      'autoFetchIntervalSec',
+    ]) {
+      if (body[key] !== undefined) {
+        allowedPatch[key] = body[key];
+      }
     }
     return preferencesStore.update(allowedPatch);
   };
@@ -981,6 +1491,19 @@ export function createApiRouter(deps) {
     ['/api/remote/push', handleRemotePush],
     ['/api/remote/sync', handleRemoteSync],
     ['/api/preferences', handlePreferences],
+    ['/api/branches', handleBranches],
+    ['/api/branch/checkout', handleBranchCheckout],
+    ['/api/branch/create', handleBranchCreate],
+    ['/api/branch/delete', handleBranchDelete],
+    ['/api/branch/merge', handleBranchMerge],
+    ['/api/commit/cherry-pick', handleCherryPick],
+    ['/api/remote/update', handleRemoteUpdate],
+    ['/api/conflict/continue', handleConflictContinue],
+    ['/api/conflict/abort', handleConflictAbort],
+    ['/api/conflict/ai-resolve', handleConflictAiResolve],
+    ['/api/conflict/dismiss-stash', handleConflictDismissStash],
+    ['/api/worktree/remove', handleWorktreeRemove],
+    ['/api/worktree/prune', handleWorktreePrune],
   ]);
 
   const dispatch = async (pathname, rawBody, context = {}) => {

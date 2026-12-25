@@ -18,6 +18,9 @@ import {
   runGitRead,
   runGitWrite,
 } from './git-runner.mjs';
+import {
+  updateBranchLocked,
+} from './git-workbench-mutations.mjs';
 
 const MAX_PATHS_PER_GIT_BATCH = 100;
 
@@ -572,24 +575,40 @@ export async function fetchRepository(params) {
 }
 
 /**
- * 在 Repository 级串行写队列内快进拉取上游更改（`git pull --ff-only`）。
- * 前置校验非 unborn、非 detached、存在远端且已配置 upstream，分支分叉时自动映射为 `NON_FAST_FORWARD`。
+ * 在 Repository 级串行写队列内拉取上游更改。
+ * 未传 `strategy` / `autoStash` 时保持 `--ff-only` 兼容旧调用方；传入时委托统一更新引擎 `updateBranchLocked`。
  *
  * @param {{
  *   worktreePath: string,
  *   gitCommonDir?: string,
+ *   gitDir?: string | null,
+ *   strategy?: 'merge' | 'rebase' | 'ff-only',
+ *   autoStash?: boolean,
  *   runGitNetwork?: typeof runGitNetwork,
+ *   runGitWrite?: typeof runGitWrite,
+ *   runGitRead?: typeof runGitRead,
  *   queryWorktreeStatus?: typeof queryWorktreeStatus,
  *   queryRemotes?: typeof queryRemotes,
  *   timeoutMs?: number,
  *   lockRetryDelaysMs?: number[],
  *   sleepFn?: (ms: number) => Promise<void>
  * }} params 拉取操作参数
- * @returns {Promise<{ upstream: string }>} 本次拉取对应的上游引用名
+ * @returns {Promise<{ upstream: string, outcome?: string, operation?: string, strategy?: string, autoStashed?: boolean, conflictedFiles?: string[] }>} 本次拉取结果
  */
 export async function pullBranch(params) {
   const worktreePath = assertValidWorktreePath(params?.worktreePath);
   const gitCommonDir = resolveCommonDir(worktreePath, params?.gitCommonDir);
+
+  const hasStrategyOverride = params?.strategy !== undefined || params?.autoStash !== undefined;
+  if (hasStrategyOverride) {
+    return enqueueRepositoryWrite(gitCommonDir, () => updateBranchLocked({
+      ...params,
+      worktreePath,
+      gitCommonDir,
+      strategy: params?.strategy ?? 'ff-only',
+      autoStash: params?.autoStash ?? true,
+    }));
+  }
 
   const runNetworkFn = params?.runGitNetwork ?? runGitNetwork;
   const writeOpts = extractWriteRunnerOptions(params ?? {});
@@ -608,39 +627,56 @@ export async function pullBranch(params) {
 }
 
 /**
- * 同步更改，流程同 VS Code「同步更改」按钮：先拉取上游，之后本地仍领先上游时再推送。
- * 与 VS Code 的差异：拉取用 `--ff-only`。分叉时拉取失败（`NON_FAST_FORWARD`），仓库保持原样且不推送，
- * 不会停在面板无法收尾的合并或变基中间状态。
+ * 同步更改：先按配置策略（默认 `merge` + `autoStash`）拉取上游，拉取成功后若本地仍领先上游再推送。
+ * 若拉取或 `stash pop` 发生冲突，停止推送并返回 `{ outcome: 'conflict', ... }`。
  *
  * @param {{
  *   worktreePath: string,
  *   gitCommonDir?: string,
+ *   gitDir?: string | null,
+ *   strategy?: 'merge' | 'rebase' | 'ff-only',
+ *   autoStash?: boolean,
  *   runGitNetwork?: typeof runGitNetwork,
+ *   runGitWrite?: typeof runGitWrite,
+ *   runGitRead?: typeof runGitRead,
  *   queryWorktreeStatus?: typeof queryWorktreeStatus,
  *   queryRemotes?: typeof queryRemotes,
  *   timeoutMs?: number,
  *   lockRetryDelaysMs?: number[],
  *   sleepFn?: (ms: number) => Promise<void>
  * }} params 同步操作参数
- * @returns {Promise<void>}
+ * @returns {Promise<{ outcome: string, operation?: string, strategy: string, autoStashed: boolean, conflictedFiles?: string[], pushed?: boolean }>} 同步结果
  */
 export async function syncBranch(params) {
   const worktreePath = assertValidWorktreePath(params?.worktreePath);
   const gitCommonDir = resolveCommonDir(worktreePath, params?.gitCommonDir);
+  const strategy = params?.strategy ?? 'merge';
+  const autoStash = params?.autoStash ?? true;
 
   const runNetworkFn = params?.runGitNetwork ?? runGitNetwork;
   const queryStatusFn = params?.queryWorktreeStatus ?? queryWorktreeStatus;
   const writeOpts = extractWriteRunnerOptions(params ?? {});
   const networkOpts = { cwd: worktreePath, lockMode: 'none', ...writeOpts };
 
-  await enqueueRepositoryWrite(gitCommonDir, async () => {
-    await readPullableUpstream(worktreePath, params);
-    await runNetworkFn(buildGitArgs('pull', { flags: ['--ff-only'] }), networkOpts);
+  return enqueueRepositoryWrite(gitCommonDir, async () => {
+    const updateResult = await updateBranchLocked({
+      ...params,
+      worktreePath,
+      gitCommonDir,
+      strategy,
+      autoStash,
+    });
+    const { upstream: _ignored, ...rest } = updateResult;
+    if (updateResult.outcome === 'conflict') {
+      return { ...rest, pushed: false };
+    }
     // 领先数要在拉取之后重新读取：拉取会更新远端跟踪分支，只落后时快进后不需要推送
     const { branchInfo } = await queryStatusFn(worktreePath, { timeoutMs: params?.timeoutMs });
     if (branchInfo.ahead > 0) {
       await runNetworkFn(['push'], networkOpts);
+      return { ...rest, pushed: true };
     }
+    return { ...rest, pushed: false };
   });
 }
 

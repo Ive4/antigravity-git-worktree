@@ -175,6 +175,11 @@ test('sdk.mjs 动态导入与 createRequire 回退，以及 preferences.mjs 原�
     locale: 'auto',
     graphScope: 'auto',
     splitRatio: 0.42,
+    activeTab: 'changes',
+    worktreesCollapsed: false,
+    defaultUpdateStrategy: 'merge',
+    autoStashOnUpdate: true,
+    autoFetchIntervalSec: 180,
   });
 
   const updated = await prefsStore.update({ locale: 'zh-CN', splitRatio: 0.99 });
@@ -182,6 +187,11 @@ test('sdk.mjs 动态导入与 createRequire 回退，以及 preferences.mjs 原�
     locale: 'zh-CN',
     graphScope: 'auto',
     splitRatio: 0.85,
+    activeTab: 'changes',
+    worktreesCollapsed: false,
+    defaultUpdateStrategy: 'merge',
+    autoStashOnUpdate: true,
+    autoFetchIntervalSec: 180,
   });
 
   const partialUpdate = await prefsStore.update({ graphScope: 'all', splitRatio: 0.05 });
@@ -189,6 +199,11 @@ test('sdk.mjs 动态导入与 createRequire 回退，以及 preferences.mjs 原�
     locale: 'zh-CN',
     graphScope: 'all',
     splitRatio: 0.15,
+    activeTab: 'changes',
+    worktreesCollapsed: false,
+    defaultUpdateStrategy: 'merge',
+    autoStashOnUpdate: true,
+    autoFetchIntervalSec: 180,
   });
 
   const remainingFiles = fs.readdirSync(path.dirname(prefsPath));
@@ -530,6 +545,11 @@ test('集成测试：全套 POST /api/* 写操作、unborn rm --cached、MM 保�
     locale: 'en',
     graphScope: 'all',
     splitRatio: 0.55,
+    activeTab: 'changes',
+    worktreesCollapsed: false,
+    defaultUpdateStrategy: 'merge',
+    autoStashOnUpdate: true,
+    autoFetchIntervalSec: 180,
   });
 
   const switchedSnap = await postApi(server.url, '/api/snapshot', {
@@ -541,6 +561,11 @@ test('集成测试：全套 POST /api/* 写操作、unborn rm --cached、MM 保�
     locale: 'en',
     graphScope: 'all',
     splitRatio: 0.55,
+    activeTab: 'changes',
+    worktreesCollapsed: false,
+    defaultUpdateStrategy: 'merge',
+    autoStashOnUpdate: true,
+    autoFetchIntervalSec: 180,
   });
   assert.equal(switchedSnap.json.data.graph.scope, 'all');
 });
@@ -731,11 +756,11 @@ test('集成测试：同步更改先快进拉取再推送、分叉时不动仓�
   assert.equal(syncBehind.response.status, 200);
   assert.equal(await execGit(['rev-parse', 'HEAD'], cloneB), aheadSha);
 
-  // 3) 分叉：快进拉取失败返回 NON_FAST_FORWARD，本地既不合并也不推送；拉取前的提取仍更新了远端跟踪分支
+  // 3) 分叉：显式 ff-only 拉取失败返回 NON_FAST_FORWARD，本地既不合并也不推送；拉取前的提取仍更新了远端跟踪分支
   const remoteSha = await commitFile(cloneB, 'remote.txt', 'B advance');
   await execGit(['push'], cloneB);
   const divergedSha = await commitFile(cloneA, 'diverge.txt', 'A diverge');
-  const syncDiverged = await postApi(server.url, '/api/remote/sync', { worktreePath: cloneA });
+  const syncDiverged = await postApi(server.url, '/api/remote/sync', { worktreePath: cloneA, strategy: 'ff-only' });
   assert.equal(syncDiverged.response.status, 409);
   assert.equal(syncDiverged.json.error.code, ERROR_CODES.NON_FAST_FORWARD);
   assert.equal(await execGit(['rev-parse', 'HEAD'], cloneA), divergedSha, '分叉时本地不合并也不变基');
@@ -1145,14 +1170,10 @@ test('集成测试：Standalone 安全边界、GET /preload.js、?fixture=mock �
   const rawModuleRes = await fetch(`${server.url}/modules/i18n.js`);
   assert.equal(rawModuleRes.status, 404);
 
-  // 文件类型图标只按单层 *.svg 文件名提供，编码后的路径穿越、非 SVG 与不存在的文件一律 404
-  const iconRes = await fetch(`${server.url}/file-icons/file_type_js.svg`);
-  assert.equal(iconRes.status, 200);
-  assert.equal(iconRes.headers.get('content-type'), 'image/svg+xml');
-  assert.match(await iconRes.text(), /<svg\b/);
-  for (const badName of ['%2e%2e%2fmain.mjs', '..%2F..%2Fmain.mjs', 'LICENSE', 'missing_icon.svg']) {
-    const badRes = await fetch(`${server.url}/file-icons/${badName}`);
-    assert.equal(badRes.status, 404, `/file-icons/${badName} must be 404`);
+  // V2 改用内联 1.5px 线性 SVG 图标后，/file-icons/* 路由已退役，一律返回 404
+  for (const iconName of ['file_type_js.svg', '%2e%2e%2fmain.mjs', '..%2F..%2Fmain.mjs', 'LICENSE', 'missing_icon.svg']) {
+    const iconRes = await fetch(`${server.url}/file-icons/${iconName}`);
+    assert.equal(iconRes.status, 404, `/file-icons/${iconName} must be 404`);
   }
 
   // 6) ?fixture=mock 完整提交流转（多分支 Merge、中文路径、MM、未跟踪、领先上游）
@@ -1242,11 +1263,7 @@ test('集成测试：Standalone 安全边界、GET /preload.js、?fixture=mock �
       assert.match(htmlText, /<script defer src="\/app\.js\?v=[a-f0-9]{12}"><\/script>/);
     }
   }
-  const iconPage = registeredPages.get('/file-icons/file_type_js.svg');
-  assert.ok(iconPage, 'Sidecar mode must register file icon page routes');
-  const iconResp = await iconPage();
-  assert.equal(iconResp.status, 200);
-  assert.equal(iconResp.contentType, 'image/svg+xml');
+  assert.equal(registeredPages.has('/file-icons/file_type_js.svg'), false, 'Sidecar mode must not register retired file icon routes');
   assert.equal(registeredPages.has('/file-icons/LICENSE'), false);
   for (const apiRoute of API_ROUTES) {
     const entry = registeredApis.get(apiRoute);
@@ -2287,6 +2304,7 @@ test('集成测试：后台静默 fetch 支持远端引用变化检测、按仓�
     updated: false,
     skipped: null,
     revision: initialRevision,
+    lastFetchedAt: fakeNow,
   });
   assert.equal(fetchInvocationCount, 1);
 
@@ -2401,3 +2419,54 @@ test('集成测试：后台静默 fetch 支持远端引用变化检测、按仓�
   assert.equal(noRemoteSilent.body.data.skipped, 'error');
   assert.equal(noRemoteSilent.body.data.errorCode, ERROR_CODES.NO_REMOTE);
 });
+
+test('Review Focus #3: 切换目标至 linked worktree 后，向其 .git/worktrees/<name>/MERGE_HEAD 或 rebase-merge 写入能触发 metadata 刷新', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'm2-linked-wt-watch-'));
+  const mainRepo = path.join(root, 'main-repo');
+  const linkedWt = path.join(root, 'linked-wt');
+  await initConfiguredRepo(mainRepo, 'main');
+  fs.writeFileSync(path.join(mainRepo, 'README.md'), 'init\n');
+  await execGit(['add', '--', 'README.md'], mainRepo);
+  await execGit(['commit', '-m', 'init'], mainRepo);
+  await execGit(['worktree', 'add', '-b', 'feat/linked', linkedWt, 'main'], mainRepo);
+
+  const dotGitText = fs.readFileSync(path.join(linkedWt, '.git'), 'utf8');
+  const gitdirMatch = dotGitText.match(/^gitdir:\s*(.+)$/m);
+  assert.ok(gitdirMatch, 'linked worktree .git must be a gitdir pointer file');
+  const linkedGitDir = path.resolve(linkedWt, gitdirMatch[1].trim());
+  const gitCommonDir = path.join(mainRepo, '.git');
+
+  const events = [];
+  const watcher = createRepositoryWatcher({
+    metadataDebounceMs: 30,
+    worktreeDebounceMs: 30,
+    onChange: (info) => events.push(info.channel),
+  });
+  t.after(() => {
+    watcher.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  // 先挂载主工作树，再切换至 linked worktree，验证工作区与 gitDir 均同步切换
+  watcher.setTarget({ gitCommonDir, gitDir: gitCommonDir, worktreePath: mainRepo, isBare: false });
+  const state = watcher.setTarget({ gitCommonDir, gitDir: linkedGitDir, worktreePath: linkedWt, isBare: false });
+  assert.equal(state.active, true);
+
+  const waitForMetadataCount = async (expected) => {
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      if (events.filter((e) => e === 'metadata').length >= expected) {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.fail(`Expected at least ${expected} metadata events, got ${JSON.stringify(events)}`);
+  };
+
+  fs.writeFileSync(path.join(linkedGitDir, 'MERGE_HEAD'), `${'a'.repeat(40)}\n`, 'utf8');
+  await waitForMetadataCount(1);
+
+  fs.mkdirSync(path.join(linkedGitDir, 'rebase-merge'), { recursive: true });
+  await waitForMetadataCount(2);
+});
+
