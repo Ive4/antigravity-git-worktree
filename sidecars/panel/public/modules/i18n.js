@@ -233,7 +233,7 @@ export const MESSAGES = Object.freeze({
     'conflict.markResolved': '标记为已解决',
     'conflict.markResolvedTitle': '将此冲突文件暂存为已解决（git add）',
     'conflict.modalAbortTitle': '中止 {op}',
-    'conflict.modalAbortBody': '确定要中止当前的「{op}」并丢弃进行中的合并状态吗？',
+    'conflict.modalAbortBody': '确定要中止当前的「{op}」并丢弃进行中的操作状态吗？',
     'conflict.modalAbortConfirm': '中止操作',
 
     // V2 智能 Worktree 态势条

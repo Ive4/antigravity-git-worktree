@@ -825,10 +825,8 @@ function lookupLastFetchedAt(lastFetchedAtByRepo, gitCommonDir, repoId) {
     return typeof value === 'number' && Number.isFinite(value) ? value : null;
   }
   if (typeof lastFetchedAtByRepo === 'object') {
-    const value =
-      (gitCommonDir ? lastFetchedAtByRepo[gitCommonDir] : undefined) ??
-      (commonKey ? lastFetchedAtByRepo[commonKey] : undefined) ??
-      (repoId ? lastFetchedAtByRepo[repoId] : undefined);
+    const ownGet = (key) => (key && Object.hasOwn(lastFetchedAtByRepo, key) ? lastFetchedAtByRepo[key] : undefined);
+    const value = ownGet(gitCommonDir) ?? ownGet(commonKey) ?? ownGet(repoId);
     return typeof value === 'number' && Number.isFinite(value) ? value : null;
   }
   return null;
@@ -1247,12 +1245,34 @@ export async function queryWorktreesOverview(repoCwd, discoveredWorktrees = [], 
     }
 
     const preloaded = wtKey && preloadedByKey ? preloadedByKey.get(wtKey) : null;
+    const dirExists = preloaded ? true : await pathExists(wt.path);
     const statusPromise = preloaded
       ? Promise.resolve(preloaded.statusResult)
-      : queryWorktreeStatus(wt.path, { timeoutMs, runGitRead: runReadFn });
+      : dirExists
+        ? queryWorktreeStatus(wt.path, { timeoutMs, runGitRead: runReadFn })
+        : Promise.resolve({
+          branchInfo: {
+            headOid: isZeroOid(wt.headOid) ? null : wt.headOid,
+            branch: wt.isDetached ? null : (wt.branch ?? null),
+            upstream: null,
+            ahead: 0,
+            behind: 0,
+            isUnborn: isZeroOid(wt.headOid),
+            isDetached: Boolean(wt.isDetached),
+            stashCount: 0,
+          },
+          changes: {
+            conflicted: [],
+            staged: [],
+            unstaged: [],
+            truncated: false,
+          },
+        });
     const opPromise = preloaded
       ? Promise.resolve(preloaded.detectedOp)
-      : detectInProgressOp(wt.gitDir);
+      : dirExists
+        ? detectInProgressOp(wt.gitDir)
+        : Promise.resolve(null);
 
     const [statusResult, detectedOp, lastCommitMeta, mergeMetrics] = await Promise.all([
       statusPromise,
@@ -1262,10 +1282,12 @@ export async function queryWorktreesOverview(repoCwd, discoveredWorktrees = [], 
     ]);
 
     const { branchInfo, changes } = statusResult;
-    const inProgressOp = detectedOp
-      ?? (stashPopWorktreeKeys && wtKey && stashPopWorktreeKeys.has(wtKey)
-        ? { type: 'stash-pop', targetSha: null }
-        : null);
+    const inProgressOp = !dirExists
+      ? null
+      : (detectedOp
+        ?? (stashPopWorktreeKeys && wtKey && stashPopWorktreeKeys.has(wtKey)
+          ? { type: 'stash-pop', targetSha: null }
+          : null));
     const dirtyCount = countUniqueDirtyFiles(changes);
     const conflictedCount = changes.conflicted.length;
     const effectiveHead = branchInfo.isUnborn
@@ -1580,8 +1602,11 @@ export async function discoverAndBuildSnapshotBase(params = {}) {
 
   if (!baseActiveDiscovery.isBare) {
     const requestedKey = selectedWorktreePath ? toPathKey(selectedWorktreePath) : null;
-    const matchedSelected = requestedKey
-      ? discoveredWorktrees.find((wt) => !wt.prunable && wt.pathKey === requestedKey)
+    const candidateSelected = requestedKey
+      ? discoveredWorktrees.find((wt) => !wt.prunable && wt.gitDir !== null && wt.pathKey === requestedKey)
+      : null;
+    const matchedSelected = candidateSelected && await pathExists(candidateSelected.path)
+      ? candidateSelected
       : null;
     if (matchedSelected) {
       effectiveWorktreePath = matchedSelected.path;

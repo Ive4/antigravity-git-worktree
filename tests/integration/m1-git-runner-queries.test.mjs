@@ -691,3 +691,70 @@ test('集成测试：V2 linked worktree 冲突探测、Auto-Stash、queryBranche
   assert.equal(snapFallback.activeRepo.worktreePath, normalizeFsPath(mainDir));
   assert.equal(snapFallback.activeRepo.isMainWorktree, true);
 });
+
+test('集成测试：V2 locked 且目录已缺失的 worktree 不报错，跳过 status 并优雅回退视角', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'v2-int-locked-missing-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const mainDir = path.join(root, 'main-repo');
+  await initConfiguredRepo(mainDir, 'main');
+  fs.writeFileSync(path.join(mainDir, 'base.txt'), 'init\n');
+  await execGit(['add', '--', 'base.txt'], mainDir);
+  await execGit(['commit', '-m', 'init main'], mainDir);
+
+  const lockedDir = path.join(root, 'wt-locked-missing');
+  await execGit(['worktree', 'add', '-b', 'feat/locked-gone', lockedDir], mainDir);
+  await execGit(['worktree', 'lock', '--reason', 'unmounted drive', lockedDir], mainDir);
+  fs.rmSync(lockedDir, { recursive: true, force: true });
+
+  const discovered = await discoverRepositories([toFileUri(mainDir)]);
+  const lockedMeta = discovered[0].worktrees.find((wt) => wt.branch === 'feat/locked-gone');
+  assert.ok(lockedMeta);
+  assert.equal(lockedMeta.isLocked, true);
+  assert.equal(lockedMeta.lockReason, 'unmounted drive');
+  assert.equal(lockedMeta.prunable, false);
+  assert.equal(lockedMeta.gitDir, null);
+
+  const baseInfo = await detectBaseBranch(mainDir, discovered[0].worktrees);
+  const statusCalls = [];
+  const wrappedRead = async (args, opts) => {
+    if (args[0] === 'status') {
+      statusCalls.push(normalizeFsPath(opts.cwd));
+    }
+    return runGitRead(args, opts);
+  };
+
+  const overview = await queryWorktreesOverview(mainDir, discovered[0].worktrees, {
+    baseBranch: baseInfo.baseBranch,
+    baseRef: baseInfo.baseRef,
+    conversationWorktreePath: mainDir,
+    selectedWorktreePath: mainDir,
+    stashPopWorktreeKeys: new Set([normalizeFsPath(lockedDir)]),
+    runGitRead: wrappedRead,
+  });
+
+  assert.equal(statusCalls.includes(normalizeFsPath(lockedDir)), false);
+  const lockedSummary = overview.find((wt) => wt.branch === 'feat/locked-gone');
+  assert.ok(lockedSummary);
+  assert.equal(lockedSummary.prunable, false);
+  assert.equal(lockedSummary.isLocked, true);
+  assert.equal(lockedSummary.lockReason, 'unmounted drive');
+  assert.equal(lockedSummary.dirtyCount, 0);
+  assert.equal(lockedSummary.conflictedCount, 0);
+  assert.equal(lockedSummary.inProgressOp, null);
+  assert.equal(lockedSummary.lastCommitSubject, 'init main');
+  assert.equal(lockedSummary.isMergedIntoBase, true);
+  assert.equal(lockedSummary.status, 'clean_active');
+  assert.equal(lockedSummary.canRemove, false);
+
+  // selectedWorktreePath 指向已删除的 locked worktree 时回退到对话工作树，不抛 ENOENT
+  const snap = await discoverAndBuildSnapshotBase({
+    workspaceUris: [toFileUri(mainDir)],
+    selectedWorktreePath: lockedDir,
+    lastFetchedAtByRepo: Object.create(null),
+  });
+  assert.equal(snap.activeRepo.worktreePath, normalizeFsPath(mainDir));
+  assert.equal(snap.activeRepo.isMainWorktree, true);
+  assert.equal(snap.activeRepo.lastFetchedAt, null);
+  assert.equal(snap.worktrees.find((wt) => wt.branch === 'feat/locked-gone').status, 'clean_active');
+});
