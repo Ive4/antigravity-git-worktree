@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -15,6 +15,10 @@ export const ERROR_CODES = Object.freeze({
   NON_FAST_FORWARD: 'NON_FAST_FORWARD',
   NO_REMOTE: 'NO_REMOTE',
   GIT_ERROR: 'GIT_ERROR',
+  BRANCH_IN_OTHER_WORKTREE: 'BRANCH_IN_OTHER_WORKTREE',
+  BRANCH_NOT_MERGED: 'BRANCH_NOT_MERGED',
+  WORKTREE_NOT_CLEAN: 'WORKTREE_NOT_CLEAN',
+  NO_CONFLICT_IN_PROGRESS: 'NO_CONFLICT_IN_PROGRESS',
 });
 
 export const ERROR_HTTP_STATUS = Object.freeze({
@@ -28,6 +32,10 @@ export const ERROR_HTTP_STATUS = Object.freeze({
   [ERROR_CODES.GIT_LOCKED]: 409,
   [ERROR_CODES.NON_FAST_FORWARD]: 409,
   [ERROR_CODES.NO_REMOTE]: 409,
+  [ERROR_CODES.BRANCH_IN_OTHER_WORKTREE]: 409,
+  [ERROR_CODES.BRANCH_NOT_MERGED]: 409,
+  [ERROR_CODES.WORKTREE_NOT_CLEAN]: 409,
+  [ERROR_CODES.NO_CONFLICT_IN_PROGRESS]: 409,
   [ERROR_CODES.GIT_TIMEOUT]: 504,
   [ERROR_CODES.GIT_ERROR]: 500,
 });
@@ -41,6 +49,7 @@ export const GIT_LOCK_ERROR_PATTERN = /Unable to create '([^']*\.lock)': File ex
 
 const DEFAULT_MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
 const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
+const AGENT_PROMPT_CONTROL_CHAR_PATTERN = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 
 const AUTH_REQUIRED_PATTERNS = [
   /terminal prompts disabled/i,
@@ -928,4 +937,73 @@ export function runGitNetwork(args, options = {}) {
       networkOptions
     )
   );
+}
+
+/**
+ * 通过无 shell 参数数组安全调用 Antigravity 宿主注入的官方 `agentapi` CLI。
+ * 子命令与会话 ID 拒绝所有控制字符；后续消息正文参数允许换行/制表符但拒绝 NUL 与其它 C0 控制字符。
+ * 对 ENOENT、超时、非零退出及非法参数均返回 `{ ok: false, stdout, stderr, reason }` 而不抛出未捕获异常。
+ *
+ * @param {string[]} args 传给 `agentapi` 的参数数组
+ * @param {{ timeoutMs?: number, execFileFn?: typeof execFile }} [options] 执行选项
+ * @returns {Promise<{ ok: boolean, stdout: string, stderr: string, reason?: string }>} 执行结果
+ */
+export function runAgentApi(args, { timeoutMs = 10_000, execFileFn = execFile } = {}) {
+  if (!Array.isArray(args) || args.length === 0) {
+    return Promise.resolve({ ok: false, stdout: '', stderr: '', reason: 'INVALID_REQUEST' });
+  }
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    const pattern = i < 2 ? CONTROL_CHAR_PATTERN : AGENT_PROMPT_CONTROL_CHAR_PATTERN;
+    if (typeof arg !== 'string' || arg.length === 0 || pattern.test(arg)) {
+      return Promise.resolve({ ok: false, stdout: '', stderr: '', reason: 'INVALID_REQUEST' });
+    }
+  }
+  const effectiveTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 10_000;
+
+  return new Promise((resolve) => {
+    const toUtf8 = (value) => (Buffer.isBuffer(value) ? value.toString('utf8') : String(value ?? ''));
+    const resolveError = (error, stdout = '', stderr = '') => {
+      const stdoutText = toUtf8(stdout);
+      const stderrText = toUtf8(stderr);
+      let reason = 'UNKNOWN_ERROR';
+      if (error && error.code === 'ENOENT') {
+        reason = 'ENOENT';
+      } else if (error && (error.code === 'ETIMEDOUT' || (error.killed && error.signal))) {
+        reason = 'TIMEOUT';
+      } else if (error && typeof error.code === 'string' && error.code.length > 0) {
+        reason = error.code;
+      } else if (stderrText.trim().length > 0) {
+        reason = stderrText.trim();
+      } else if (error instanceof Error && error.message) {
+        reason = error.message;
+      }
+      resolve({ ok: false, stdout: stdoutText, stderr: stderrText, reason });
+    };
+
+    try {
+      execFileFn(
+        'agentapi',
+        args,
+        {
+          timeout: effectiveTimeoutMs,
+          windowsHide: true,
+          shell: false,
+        },
+        (error, stdout, stderr) => {
+          if (error) {
+            resolveError(error, stdout, stderr);
+            return;
+          }
+          resolve({
+            ok: true,
+            stdout: toUtf8(stdout),
+            stderr: toUtf8(stderr),
+          });
+        },
+      );
+    } catch (syncError) {
+      resolveError(syncError, '', '');
+    }
+  });
 }

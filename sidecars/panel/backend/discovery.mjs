@@ -269,7 +269,7 @@ export function createWorktreePathResolver(worktreePath) {
  * 解析 `git worktree list --porcelain -z` 的原始 NUL 分隔字节流。
  *
  * @param {Buffer | Uint8Array | string} buffer Git 命令原始 stdout 输出
- * @returns {Array<{ path: string, pathKey: string | null, head: string | null, branch: string | null, branchRef: string | null, isBare: boolean, isDetached: boolean, isLocked: boolean, lockReason: string | null, isPrunable: boolean, pruneReason: string | null }>} 解析后的 Worktree 条目列表
+ * @returns {Array<{ path: string, pathKey: string | null, head: string | null, branch: string | null, branchRef: string | null, isBare: boolean, isDetached: boolean, isLocked: boolean, lockReason: string | null, prunable: boolean, prunableReason: string | null }>} 解析后的 Worktree 条目列表
  */
 export function parseWorktreeListPorcelainZ(buffer) {
   const tokens = splitNullTokens(buffer);
@@ -302,8 +302,8 @@ export function parseWorktreeListPorcelainZ(buffer) {
         isDetached: false,
         isLocked: false,
         lockReason: null,
-        isPrunable: false,
-        pruneReason: null,
+        prunable: false,
+        prunableReason: null,
       };
       continue;
     }
@@ -326,10 +326,10 @@ export function parseWorktreeListPorcelainZ(buffer) {
       current.isLocked = true;
       current.lockReason = token.slice('locked '.length) || null;
     } else if (token === 'prunable') {
-      current.isPrunable = true;
+      current.prunable = true;
     } else if (token.startsWith('prunable ')) {
-      current.isPrunable = true;
-      current.pruneReason = token.slice('prunable '.length) || null;
+      current.prunable = true;
+      current.prunableReason = token.slice('prunable '.length) || null;
     }
   }
 
@@ -461,13 +461,44 @@ function isExistingDirectory(fsPath) {
   }
 }
 
+function resolveWorktreeGitDir(worktree, isMain, gitCommonDir) {
+  if (!worktree || worktree.isBare) {
+    return null;
+  }
+  if (isMain) {
+    return gitCommonDir;
+  }
+  if (worktree.prunable || !worktree.path) {
+    return null;
+  }
+  const dotGitPath = path.join(worktree.path, '.git');
+  try {
+    const stat = fs.statSync(dotGitPath);
+    if (stat.isDirectory()) {
+      return normalizeFsPath(dotGitPath);
+    }
+    if (!stat.isFile()) {
+      return null;
+    }
+    const content = fs.readFileSync(dotGitPath, 'utf8');
+    const firstLine = content.split(/\r?\n/, 1)[0] ?? '';
+    const match = firstLine.match(/^gitdir:\s*(.+)$/i);
+    if (!match) {
+      return null;
+    }
+    return normalizeFsPath(resolveMaybeRelative(worktree.path, match[1].trim()));
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 对宿主传入的 `workspaceUris` 执行两阶段 Repository 发现、按 `gitCommonDir` 去重归并，并匹配当前活跃 Worktree。
  * 忽略非 `file:` URI、非 Git 目录及未显式打开的嵌套 Submodule。
  *
  * @param {string[]} workspaceUris 宿主当前对话打开的工作区 URI 列表
  * @param {{ runGitRead?: typeof runGitRead, timeoutMs?: number }} [options] 执行与测试注入选项
- * @returns {Promise<Array<{ id: string, name: string, gitCommonDir: string, gitDir: string, worktreePath: string | null, isBare: boolean, branch: string | null, headOid: string | null, isDetached: boolean }>>} 发现并归并后的 Repository 列表
+ * @returns {Promise<Array<{ id: string, name: string, gitCommonDir: string, gitDir: string, worktreePath: string | null, conversationWorktreePath?: string, worktrees?: Array<object>, isBare: boolean, branch: string | null, headOid: string | null, isDetached: boolean }>>} 发现并归并后的 Repository 列表
  */
 export async function discoverRepositories(workspaceUris, options = {}) {
   if (!Array.isArray(workspaceUris) || workspaceUris.length === 0) {
@@ -518,11 +549,13 @@ export async function discoverRepositories(workspaceUris, options = {}) {
       ? parseWorktreeListPorcelainZ(worktreeResult.stdout)
       : [];
     const nonBareWorktrees = worktrees.filter((item) => !item.isBare);
+    const activeCandidateWorktrees = nonBareWorktrees.filter((item) => !item.prunable);
 
     let winningHit = null;
     let matchedWorktree = null;
+    let usedSubmoduleFallback = false;
     for (const hit of group.hits) {
-      const candidate = selectLongestMatchingWorktree(hit.wsPath, nonBareWorktrees);
+      const candidate = selectLongestMatchingWorktree(hit.wsPath, activeCandidateWorktrees);
       if (candidate) {
         winningHit = hit;
         matchedWorktree = candidate;
@@ -540,12 +573,17 @@ export async function discoverRepositories(workspaceUris, options = {}) {
         if (toplevel && isPathInside(toplevel, hit.wsPath, { resolveRealpath: false })) {
           const fallbackMeta = worktrees[0] ?? null;
           winningHit = hit;
+          usedSubmoduleFallback = true;
           matchedWorktree = {
             path: toplevel,
             pathKey: toPathKey(toplevel),
             head: fallbackMeta?.head ?? null,
             branch: fallbackMeta?.branch ?? null,
             isDetached: fallbackMeta?.isDetached ?? false,
+            isLocked: fallbackMeta?.isLocked ?? false,
+            lockReason: fallbackMeta?.lockReason ?? null,
+            prunable: false,
+            prunableReason: null,
           };
           break;
         }
@@ -553,12 +591,49 @@ export async function discoverRepositories(workspaceUris, options = {}) {
     }
 
     if (matchedWorktree && winningHit) {
+      const mainWorktree = worktrees[0] && !worktrees[0].isBare ? worktrees[0] : null;
+      const repoWorktrees = usedSubmoduleFallback
+        ? [{
+          path: matchedWorktree.path,
+          pathKey: matchedWorktree.pathKey,
+          gitDir: winningHit.gitDir,
+          headOid: matchedWorktree.head,
+          branch: matchedWorktree.isDetached ? null : matchedWorktree.branch,
+          isDetached: matchedWorktree.isDetached,
+          isMain: true,
+          isLocked: Boolean(matchedWorktree.isLocked),
+          lockReason: matchedWorktree.lockReason ?? null,
+          prunable: false,
+          prunableReason: null,
+        }]
+        : nonBareWorktrees.map((wt) => {
+          const isMain = mainWorktree !== null && wt === mainWorktree;
+          const isWinningMatch = Boolean(wt.pathKey && matchedWorktree.pathKey && wt.pathKey === matchedWorktree.pathKey);
+          const resolvedGitDir = resolveWorktreeGitDir(wt, isMain, group.gitCommonDir)
+            ?? (isWinningMatch ? winningHit.gitDir : null);
+          return {
+            path: wt.path,
+            pathKey: wt.pathKey,
+            gitDir: resolvedGitDir,
+            headOid: wt.head,
+            branch: wt.isDetached ? null : wt.branch,
+            isDetached: wt.isDetached,
+            isMain,
+            isLocked: wt.isLocked,
+            lockReason: wt.lockReason,
+            prunable: wt.prunable,
+            prunableReason: wt.prunableReason,
+          };
+        });
+
       repositories.push({
         id: group.id,
         name: extractRepoDisplayName(matchedWorktree.path),
         gitCommonDir: group.gitCommonDir,
         gitDir: winningHit.gitDir,
         worktreePath: matchedWorktree.path,
+        conversationWorktreePath: matchedWorktree.path,
+        worktrees: repoWorktrees,
         isBare: false,
         branch: matchedWorktree.isDetached ? null : matchedWorktree.branch,
         headOid: matchedWorktree.head,

@@ -6,6 +6,9 @@ import { AppError, ERROR_CODES } from './git-runner.mjs';
 
 export const ALLOWED_LOCALES = Object.freeze(['auto', 'zh-CN', 'en']);
 export const ALLOWED_GRAPH_SCOPES = Object.freeze(['auto', 'all']);
+export const ALLOWED_TABS = Object.freeze(['changes', 'graph', 'branches']);
+export const ALLOWED_UPDATE_STRATEGIES = Object.freeze(['merge', 'rebase', 'ff-only']);
+export const ALLOWED_AUTO_FETCH_INTERVALS = Object.freeze([0, 60, 180, 300, 600]);
 export const MIN_SPLIT_RATIO = 0.15;
 export const MAX_SPLIT_RATIO = 0.85;
 
@@ -13,6 +16,11 @@ export const DEFAULT_PREFERENCES = Object.freeze({
   locale: 'auto',
   graphScope: 'auto',
   splitRatio: 0.42,
+  activeTab: 'changes',
+  worktreesCollapsed: false,
+  defaultUpdateStrategy: 'merge',
+  autoStashOnUpdate: true,
+  autoFetchIntervalSec: 180,
 });
 
 function isPlainObject(value) {
@@ -40,10 +48,21 @@ export function resolvePreferencesPath(customPath) {
 
 /**
  * 按严格白名单校验并规范化偏好更新字段。
- * `locale` 限 `auto|zh-CN|en`、`graphScope` 限 `auto|all`、`splitRatio` 校验为有限数并钳制在 `0.15–0.85`。
+ * `locale` 限 `auto|zh-CN|en`、`graphScope` 限 `auto|all`、`splitRatio` 校验为有限数并钳制在 `0.15–0.85`，
+ * `activeTab` 限 `changes|graph|branches`、`defaultUpdateStrategy` 限 `merge|rebase|ff-only`、
+ * `autoFetchIntervalSec` 限 `0|60|180|300|600`、`worktreesCollapsed` 与 `autoStashOnUpdate` 为布尔值。
  *
  * @param {unknown} rawPatch 客户端提交的偏好部分或完整字段对象
- * @returns {{ locale?: 'auto' | 'zh-CN' | 'en', graphScope?: 'auto' | 'all', splitRatio?: number }} 校验通过的规范化增量对象
+ * @returns {{
+ *   locale?: 'auto' | 'zh-CN' | 'en',
+ *   graphScope?: 'auto' | 'all',
+ *   splitRatio?: number,
+ *   activeTab?: 'changes' | 'graph' | 'branches',
+ *   worktreesCollapsed?: boolean,
+ *   defaultUpdateStrategy?: 'merge' | 'rebase' | 'ff-only',
+ *   autoStashOnUpdate?: boolean,
+ *   autoFetchIntervalSec?: 0 | 60 | 180 | 300 | 600,
+ * }} 校验通过的规范化增量对象
  */
 export function validatePreferencesPatch(rawPatch) {
   if (!isPlainObject(rawPatch)) {
@@ -80,6 +99,56 @@ export function validatePreferencesPatch(rawPatch) {
     patch.splitRatio = Number(clamped.toFixed(4));
   }
 
+  if (rawPatch.activeTab !== undefined) {
+    if (typeof rawPatch.activeTab !== 'string' || !ALLOWED_TABS.includes(rawPatch.activeTab)) {
+      throw new AppError(
+        ERROR_CODES.INVALID_REQUEST,
+        `Invalid activeTab "${String(rawPatch.activeTab)}". Allowed: ${ALLOWED_TABS.join(', ')}.`,
+      );
+    }
+    patch.activeTab = rawPatch.activeTab;
+  }
+
+  if (rawPatch.worktreesCollapsed !== undefined) {
+    if (typeof rawPatch.worktreesCollapsed !== 'boolean') {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, 'worktreesCollapsed must be a boolean.');
+    }
+    patch.worktreesCollapsed = rawPatch.worktreesCollapsed;
+  }
+
+  if (rawPatch.defaultUpdateStrategy !== undefined) {
+    if (
+      typeof rawPatch.defaultUpdateStrategy !== 'string' ||
+      !ALLOWED_UPDATE_STRATEGIES.includes(rawPatch.defaultUpdateStrategy)
+    ) {
+      throw new AppError(
+        ERROR_CODES.INVALID_REQUEST,
+        `Invalid defaultUpdateStrategy "${String(rawPatch.defaultUpdateStrategy)}". Allowed: ${ALLOWED_UPDATE_STRATEGIES.join(', ')}.`,
+      );
+    }
+    patch.defaultUpdateStrategy = rawPatch.defaultUpdateStrategy;
+  }
+
+  if (rawPatch.autoStashOnUpdate !== undefined) {
+    if (typeof rawPatch.autoStashOnUpdate !== 'boolean') {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, 'autoStashOnUpdate must be a boolean.');
+    }
+    patch.autoStashOnUpdate = rawPatch.autoStashOnUpdate;
+  }
+
+  if (rawPatch.autoFetchIntervalSec !== undefined) {
+    if (
+      typeof rawPatch.autoFetchIntervalSec !== 'number' ||
+      !ALLOWED_AUTO_FETCH_INTERVALS.includes(rawPatch.autoFetchIntervalSec)
+    ) {
+      throw new AppError(
+        ERROR_CODES.INVALID_REQUEST,
+        `Invalid autoFetchIntervalSec "${String(rawPatch.autoFetchIntervalSec)}". Allowed: ${ALLOWED_AUTO_FETCH_INTERVALS.join(', ')}.`,
+      );
+    }
+    patch.autoFetchIntervalSec = rawPatch.autoFetchIntervalSec;
+  }
+
   return patch;
 }
 
@@ -97,6 +166,27 @@ function sanitizeStoredPreferences(rawStored) {
   if (typeof rawStored.splitRatio === 'number' && Number.isFinite(rawStored.splitRatio)) {
     const clamped = Math.min(MAX_SPLIT_RATIO, Math.max(MIN_SPLIT_RATIO, rawStored.splitRatio));
     result.splitRatio = Number(clamped.toFixed(4));
+  }
+  if (typeof rawStored.activeTab === 'string' && ALLOWED_TABS.includes(rawStored.activeTab)) {
+    result.activeTab = rawStored.activeTab;
+  }
+  if (typeof rawStored.worktreesCollapsed === 'boolean') {
+    result.worktreesCollapsed = rawStored.worktreesCollapsed;
+  }
+  if (
+    typeof rawStored.defaultUpdateStrategy === 'string' &&
+    ALLOWED_UPDATE_STRATEGIES.includes(rawStored.defaultUpdateStrategy)
+  ) {
+    result.defaultUpdateStrategy = rawStored.defaultUpdateStrategy;
+  }
+  if (typeof rawStored.autoStashOnUpdate === 'boolean') {
+    result.autoStashOnUpdate = rawStored.autoStashOnUpdate;
+  }
+  if (
+    typeof rawStored.autoFetchIntervalSec === 'number' &&
+    ALLOWED_AUTO_FETCH_INTERVALS.includes(rawStored.autoFetchIntervalSec)
+  ) {
+    result.autoFetchIntervalSec = rawStored.autoFetchIntervalSec;
   }
   return result;
 }
@@ -123,8 +213,8 @@ async function atomicWriteJson(filePath, payload) {
  * @param {{ filePath?: string }} [options] 可选自定义存储路径（用于测试隔离）
  * @returns {{
  *   filePath: string,
- *   load: () => Promise<{ locale: 'auto' | 'zh-CN' | 'en', graphScope: 'auto' | 'all', splitRatio: number }>,
- *   update: (rawPatch: unknown) => Promise<{ locale: 'auto' | 'zh-CN' | 'en', graphScope: 'auto' | 'all', splitRatio: number }>
+ *   load: () => Promise<object>,
+ *   update: (rawPatch: unknown) => Promise<object>
  * }} 偏好读写控制器
  */
 export function createPreferencesStore(options = {}) {

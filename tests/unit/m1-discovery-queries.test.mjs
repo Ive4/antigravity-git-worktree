@@ -48,7 +48,7 @@ import {
   splitNullTokens,
 } from '../../sidecars/panel/backend/git-runner.mjs';
 
-test('ERROR_CODES 与 HTTP 状态映射完整覆盖 spec 5.1 全部 12 个错误码', () => {
+test('ERROR_CODES 与 HTTP 状态映射完整覆盖 spec 5.1 全部 16 个错误码', () => {
   const expectedCodes = [
     'INVALID_REQUEST',
     'OUT_OF_WORKTREE',
@@ -62,6 +62,10 @@ test('ERROR_CODES 与 HTTP 状态映射完整覆盖 spec 5.1 全部 12 个错误
     'NON_FAST_FORWARD',
     'NO_REMOTE',
     'GIT_ERROR',
+    'BRANCH_IN_OTHER_WORKTREE',
+    'BRANCH_NOT_MERGED',
+    'WORKTREE_NOT_CLEAN',
+    'NO_CONFLICT_IN_PROGRESS',
   ];
   assert.deepEqual(Object.keys(ERROR_CODES).sort(), [...expectedCodes].sort());
 
@@ -384,18 +388,148 @@ test('parseWorktreeListPorcelainZ 正确解析主工作树、链接工作树、b
       'worktree D:/repo-bare.git',
       'bare',
       '',
+      'worktree D:/repo-locked-bare',
+      'HEAD ccccccc333333333333333333333333333333333',
+      'branch refs/heads/lock-only',
+      'locked',
+      'prunable',
+      '',
+      'worktree D:/repo-gone',
+      'HEAD ddddddd444444444444444444444444444444444',
+      'branch refs/heads/gone-branch',
+      'prunable gitdir file points to non-existent location',
+      '',
       '',
     ].join('\0'),
     'utf8'
   );
   const list = parseWorktreeListPorcelainZ(payload);
-  assert.equal(list.length, 3);
+  assert.equal(list.length, 5);
   assert.equal(list[0].branch, 'main');
   assert.equal(list[0].isBare, false);
   assert.equal(list[1].isDetached, true);
   assert.equal(list[1].isLocked, true);
   assert.equal(list[1].lockReason, 'reason with space');
   assert.equal(list[2].isBare, true);
+  assert.equal(list[3].isLocked, true);
+  assert.equal(list[3].lockReason, null);
+  assert.equal(list[3].prunable, true);
+  assert.equal(list[3].prunableReason, null);
+  assert.equal(list[4].prunable, true);
+  assert.equal(list[4].prunableReason, 'gitdir file points to non-existent location');
+});
+
+test('discoverRepositories 附加完整 worktrees（含主/linked gitDir 解析、locked、prunable）与 conversationWorktreePath', async (t) => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'm1-wt-meta-'));
+  const mainDir = path.join(sandbox, 'main-repo');
+  const commonDir = path.join(mainDir, '.git');
+  const linkedDir = path.join(sandbox, 'linked-wt');
+  const linkedGitDir = path.join(commonDir, 'worktrees', 'linked-wt');
+  const goneDir = path.join(sandbox, 'gone-wt');
+
+  fs.mkdirSync(linkedGitDir, { recursive: true });
+  fs.mkdirSync(linkedDir, { recursive: true });
+  // linked worktree 的 .git 为文件，包含 relative/absolute gitdir 指针
+  fs.writeFileSync(path.join(linkedDir, '.git'), `gitdir: ${linkedGitDir}\n`, 'utf8');
+
+  t.after(() => fs.rmSync(sandbox, { recursive: true, force: true }));
+
+  const normMain = normalizeFsPath(mainDir);
+  const normCommon = normalizeFsPath(commonDir);
+  const normLinked = normalizeFsPath(linkedDir);
+  const normLinkedGit = normalizeFsPath(linkedGitDir);
+  const normGone = normalizeFsPath(goneDir);
+
+  const fakeRunGitRead = async (args) => {
+    if (args[0] === 'rev-parse') {
+      return {
+        exitCode: 0,
+        stdout: Buffer.from(`${normCommon}\n${normLinkedGit}\ntrue\nfalse\n`),
+        stderr: Buffer.alloc(0),
+        stdoutText: `${normCommon}\n${normLinkedGit}\ntrue\nfalse\n`,
+        stderrText: '',
+      };
+    }
+    if (args[0] === 'worktree') {
+      const wtBuf = Buffer.from(
+        [
+          `worktree ${normMain}`,
+          'HEAD 1111111111111111111111111111111111111111',
+          'branch refs/heads/main',
+          '',
+          `worktree ${normLinked}`,
+          'HEAD 2222222222222222222222222222222222222222',
+          'branch refs/heads/feat/wt',
+          'locked keep me',
+          '',
+          `worktree ${normGone}`,
+          'HEAD 3333333333333333333333333333333333333333',
+          'branch refs/heads/old/gone',
+          'prunable directory removed',
+          '',
+          '',
+        ].join('\0'),
+        'utf8',
+      );
+      return {
+        exitCode: 0,
+        stdout: wtBuf,
+        stderr: Buffer.alloc(0),
+        stdoutText: wtBuf.toString('utf8'),
+        stderrText: '',
+      };
+    }
+    throw new Error(`Unexpected git call: ${args.join(' ')}`);
+  };
+
+  const repos = await discoverRepositories([toFileUri(linkedDir)], { runGitRead: fakeRunGitRead });
+  assert.equal(repos.length, 1);
+  const repo = repos[0];
+  assert.equal(repo.worktreePath, normLinked);
+  assert.equal(repo.conversationWorktreePath, normLinked);
+  assert.equal(repo.worktrees.length, 3);
+
+  assert.deepEqual(repo.worktrees[0], {
+    path: normMain,
+    pathKey: toPathKey(normMain),
+    gitDir: normCommon,
+    headOid: '1111111111111111111111111111111111111111',
+    branch: 'main',
+    isDetached: false,
+    isMain: true,
+    isLocked: false,
+    lockReason: null,
+    prunable: false,
+    prunableReason: null,
+  });
+
+  assert.deepEqual(repo.worktrees[1], {
+    path: normLinked,
+    pathKey: toPathKey(normLinked),
+    gitDir: normLinkedGit,
+    headOid: '2222222222222222222222222222222222222222',
+    branch: 'feat/wt',
+    isDetached: false,
+    isMain: false,
+    isLocked: true,
+    lockReason: 'keep me',
+    prunable: false,
+    prunableReason: null,
+  });
+
+  assert.deepEqual(repo.worktrees[2], {
+    path: normGone,
+    pathKey: toPathKey(normGone),
+    gitDir: null,
+    headOid: '3333333333333333333333333333333333333333',
+    branch: 'old/gone',
+    isDetached: false,
+    isMain: false,
+    isLocked: false,
+    lockReason: null,
+    prunable: true,
+    prunableReason: 'directory removed',
+  });
 });
 
 const parseStatusChunks = (chunks, options) => {
