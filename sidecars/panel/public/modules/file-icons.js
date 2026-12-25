@@ -284,8 +284,3 @@ export function createFileIcon(doc, relPath, className = '') {
 
   return svg;
 }
-
-// TODO(Wave 3): removed after app.js migrates to createFileIcon
-export function resolveFileIconUrl() {
-  return '';
-}

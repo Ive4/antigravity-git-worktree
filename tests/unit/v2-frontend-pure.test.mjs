@@ -48,6 +48,7 @@ import {
   filterBranches,
   resolveRemoteCheckoutAction,
 } from '../../sidecars/panel/public/modules/branches-view.js';
+import { createPeriodicAutoFetchController } from '../../sidecars/panel/public/app.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ALLOWED_SVG_TAGS = new Set(['path', 'circle', 'rect', 'line', 'polyline', 'polygon']);
@@ -847,7 +848,103 @@ test('branches-view: filterBranches and resolveRemoteCheckoutAction cover slash 
   );
 });
 
-test('public-bundle: registers icons.js and all Wave 2 view modules, keeps Wave 3 compat modules, and compiles cleanly', () => {
+test('app: createPeriodicAutoFetchController handles 180s interval, 0 stop, hidden pause/resume, and busy skip/reschedule', async () => {
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map();
+  const setTimeoutFn = (fn, ms) => {
+    const id = nextId++;
+    timers.set(id, { at: now + ms, fn, ms });
+    return id;
+  };
+  const clearTimeoutFn = (id) => {
+    timers.delete(id);
+  };
+  const advance = (ms) => {
+    now += ms;
+    while (true) {
+      let dueId = null;
+      let dueAt = Infinity;
+      for (const [id, item] of timers.entries()) {
+        if (item.at <= now && item.at < dueAt) {
+          dueId = id;
+          dueAt = item.at;
+        }
+      }
+      if (dueId === null) break;
+      const task = timers.get(dueId);
+      timers.delete(dueId);
+      task.fn();
+    }
+  };
+
+  let intervalSec = 180;
+  let visible = true;
+  let busy = false;
+  let fetchCalls = 0;
+
+  const ctrl = createPeriodicAutoFetchController({
+    getIntervalSec: () => intervalSec,
+    isVisible: () => visible,
+    isBusy: () => busy,
+    triggerFetch: () => {
+      fetchCalls += 1;
+      return Promise.resolve();
+    },
+    setTimeoutFn,
+    clearTimeoutFn,
+  });
+
+  // 180s periodic firing & no double scheduling
+  ctrl.schedule();
+  ctrl.schedule();
+  assert.equal(timers.size, 1);
+  advance(179_999);
+  assert.equal(fetchCalls, 0);
+  advance(1);
+  assert.equal(fetchCalls, 1);
+  assert.equal(timers.size, 1, 'Must reschedule next interval after firing');
+
+  // Busy skips current tick and reschedules
+  busy = true;
+  advance(180_000);
+  assert.equal(fetchCalls, 1, 'Must skip fetch while busy');
+  assert.equal(timers.size, 1, 'Must reschedule after busy skip');
+  busy = false;
+  advance(180_000);
+  assert.equal(fetchCalls, 2);
+
+  // Hidden pauses, visible resumes via reschedule
+  visible = false;
+  ctrl.stop();
+  assert.equal(timers.size, 0);
+  ctrl.schedule();
+  assert.equal(timers.size, 0, 'Must not schedule while hidden');
+  advance(360_000);
+  assert.equal(fetchCalls, 2);
+  visible = true;
+  ctrl.reschedule();
+  assert.equal(timers.size, 1);
+  advance(180_000);
+  assert.equal(fetchCalls, 3);
+
+  // Interval 0 stops immediately
+  intervalSec = 0;
+  ctrl.reschedule();
+  assert.equal(timers.size, 0, 'Interval 0 must clear pending timer');
+  advance(600_000);
+  assert.equal(fetchCalls, 3);
+
+  // Changing back to 60s resumes
+  intervalSec = 60;
+  ctrl.reschedule();
+  advance(60_000);
+  assert.equal(fetchCalls, 4);
+  ctrl.stop();
+  assert.equal(timers.size, 0);
+});
+
+test('public-bundle: registers V2 modules, excludes retired modules, and compiles cleanly', () => {
   for (const mod of [
     'modules/icons.js',
     'modules/file-icons.js',
@@ -855,12 +952,21 @@ test('public-bundle: registers icons.js and all Wave 2 view modules, keeps Wave 
     'modules/conflict-banner.js',
     'modules/worktrees-view.js',
     'modules/branches-view.js',
-    'modules/repos-view.js',
-    'modules/codicons.js',
+    'modules/changes-view.js',
+    'modules/graph-view.js',
+    'modules/progress-bar.js',
+    'modules/toast.js',
+    'app.js',
   ]) {
     assert.ok(PANEL_APP_MODULES.includes(mod), `Missing ${mod} in PANEL_APP_MODULES`);
   }
-  assert.ok(!PANEL_APP_MODULES.includes('modules/file-icon-map.js'));
+  for (const retired of [
+    'modules/repos-view.js',
+    'modules/codicons.js',
+    'modules/file-icon-map.js',
+  ]) {
+    assert.ok(!PANEL_APP_MODULES.includes(retired), `Retired module ${retired} must not be in PANEL_APP_MODULES`);
+  }
   const publicDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../sidecars/panel/public');
   const bundle = buildPanelAppBundle(publicDir);
   assert.doesNotThrow(() => new vm.Script(bundle, { filename: 'v2-app.classic.js' }));

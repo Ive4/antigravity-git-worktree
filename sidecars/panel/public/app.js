@@ -1,7 +1,7 @@
 /**
- * Antigravity Git Graph 面板前端主协调入口。
- * 负责宿主主题同步、Workspace 被动跟随、挂起式长轮询、存储库列表切换、
- * 上下双区折叠与中缝拖拽、模态弹窗与轻提示系统，以及偏好防抖持久化。
+ * Antigravity Git & Worktree 紧凑工作台（V2）前端主协调入口。
+ * 负责宿主主题同步、Workspace 被动跟随、挂起式长轮询、定时后台 Fetch、
+ * 多 Worktree 视角切换（含失效回退）、三标签工作区总装、模态弹窗与轻提示系统。
  */
 
 import { initThemeSync } from './modules/theme.js';
@@ -11,73 +11,64 @@ import {
   translateApiError,
 } from './modules/i18n.js';
 import { createApiClient, ApiClientError } from './modules/api-client.js';
+import { createIcon } from './modules/icons.js';
+import { createHeaderView } from './modules/header-view.js';
+import { createConflictBanner } from './modules/conflict-banner.js';
+import { createWorktreesView } from './modules/worktrees-view.js';
+import { createBranchesView } from './modules/branches-view.js';
 import { createChangesView } from './modules/changes-view.js';
 import { createGraphView } from './modules/graph-view.js';
-import { createReposView } from './modules/repos-view.js';
 import { createProgressBar } from './modules/progress-bar.js';
-import { CODICON_PATHS } from './modules/codicons.js';
-import { resolveFileIconUrl } from './modules/file-icons.js';
 import { createToastController } from './modules/toast.js';
 
-const SVG_NS = 'http://www.w3.org/2000/svg';
-const DEFAULT_SPLIT_RATIO = 0.42;
-const MIN_SPLIT_RATIO = 0.15;
-const MAX_SPLIT_RATIO = 0.85;
 const INITIAL_GRAPH_LIMIT = 150;
 const GRAPH_PAGE_STEP = 200;
 const GRAPH_SOFT_LIMIT = 2000;
 const EVENTS_WAIT_TIMEOUT_MS = 20000;
 const WORKSPACE_BOOTSTRAP_TIMEOUT_MS = 1200;
 const EMPTY_WORKSPACE_DEFER_MS = 180;
+const DEFAULT_AUTO_FETCH_INTERVAL_SEC = 180;
+const TAB_ORDER = ['changes', 'graph', 'branches'];
+const VALID_TABS = new Set(TAB_ORDER);
+const VALID_STRATEGIES = new Set(['merge', 'rebase', 'ff-only']);
+const VALID_INTERVALS = new Set([0, 60, 180, 300, 600]);
+const PREFS_STORAGE_KEY = 'ag-git-graph:prefs';
 
-const clampSplitRatio = (value) => {
-  if (!Number.isFinite(value)) return DEFAULT_SPLIT_RATIO;
-  return Math.max(MIN_SPLIT_RATIO, Math.min(MAX_SPLIT_RATIO, Number(value.toFixed(4))));
-};
-
-/**
- * 创建 16×16 Codicon 填充图标元素（无全局状态副作用）。
- *
- * @param {string} name `CODICON_PATHS` 中的图标名
- * @param {string} [extraClass=''] 追加 CSS 类名
- * @returns {SVGElement} 内联矢量图标 DOM 节点
- */
-export const createIcon = (name, extraClass = '') => {
-  const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 16 16');
-  svg.setAttribute('aria-hidden', 'true');
-  svg.setAttribute('class', extraClass ? `gw-icon ${extraClass}` : 'gw-icon');
-  for (const entry of CODICON_PATHS[name]) {
-    const pathEl = document.createElementNS(SVG_NS, 'path');
-    if (typeof entry === 'string') {
-      pathEl.setAttribute('d', entry);
-    } else {
-      pathEl.setAttribute('d', entry.d);
-      pathEl.setAttribute('fill-rule', 'evenodd');
-      pathEl.setAttribute('clip-rule', 'evenodd');
-    }
-    svg.append(pathEl);
+const normalizeComparePath = (rawPath) => {
+  if (typeof rawPath !== 'string') return '';
+  const trimmed = rawPath.trim().replaceAll('\\', '/');
+  if (!trimmed) return '';
+  const noTrailing = trimmed.length > 1 ? trimmed.replace(/\/+$/, '') : trimmed;
+  if (/^[a-zA-Z]:(?:\/|$)/.test(noTrailing)) {
+    return noTrailing.toLowerCase();
   }
-  return svg;
+  return noTrailing;
 };
 
-const currentThemeMode = () => (document.documentElement.dataset.theme === 'light' ? 'light' : 'dark');
-
-/**
- * 创建 16×16 文件类型图标（vscode-icons）元素，按当前明暗主题选取图标变体（无全局状态副作用）。
- *
- * @param {string} filePath 仓库内相对路径
- * @returns {HTMLImageElement} 文件图标节点，`data-file-path` 供主题切换时重新解析
- */
-export const createFileIcon = (filePath) => {
-  const img = document.createElement('img');
-  img.className = 'gw-file-icon';
-  img.alt = '';
-  img.width = 16;
-  img.height = 16;
-  img.dataset.filePath = filePath;
-  img.src = resolveFileIconUrl(filePath, currentThemeMode());
-  return img;
+const copyTextWithFallback = async (text) => {
+  try {
+    if (navigator?.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // sandbox iframe 下 Clipboard API 可能受限，回退到临时 textarea 复制
+  }
+  try {
+    const helper = document.createElement('textarea');
+    helper.value = text;
+    helper.setAttribute('readonly', 'true');
+    helper.style.position = 'fixed';
+    helper.style.opacity = '0';
+    helper.style.pointerEvents = 'none';
+    document.body.append(helper);
+    helper.select();
+    const ok = document.execCommand('copy');
+    helper.remove();
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
 };
 
 /**
@@ -126,7 +117,7 @@ const readQueryParam = (key) => {
 
 const safeReadLocalPrefs = () => {
   try {
-    const raw = window.localStorage?.getItem('ag-git-graph:prefs');
+    const raw = window.localStorage?.getItem(PREFS_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? parsed : null;
@@ -137,7 +128,7 @@ const safeReadLocalPrefs = () => {
 
 const safeWriteLocalPrefs = (prefs) => {
   try {
-    window.localStorage?.setItem('ag-git-graph:prefs', JSON.stringify(prefs));
+    window.localStorage?.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
   } catch {
     // sandbox="allow-scripts" 隔离 iframe 下禁止访问 localStorage 时静默跳过
   }
@@ -198,8 +189,6 @@ export const areWorkspaceUriListsEqual = (a, b) => {
 
 /**
  * 协调宿主工作区首屏拉取、`onWorkspaceChange` 事件流与过渡性空列表防抖。
- * 宿主在新建对话分配 `conversationId` 重建 iframe 时，可能先推送空数组再在数毫秒后推送真实工作区；
- * 暂缓提交空列表可避免多余空快照与「未检测到 Git 仓库」空态闪现。
  *
  * @param {{
  *   hasHostBridge?: boolean,
@@ -311,7 +300,6 @@ export const createWorkspaceBootstrapController = ({
       applyUris(initialUris, { allowDeferEmpty: hasHostBridge });
       return;
     }
-    // 已等满启动超时仍未收到宿主响应，直接提交空工作区展示空态
     applyUris([], { allowDeferEmpty: false });
   };
 
@@ -329,24 +317,24 @@ export const createWorkspaceBootstrapController = ({
 
 /**
  * 协调首屏打开、切仓与切回窗口时的后台静默 `fetch` 触发与同仓并发去重。
- * 冷却时间与写锁冲突由后端按 `gitCommonDir` 统一维护，前端仅跳过无效场景与同仓并发请求，
- * 静默忽略网络/鉴权异常，且不触发进度条或弹窗。
  *
  * @param {{
  *   fetchRemotes: (params: { worktreePath?: string | null, repoId?: string | null, background: boolean }) => Promise<any>,
- *   onRemoteUpdated?: (result: { revision?: number }, repo: object) => void,
+ *   onRemoteUpdated?: (result: { revision?: number, lastFetchedAt?: number | null }, repo: object) => void,
+ *   onFetchStateChange?: (isFetching: boolean) => void,
  *   isBusy?: () => boolean,
  *   isHidden?: () => boolean,
  *   isDisabled?: () => boolean,
  *   getActiveRepo?: () => object | null
  * }} options 远端提取接口、状态检查回调与更新通知回调
  * @returns {{
- *   trigger: (repo: object | null | undefined) => Promise<{ fetched?: boolean, updated?: boolean, skipped?: string | null, errorCode?: string, revision?: number | null } | null>
+ *   trigger: (repo: object | null | undefined) => Promise<{ fetched?: boolean, updated?: boolean, lastFetchedAt?: number | null, skipped?: string | null, errorCode?: string, revision?: number | null } | null>
  * }} 自动提取控制器
  */
 export const createAutoFetchController = ({
   fetchRemotes,
   onRemoteUpdated = null,
+  onFetchStateChange = null,
   isBusy = () => false,
   isHidden = () => false,
   isDisabled = () => false,
@@ -367,28 +355,96 @@ export const createAutoFetchController = ({
     }
 
     inFlightKeys.add(repoKey);
+    onFetchStateChange?.(inFlightKeys.size > 0);
     try {
       const result = await fetchRemotes({
         worktreePath: repo.worktreePath ?? null,
         repoId: repo.id ?? null,
         background: true,
       });
-      if (result?.updated && !isHidden() && !isBusy()) {
+      if (!isHidden() && !isBusy()) {
         const currentRepo = getActiveRepo();
-        if (currentRepo && currentRepo.id === repo.id) {
+        if (currentRepo && currentRepo.id === repo.id && (result?.updated || result?.lastFetchedAt)) {
           onRemoteUpdated?.(result, repo);
         }
       }
       return result ?? null;
     } catch {
-      // 后台检测远端更新失败时静默忽略，避免断网或未配非交互凭据时弹出打扰提示
       return null;
     } finally {
       inFlightKeys.delete(repoKey);
+      onFetchStateChange?.(inFlightKeys.size > 0);
     }
   };
 
   return { trigger };
+};
+
+/**
+ * 定时后台静默 Fetch 调度器（GitToolBox 风格）。
+ * 间隔为 `0` 或页面不可见时停止调度；忙碌期间跳过当次触发并按周期顺延。
+ *
+ * @param {{
+ *   getIntervalSec: () => number,
+ *   isVisible: () => boolean,
+ *   isBusy: () => boolean,
+ *   triggerFetch: () => unknown,
+ *   setTimeoutFn?: (fn: () => void, ms: number) => unknown,
+ *   clearTimeoutFn?: (id: unknown) => void
+ * }} options 周期读取、可见性与忙碌检查、触发函数及可注入定时器
+ * @returns {{ schedule: () => void, stop: () => void, reschedule: () => void }} 定时调度控制接口
+ */
+export const createPeriodicAutoFetchController = ({
+  getIntervalSec,
+  isVisible,
+  isBusy,
+  triggerFetch,
+  setTimeoutFn = (fn, ms) => window.setTimeout(fn, ms),
+  clearTimeoutFn = (id) => window.clearTimeout(id),
+}) => {
+  let timerId = null;
+
+  const stop = () => {
+    if (timerId !== null) {
+      clearTimeoutFn(timerId);
+      timerId = null;
+    }
+  };
+
+  const schedule = () => {
+    stop();
+    const intervalSec = Number(getIntervalSec?.() ?? 0);
+    if (!Number.isFinite(intervalSec) || intervalSec <= 0) {
+      return;
+    }
+    if (!isVisible?.()) {
+      return;
+    }
+    timerId = setTimeoutFn(() => {
+      timerId = null;
+      const currentIntervalSec = Number(getIntervalSec?.() ?? 0);
+      if (!Number.isFinite(currentIntervalSec) || currentIntervalSec <= 0 || !isVisible?.()) {
+        return;
+      }
+      if (!isBusy?.()) {
+        try {
+          const maybePromise = triggerFetch?.();
+          if (maybePromise && typeof maybePromise.catch === 'function') {
+            maybePromise.catch(() => {});
+          }
+        } catch {
+          // 后台定时 Fetch 失败时静默忽略并在下一周期继续调度
+        }
+      }
+      schedule();
+    }, intervalSec * 1000);
+  };
+
+  const reschedule = () => {
+    schedule();
+  };
+
+  return { schedule, stop, reschedule };
 };
 
 const bootstrapPanel = () => {
@@ -403,17 +459,22 @@ const bootstrapPanel = () => {
     document.documentElement.setAttribute('data-theme-mode', queryTheme);
   }
 
+  // 文件图标为内联线性 SVG（跟随 CSS 变量着色），不再需要在主题变化时重赋 <img src>
   initThemeSync({
     root: document.documentElement,
     win: window,
-    onThemeChange: ({ mode }) => {
-      for (const img of document.querySelectorAll('img.gw-file-icon')) {
-        img.src = resolveFileIconUrl(img.dataset.filePath, mode);
-      }
-    },
   });
 
-  const reposSectionEl = document.getElementById('section-repos');
+  const headerBarEl = document.getElementById('header-bar');
+  const headerMenuEl = document.getElementById('header-menu');
+  const conflictBannerEl = document.getElementById('conflict-banner');
+  const worktreesSectionEl = document.getElementById('section-worktrees');
+  const worktreesToggleBtnEl = document.getElementById('worktrees-toggle-btn');
+  const worktreesChevronEl = document.getElementById('worktrees-chevron');
+  const worktreesTitleEl = document.getElementById('worktrees-summary-text');
+  const worktreesPruneBtnEl = document.getElementById('worktrees-prune-btn');
+  const worktreesBodyEl = document.getElementById('section-worktrees-body');
+
   const globalBannersEl = document.getElementById('global-banners');
   const loadingStateEl = document.getElementById('loading-state');
   const loadingStateTextEl = document.getElementById('loading-state-text');
@@ -421,59 +482,78 @@ const bootstrapPanel = () => {
   const emptyStateIconEl = document.getElementById('empty-state-icon');
   const emptyStateTitleEl = document.getElementById('empty-state-title');
   const emptyStateDescEl = document.getElementById('empty-state-desc');
-  const dualPaneEl = document.getElementById('dual-pane');
 
-  const changesSectionEl = document.getElementById('section-changes');
-  const changesCollapseBtnEl = document.getElementById('changes-collapse-btn');
-  const changesChevronEl = document.getElementById('changes-collapse-chevron');
-  const changesTitleEl = document.getElementById('changes-section-title');
+  const workbenchEl = document.getElementById('workbench');
+  const tabsEl = document.getElementById('workbench-tabs');
+  const tabChangesBtnEl = document.getElementById('tab-changes');
+  const tabChangesLabelEl = document.getElementById('tab-changes-label');
+  const tabChangesCountEl = document.getElementById('tab-changes-count');
+  const tabGraphBtnEl = document.getElementById('tab-graph');
+  const tabGraphLabelEl = document.getElementById('tab-graph-label');
+  const tabBranchesBtnEl = document.getElementById('tab-branches');
+  const tabBranchesLabelEl = document.getElementById('tab-branches-label');
+  const tabBranchesCountEl = document.getElementById('tab-branches-count');
+
+  const tabPanelChangesEl = document.getElementById('tab-panel-changes');
+  const tabPanelGraphEl = document.getElementById('tab-panel-graph');
+  const tabPanelBranchesEl = document.getElementById('tab-panel-branches');
+
   const changesBodyEl = document.getElementById('section-changes-body');
-
-  const sashEl = document.getElementById('pane-sash');
-
-  const graphSectionEl = document.getElementById('section-graph');
-  const graphCollapseBtnEl = document.getElementById('graph-collapse-btn');
-  const graphChevronEl = document.getElementById('graph-collapse-chevron');
-  const graphTitleEl = document.getElementById('graph-section-title');
   const graphHeaderEl = document.getElementById('graph-section-header');
   const graphToolbarEl = document.getElementById('graph-toolbar-actions');
   const graphSearchBarEl = document.getElementById('graph-search-bar');
   const graphBodyEl = document.getElementById('section-graph-body');
+  const branchesBodyEl = document.getElementById('section-branches-body');
 
   const moreMenuEl = document.getElementById('graph-more-menu');
   const popoverEl = document.getElementById('commit-popover');
   const modalOverlayEl = document.getElementById('modal-overlay');
   const modalDialogEl = document.getElementById('modal-dialog');
   const toastContainerEl = document.getElementById('toast-container');
-  const reposBodyEl = document.getElementById('section-repos-body');
 
-  emptyStateIconEl.replaceChildren(createIcon('gitBranch'));
+  emptyStateIconEl.replaceChildren(createIcon(document, 'gitBranch'));
 
-  // 进度条只表示用户发起的操作：写操作显示在「更改」标题栏底边（同 VS Code 源代码管理范围，结束后再留 300ms），
-  // 从图表顶栏触发的同时显示在「图表」标题栏底边。文件变化等触发的后台刷新不显示，Agent 频繁写文件时标题栏不闪
-  const changesProgress = createProgressBar(changesSectionEl.querySelector('.gw-section-header'), { hideDelayMs: 300 });
-  const graphProgress = createProgressBar(graphHeaderEl);
+  // 顶栏底边 2px 进度条：仅在用户主动发起的写操作、手动刷新与切仓/切 Worktree 时显示（结束后留存 300ms）
+  const headerProgress = createProgressBar(headerBarEl, { hideDelayMs: 300 });
 
   const localPrefs = safeReadLocalPrefs();
   const state = {
     workspaceUris: [],
     selectedRepoId: null,
+    selectedWorktreePath: null,
+    worktreeSwitchPending: false,
     graphScope: null,
     graphLimit: INITIAL_GRAPH_LIMIT,
     prefLocale: localPrefs?.locale ?? 'auto',
     effectiveLocale: resolveLocale(localPrefs?.locale ?? 'auto'),
-    splitRatio: clampSplitRatio(localPrefs?.splitRatio ?? DEFAULT_SPLIT_RATIO),
-    changesCollapsed: false,
-    graphCollapsed: false,
+    activeTab: VALID_TABS.has(localPrefs?.activeTab) ? localPrefs.activeTab : 'changes',
+    worktreesCollapsed: Boolean(localPrefs?.worktreesCollapsed),
+    defaultUpdateStrategy: VALID_STRATEGIES.has(localPrefs?.defaultUpdateStrategy)
+      ? localPrefs.defaultUpdateStrategy
+      : 'merge',
+    autoStashOnUpdate: localPrefs?.autoStashOnUpdate !== false,
+    autoFetchIntervalSec: VALID_INTERVALS.has(localPrefs?.autoFetchIntervalSec)
+      ? localPrefs.autoFetchIntervalSec
+      : DEFAULT_AUTO_FETCH_INTERVAL_SEC,
     snapshot: null,
+    worktreesSummarySignature: null,
+    branchesData: null,
+    branchesCacheKey: null,
+    branchesLoading: false,
+    branchesRequestSeq: 0,
     revision: 0,
     pendingOp: null,
+    isFetching: false,
     loadingMore: false,
     hasLoadedInitial: false,
     hasSyncedInitialPrefs: false,
     userOverrodeScope: false,
     userOverrodeLocale: false,
-    userOverrodeSplit: false,
+    userOverrodeTab: false,
+    userOverrodeWorktreesCollapsed: false,
+    userOverrodeStrategy: false,
+    userOverrodeAutoStash: false,
+    userOverrodeAutoFetch: false,
   };
 
   document.documentElement.lang = state.effectiveLocale;
@@ -484,8 +564,19 @@ const bootstrapPanel = () => {
     getWorkspaceUris: () => state.workspaceUris,
   });
 
-  // --- Toast 轻提示：就近显示在触发操作的控件旁 ---
-  const { show: showToast } = createToastController({ layerEl: toastContainerEl, createIcon });
+  const getPreferencesObj = () => ({
+    locale: state.prefLocale,
+    graphScope: state.graphScope ?? 'auto',
+    activeTab: state.activeTab,
+    worktreesCollapsed: state.worktreesCollapsed,
+    defaultUpdateStrategy: state.defaultUpdateStrategy,
+    autoStashOnUpdate: state.autoStashOnUpdate,
+    autoFetchIntervalSec: state.autoFetchIntervalSec,
+  });
+
+  // --- Toast 轻提示 ---
+  const createBoundIcon = (name, className = '') => createIcon(document, name, className);
+  const { show: showToast } = createToastController({ layerEl: toastContainerEl, createIcon: createBoundIcon });
 
   // --- 界面内 DOM 对话框（严禁使用 window.confirm / alert / prompt） ---
   let activeModalCleanup = null;
@@ -503,15 +594,18 @@ const bootstrapPanel = () => {
   const openModal = ({
     title,
     body,
+    warningText = '',
     confirmLabel,
     cancelLabel,
     variant = 'default',
     selectOptions = null,
+    textInput = null,
+    secondaryTextInput = null,
+    checkbox = null,
     onConfirm,
   }) => {
     closeModal();
     const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-
     modalDialogEl.className = variant === 'danger' ? 'gw-modal is-danger' : 'gw-modal';
 
     const headerEl = document.createElement('div');
@@ -520,7 +614,7 @@ const bootstrapPanel = () => {
     const iconEl = document.createElement('span');
     iconEl.className = 'gw-modal-icon';
     iconEl.setAttribute('aria-hidden', 'true');
-    iconEl.append(createIcon(variant === 'danger' ? 'warning' : 'info'));
+    iconEl.append(createIcon(document, variant === 'danger' ? 'warning' : 'info'));
 
     const titleEl = document.createElement('h3');
     titleEl.id = 'modal-title';
@@ -528,9 +622,22 @@ const bootstrapPanel = () => {
     titleEl.textContent = title;
     headerEl.append(iconEl, titleEl);
 
-    const bodyEl = document.createElement('p');
-    bodyEl.className = 'gw-modal-body';
-    bodyEl.textContent = body;
+    const children = [headerEl];
+
+    if (body) {
+      const bodyEl = document.createElement('p');
+      bodyEl.className = 'gw-modal-body';
+      bodyEl.textContent = body;
+      children.push(bodyEl);
+    }
+
+    if (warningText) {
+      const warnEl = document.createElement('div');
+      warnEl.className = 'gw-modal-warning';
+      warnEl.dataset.testid = 'modal-warning';
+      warnEl.textContent = warningText;
+      children.push(warnEl);
+    }
 
     let selectEl = null;
     if (Array.isArray(selectOptions) && selectOptions.length > 0) {
@@ -543,6 +650,67 @@ const bootstrapPanel = () => {
         optionEl.textContent = opt.label;
         selectEl.append(optionEl);
       }
+      children.push(selectEl);
+    }
+
+    const createInputField = (cfg, testid) => {
+      const fieldWrap = document.createElement('div');
+      fieldWrap.className = 'gw-modal-field';
+      const inputId = `${testid}-field`;
+      if (cfg.label) {
+        const labelEl = document.createElement('label');
+        labelEl.className = 'gw-modal-label';
+        labelEl.htmlFor = inputId;
+        labelEl.textContent = cfg.label;
+        fieldWrap.append(labelEl);
+      }
+      const inputEl = document.createElement('input');
+      inputEl.type = 'text';
+      inputEl.id = inputId;
+      inputEl.className = 'gw-modal-input';
+      inputEl.dataset.testid = testid;
+      inputEl.placeholder = cfg.placeholder || '';
+      inputEl.value = cfg.value || '';
+      inputEl.autocomplete = 'off';
+      inputEl.spellcheck = false;
+      fieldWrap.append(inputEl);
+      return { fieldWrap, inputEl };
+    };
+
+    let primaryInputEl = null;
+    let secondaryInputEl = null;
+    let errorEl = null;
+
+    if (textInput) {
+      const { fieldWrap, inputEl } = createInputField(textInput, 'modal-input');
+      primaryInputEl = inputEl;
+      children.push(fieldWrap);
+    }
+    if (secondaryTextInput) {
+      const { fieldWrap, inputEl } = createInputField(secondaryTextInput, 'modal-secondary-input');
+      secondaryInputEl = inputEl;
+      children.push(fieldWrap);
+    }
+    if (textInput) {
+      errorEl = document.createElement('p');
+      errorEl.className = 'gw-modal-error hidden';
+      errorEl.dataset.testid = 'modal-error';
+      errorEl.setAttribute('role', 'alert');
+      children.push(errorEl);
+    }
+
+    let checkboxEl = null;
+    if (checkbox) {
+      const checkLabel = document.createElement('label');
+      checkLabel.className = 'gw-modal-checkbox';
+      checkboxEl = document.createElement('input');
+      checkboxEl.type = 'checkbox';
+      checkboxEl.dataset.testid = 'modal-checkbox';
+      checkboxEl.checked = Boolean(checkbox.checked);
+      const checkText = document.createElement('span');
+      checkText.textContent = checkbox.label;
+      checkLabel.append(checkboxEl, checkText);
+      children.push(checkLabel);
     }
 
     const actionsEl = document.createElement('div');
@@ -560,20 +728,49 @@ const bootstrapPanel = () => {
     confirmBtn.className = variant === 'danger' ? 'gw-btn-confirm is-danger' : 'gw-btn-confirm';
     confirmBtn.dataset.testid = 'modal-confirm-btn';
     confirmBtn.textContent = confirmLabel;
-    confirmBtn.addEventListener('click', () => {
-      const selectedValue = selectEl ? selectEl.value : undefined;
+
+    const submitModal = () => {
+      if (textInput && primaryInputEl) {
+        const val = primaryInputEl.value.trim();
+        const errMsg = typeof textInput.validate === 'function' ? textInput.validate(val) : '';
+        if (errMsg) {
+          errorEl.textContent = errMsg;
+          errorEl.classList.remove('hidden');
+          primaryInputEl.focus();
+          return;
+        }
+      }
+      const selectVal = selectEl ? selectEl.value : undefined;
+      const inputVal = primaryInputEl ? primaryInputEl.value.trim() : undefined;
+      const secondaryVal = secondaryInputEl ? secondaryInputEl.value.trim() : undefined;
+      const checkedVal = checkboxEl ? checkboxEl.checked : undefined;
       closeModal();
-      onConfirm?.(selectedValue);
-    });
+      if (selectEl) {
+        onConfirm?.(selectVal);
+      } else if (primaryInputEl || checkboxEl) {
+        onConfirm?.({ value: inputVal, secondaryValue: secondaryVal, checked: checkedVal });
+      } else {
+        onConfirm?.();
+      }
+    };
+
+    confirmBtn.addEventListener('click', submitModal);
+
+    const attachEnterSubmit = (inputEl) => {
+      inputEl?.addEventListener('keydown', (event) => {
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          submitModal();
+        }
+      });
+    };
+    attachEnterSubmit(primaryInputEl);
+    attachEnterSubmit(secondaryInputEl);
 
     actionsEl.append(cancelBtn, confirmBtn);
-
-    if (selectEl) {
-      modalDialogEl.replaceChildren(headerEl, bodyEl, selectEl, actionsEl);
-    } else {
-      modalDialogEl.replaceChildren(headerEl, bodyEl, actionsEl);
-    }
-
+    children.push(actionsEl);
+    modalDialogEl.replaceChildren(...children);
     modalOverlayEl.classList.remove('hidden');
 
     const handleOverlayClick = (event) => {
@@ -613,7 +810,10 @@ const bootstrapPanel = () => {
       }
     };
 
-    if (selectEl) {
+    if (primaryInputEl) {
+      primaryInputEl.focus();
+      primaryInputEl.select?.();
+    } else if (selectEl) {
       selectEl.focus();
     } else if (variant === 'danger') {
       cancelBtn.focus();
@@ -662,7 +862,6 @@ const bootstrapPanel = () => {
     if (!target && savedFocus.group && Number.isFinite(savedFocus.index)) {
       const groupRows = [...container.querySelectorAll(`.gw-file-row[data-focus-group="${savedFocus.group}"]`)];
       if (groupRows.length > 0) {
-        // 长列表只渲染可视区附近的行，按行号匹配而不是按已渲染行的位置；原行号已不存在时落到最后一个已渲染行
         target = groupRows.find((row) => Number(row.dataset.focusIndex) === savedFocus.index) ?? groupRows.at(-1);
       } else {
         target = container.querySelector(`[data-testid="group-toggle-${savedFocus.group}"]`)
@@ -671,15 +870,12 @@ const bootstrapPanel = () => {
     }
 
     if (target instanceof HTMLElement && !target.hasAttribute('disabled')) {
-      // 行尾按钮与分组标题上的按钮只在所在行、标题获得焦点或悬停时显示，隐藏时 focus() 无效：
-      // 先聚焦所在行（分组标题没有可聚焦的外层，改为聚焦标题里的折叠按钮）让按钮显示出来
       if (target.getClientRects().length === 0) {
         const revealer = target.parentElement?.closest('[data-focus-id]')
           ?? target.closest('.gw-group-header')?.querySelector('[data-focus-id]');
         revealer?.focus({ preventScroll: true });
       }
       target.focus({ preventScroll: true });
-      // 原元素已不在（如暂存后该行移到别的分组），焦点落到同位置的行；上方分组增高时这一行可能被挤出可视区
       if (!foundById) target.scrollIntoView({ block: 'nearest' });
     }
   };
@@ -690,11 +886,7 @@ const bootstrapPanel = () => {
 
   const scheduleSavePreferences = (patch, delayMs = 180) => {
     pendingPrefsPatch = { ...pendingPrefsPatch, ...patch };
-    safeWriteLocalPrefs({
-      locale: state.prefLocale,
-      graphScope: state.graphScope ?? 'auto',
-      splitRatio: state.splitRatio,
-    });
+    safeWriteLocalPrefs(getPreferencesObj());
     if (prefsDebounceTimer !== null) {
       window.clearTimeout(prefsDebounceTimer);
     }
@@ -706,6 +898,44 @@ const bootstrapPanel = () => {
         // 偏好写入失败不打断用户当前工作流
       });
     }, delayMs);
+  };
+
+  const applyPreferenceChanges = (patch) => {
+    if (!patch || typeof patch !== 'object') return;
+    let shouldRescheduleFetch = false;
+    const toSave = {};
+
+    if (typeof patch.locale === 'string') {
+      state.userOverrodeLocale = true;
+      state.prefLocale = patch.locale;
+      state.effectiveLocale = resolveLocale(patch.locale);
+      document.documentElement.lang = state.effectiveLocale;
+      toSave.locale = patch.locale;
+    }
+    if (VALID_STRATEGIES.has(patch.defaultUpdateStrategy)) {
+      state.userOverrodeStrategy = true;
+      state.defaultUpdateStrategy = patch.defaultUpdateStrategy;
+      toSave.defaultUpdateStrategy = patch.defaultUpdateStrategy;
+    }
+    if (typeof patch.autoStashOnUpdate === 'boolean') {
+      state.userOverrodeAutoStash = true;
+      state.autoStashOnUpdate = patch.autoStashOnUpdate;
+      toSave.autoStashOnUpdate = patch.autoStashOnUpdate;
+    }
+    if (VALID_INTERVALS.has(patch.autoFetchIntervalSec)) {
+      state.userOverrodeAutoFetch = true;
+      state.autoFetchIntervalSec = patch.autoFetchIntervalSec;
+      toSave.autoFetchIntervalSec = patch.autoFetchIntervalSec;
+      shouldRescheduleFetch = true;
+    }
+
+    if (Object.keys(toSave).length > 0) {
+      scheduleSavePreferences(toSave, 80);
+    }
+    if (shouldRescheduleFetch) {
+      periodicAutoFetchController.reschedule();
+    }
+    renderAll();
   };
 
   // --- 宿主文件打开 ---
@@ -727,6 +957,10 @@ const bootstrapPanel = () => {
   let eventsLoopActive = false;
   let eventsRestartTimer = null;
   let eventsBackoffMs = 1200;
+
+  const isSwitchPending = () =>
+    state.worktreeSwitchPending
+    || (Boolean(state.snapshot?.activeRepo) && state.selectedRepoId !== state.snapshot.activeRepo.id);
 
   const abortEventsWait = () => {
     eventsLoopToken += 1;
@@ -751,38 +985,74 @@ const bootstrapPanel = () => {
     showToast(translateApiError({ message: err?.message }, t.locale), 'error', { anchor });
   };
 
-  /**
-   * 串行执行一次写操作并刷新快照。成功时不提示（同 VS Code，面板本身的变化就是反馈），失败提示显示在 `anchor` 控件旁。
-   * 执行期间「更改」标题栏底边显示进度条；从图表顶栏触发的操作同时在「图表」标题栏底边显示。
-   *
-   * @param {string} opName 写操作名（同时作为 `pendingOp` 驱动按钮忙碌态）
-   * @param {() => Promise<void>} fn 实际请求
-   * @param {Element | null} anchor 触发该操作的控件，提示就近显示
-   * @returns {Promise<boolean>} 请求是否成功
-   */
-  const runMutation = async (opName, fn, anchor) => {
-    if (state.pendingOp) return false;
+  const runMutation = async (opName, fn, anchor, { onError = null, onSuccess = null } = {}) => {
+    if (state.pendingOp) return null;
     state.pendingOp = opName;
-    const endProgress = [changesProgress.begin(), ...(graphSectionEl.contains(anchor) ? [graphProgress.begin()] : [])];
+    const endProgress = headerProgress.begin();
     abortEventsWait();
     renderAll();
     let ranSnapshot = false;
     try {
-      await fn();
+      const result = await fn();
+      if (onSuccess) {
+        await onSuccess(result);
+      }
       ranSnapshot = true;
       await loadSnapshot({ forceRefresh: false, toastAnchor: anchor });
-      return true;
+      return result ?? true;
     } catch (err) {
+      if (typeof onError === 'function' && onError(err)) {
+        if (!ranSnapshot) restartEventsWaitLoop();
+        return null;
+      }
       handleApiError(err, anchor);
       if (!ranSnapshot) {
         restartEventsWaitLoop();
       }
-      return false;
+      return null;
     } finally {
-      for (const end of endProgress) end();
+      endProgress();
       state.pendingOp = null;
       renderAll();
     }
+  };
+
+  const notifyUpdateOutcome = (result, anchor) => {
+    const t = getT();
+    if (result?.outcome === 'conflict') {
+      const msg = result.operation === 'stash-pop'
+        ? t('update.stashPopConflictToast')
+        : t('update.conflictToast');
+      const detail = result.autoStashed && result.operation !== 'stash-pop'
+        ? t('conflict.autoStashAfterConflict')
+        : '';
+      showToast(msg, 'warning', { detail, anchor });
+      return;
+    }
+    if (result?.outcome === 'up-to-date') {
+      showToast(t('update.upToDateToast'), 'info', { anchor });
+      return;
+    }
+    if (result?.outcome === 'updated') {
+      showToast(t('update.updatedToast'), 'success', { anchor });
+    }
+  };
+
+  const notifyMergeOutcome = (sourceRef, result, anchor) => {
+    const t = getT();
+    if (result?.outcome === 'conflict') {
+      showToast(t('update.conflictToast'), 'warning', { anchor });
+      return;
+    }
+    if (result?.outcome === 'fast-forward') {
+      showToast(t('branches.mergedFfToast', { source: sourceRef }), 'success', { anchor });
+      return;
+    }
+    if (result?.outcome === 'already-up-to-date') {
+      showToast(t('branches.alreadyUpToDateToast'), 'info', { anchor });
+      return;
+    }
+    showToast(t('branches.mergedToast', { source: sourceRef }), 'success', { anchor });
   };
 
   const runPushOrPublish = (repo, anchor, explicitRemote = null) => {
@@ -815,20 +1085,704 @@ const bootstrapPanel = () => {
       const payload = targetRemote
         ? { worktreePath: repo.worktreePath, remote: targetRemote }
         : { worktreePath: repo.worktreePath };
-      await apiClient.pushBranch(payload);
+      return apiClient.pushBranch(payload);
     }, anchor);
   };
 
-  const runSync = (repo, anchor) => runMutation('sync', () => apiClient.syncBranch({ worktreePath: repo.worktreePath }), anchor);
+  const runUpdate = ({ strategy, autoStash } = {}, anchor = headerBarEl) => {
+    const activeRepo = state.snapshot?.activeRepo;
+    if (!activeRepo?.worktreePath) return;
+    const effectiveStrategy = VALID_STRATEGIES.has(strategy) ? strategy : state.defaultUpdateStrategy;
+    const effectiveAutoStash = typeof autoStash === 'boolean' ? autoStash : state.autoStashOnUpdate;
+    void runMutation(
+      'update',
+      () => apiClient.updateBranch({
+        worktreePath: activeRepo.worktreePath,
+        strategy: effectiveStrategy,
+        autoStash: effectiveAutoStash,
+      }),
+      anchor,
+      {
+        onSuccess: (result) => {
+          notifyUpdateOutcome(result, anchor);
+        },
+      },
+    );
+  };
 
-  const changesView = createChangesView(
+  const runSync = (repo, anchor) => {
+    if (!repo?.worktreePath) return;
+    void runMutation(
+      'sync',
+      () => apiClient.syncBranch({
+        worktreePath: repo.worktreePath,
+        strategy: state.defaultUpdateStrategy,
+        autoStash: state.autoStashOnUpdate,
+      }),
+      anchor,
+      {
+        onSuccess: (result) => {
+          notifyUpdateOutcome(result, anchor);
+        },
+      },
+    );
+  };
+
+  const runManualFetch = async (repo, anchor = headerBarEl) => {
+    if (!repo || state.pendingOp || state.isFetching) return;
+    state.isFetching = true;
+    renderHeader();
+    try {
+      await runMutation(
+        'fetch',
+        () => apiClient.fetchRemotes({
+          worktreePath: repo.worktreePath ?? null,
+          repoId: repo.id ?? null,
+        }),
+        anchor,
+      );
+    } finally {
+      state.isFetching = false;
+      renderHeader();
+    }
+  };
+
+  const runMerge = (sourceRef, anchor) => {
+    const activeRepo = state.snapshot?.activeRepo;
+    if (!activeRepo?.worktreePath || !sourceRef) return;
+    void runMutation(
+      'merge',
+      () => apiClient.mergeBranch({
+        worktreePath: activeRepo.worktreePath,
+        sourceRef,
+      }),
+      anchor,
+      {
+        onSuccess: (result) => {
+          notifyMergeOutcome(sourceRef, result, anchor);
+        },
+      },
+    );
+  };
+
+  const openMergeConfirmModal = (sourceRef, { isRemote = false, dirtyCount = 0, anchor = headerBarEl } = {}) => {
+    const t = getT();
+    const targetBranch = state.snapshot?.activeRepo?.branch || 'HEAD';
+    let warningText = '';
+    if (dirtyCount > 0) {
+      warningText = t('worktrees.modalMergeDirtyWarning', { count: dirtyCount });
+    } else if (isRemote) {
+      warningText = t('branches.modalMergeRemoteHint');
+    }
+    openModal({
+      title: isRemote || dirtyCount === 0 ? t('branches.modalMergeTitle') : t('worktrees.modalMergeTitle'),
+      body: isRemote || dirtyCount === 0
+        ? t('branches.modalMergeBody', { source: sourceRef, target: targetBranch })
+        : t('worktrees.modalMergeBody', { source: sourceRef, target: targetBranch }),
+      warningText,
+      confirmLabel: t('branches.modalMergeConfirm'),
+      cancelLabel: t('modal.cancel'),
+      onConfirm: () => runMerge(sourceRef, anchor),
+    });
+  };
+
+  const openCherryPickModal = (commit) => {
+    const activeRepo = state.snapshot?.activeRepo;
+    if (!activeRepo?.worktreePath || !commit?.sha) return;
+    const t = getT();
+    const shortSha = commit.shortSha || commit.sha.slice(0, 7);
+    openModal({
+      title: t('cherryPick.modalTitle'),
+      body: t('cherryPick.modalBody', {
+        sha: shortSha,
+        subject: commit.subject || '',
+        branch: activeRepo.branch || 'HEAD',
+      }),
+      confirmLabel: t('cherryPick.modalConfirm'),
+      cancelLabel: t('modal.cancel'),
+      onConfirm: () => {
+        void runMutation(
+          'cherry-pick',
+          () => apiClient.cherryPickCommit({
+            worktreePath: activeRepo.worktreePath,
+            sha: commit.sha,
+          }),
+          graphHeaderEl,
+          {
+            onSuccess: (result) => {
+              if (result?.outcome === 'conflict') {
+                showToast(t('cherryPick.conflictToast'), 'warning', { anchor: headerBarEl });
+              } else {
+                showToast(t('cherryPick.appliedToast', { sha: shortSha }), 'success', { anchor: headerBarEl });
+              }
+            },
+          },
+        );
+      },
+    });
+  };
+
+  const openDeleteBranchModal = (branch, { force = false } = {}) => {
+    const activeRepo = state.snapshot?.activeRepo;
+    if (!activeRepo?.worktreePath || !branch?.name) return;
+    const t = getT();
+    openModal({
+      title: force ? t('branches.modalForceDeleteTitle') : t('branches.modalDeleteTitle'),
+      body: force
+        ? t('branches.modalForceDeleteBody', { branch: branch.name })
+        : t('branches.modalDeleteBody', { branch: branch.name }),
+      confirmLabel: force ? t('branches.modalForceDeleteConfirm') : t('branches.modalDeleteConfirm'),
+      cancelLabel: t('modal.cancel'),
+      variant: force ? 'danger' : 'default',
+      onConfirm: () => {
+        void runMutation(
+          'branch-delete',
+          () => apiClient.deleteBranch({
+            worktreePath: activeRepo.worktreePath,
+            name: branch.name,
+            force,
+          }),
+          branchesBodyEl,
+          {
+            onSuccess: () => {
+              showToast(t('branches.deletedToast', { branch: branch.name }), 'success', { anchor: branchesBodyEl });
+            },
+            onError: (err) => {
+              if (!force && err instanceof ApiClientError && err.code === 'BRANCH_NOT_MERGED') {
+                window.setTimeout(() => openDeleteBranchModal(branch, { force: true }), 0);
+                return true;
+              }
+              return false;
+            },
+          },
+        );
+      },
+    });
+  };
+
+  const openCreateBranchModal = () => {
+    const activeRepo = state.snapshot?.activeRepo;
+    if (!activeRepo?.worktreePath) return;
+    const t = getT();
+    openModal({
+      title: t('branches.modalCreateTitle'),
+      confirmLabel: t('branches.modalCreateConfirm'),
+      cancelLabel: t('modal.cancel'),
+      textInput: {
+        label: t('branches.modalCreateNameLabel'),
+        placeholder: t('branches.modalCreateNamePlaceholder'),
+        validate: (val) => (val ? '' : t('branches.modalCreateInvalidName')),
+      },
+      secondaryTextInput: {
+        label: t('branches.modalCreateStartPointLabel'),
+        placeholder: 'HEAD',
+      },
+      checkbox: {
+        label: t('branches.modalCreateCheckoutLabel'),
+        checked: true,
+      },
+      onConfirm: ({ value, secondaryValue, checked }) => {
+        const payload = {
+          worktreePath: activeRepo.worktreePath,
+          name: value,
+          checkout: Boolean(checked),
+        };
+        if (secondaryValue) {
+          payload.startPoint = secondaryValue;
+        }
+        void runMutation(
+          'branch-create',
+          () => apiClient.createBranch(payload),
+          branchesBodyEl,
+          {
+            onSuccess: () => {
+              showToast(t('branches.createdToast', { branch: value }), 'success', { anchor: branchesBodyEl });
+            },
+          },
+        );
+      },
+    });
+  };
+
+  const handleCheckoutRemote = (_remoteBranch, action) => {
+    const activeRepo = state.snapshot?.activeRepo;
+    if (!activeRepo?.worktreePath || !action) return;
+    const t = getT();
+
+    if (action.kind === 'view_worktree' && action.worktreePath) {
+      switchWorktree(action.worktreePath);
+      return;
+    }
+
+    if (action.kind === 'prompt_name') {
+      openModal({
+        title: t('branches.modalRemoteNameTitle'),
+        body: t('branches.modalRemoteNameBody', {
+          existing: action.localName,
+          remoteRef: action.remoteRef,
+        }),
+        confirmLabel: t('branches.modalRemoteNameConfirm'),
+        cancelLabel: t('modal.cancel'),
+        textInput: {
+          label: t('branches.modalRemoteNameLabel'),
+          placeholder: `${action.localName}-track`,
+          validate: (val) => (val ? '' : t('branches.modalCreateInvalidName')),
+        },
+        onConfirm: ({ value }) => {
+          void runMutation(
+            'checkout',
+            () => apiClient.checkoutBranch({
+              worktreePath: activeRepo.worktreePath,
+              isRemote: true,
+              localName: value,
+              remoteRef: action.remoteRef,
+            }),
+            branchesBodyEl,
+            {
+              onSuccess: () => {
+                showToast(t('branches.switchedToast', { branch: value }), 'success', { anchor: branchesBodyEl });
+              },
+            },
+          );
+        },
+      });
+      return;
+    }
+
+    // create_tracking / switch_existing
+    void runMutation(
+      'checkout',
+      () => apiClient.checkoutBranch({
+        worktreePath: activeRepo.worktreePath,
+        isRemote: true,
+        localName: action.localName,
+        remoteRef: action.remoteRef,
+      }),
+      branchesBodyEl,
+      {
+        onSuccess: () => {
+          showToast(t('branches.switchedToast', { branch: action.localName }), 'success', { anchor: branchesBodyEl });
+        },
+      },
+    );
+  };
+
+  const handleAiResolveConflict = async () => {
+    const activeRepo = state.snapshot?.activeRepo;
+    if (!activeRepo?.worktreePath || state.pendingOp) return;
+    const t = getT();
+    const endProgress = headerProgress.begin();
+    state.pendingOp = 'ai-resolve';
+    renderConflictBanner();
+    try {
+      const payload = {
+        worktreePath: activeRepo.worktreePath,
+        locale: state.effectiveLocale,
+      };
+      const convId = typeof window.sidecar?.conversationId === 'string'
+        ? window.sidecar.conversationId.trim()
+        : '';
+      if (convId) {
+        payload.conversationId = convId;
+      }
+      const result = await apiClient.resolveConflictWithAi(payload);
+      if (result?.mode === 'sent') {
+        showToast(t('conflict.aiSentToast'), 'success', { anchor: conflictBannerEl });
+      } else {
+        const copied = await copyTextWithFallback(result?.prompt || '');
+        showToast(
+          copied ? t('conflict.aiCopiedToast') : t('conflict.aiCopyFailedToast'),
+          copied ? 'info' : 'warning',
+          { anchor: conflictBannerEl },
+        );
+      }
+    } catch (err) {
+      handleApiError(err, conflictBannerEl);
+    } finally {
+      endProgress();
+      state.pendingOp = null;
+      renderConflictBanner();
+    }
+  };
+
+  const handleAbortConflict = () => {
+    const activeRepo = state.snapshot?.activeRepo;
+    if (!activeRepo?.worktreePath) return;
+    const t = getT();
+    const opType = activeRepo.inProgressOp?.type;
+    const opLabel = opType === 'merge'
+      ? t('conflict.opMerge')
+      : opType === 'cherry-pick'
+        ? t('conflict.opCherryPick')
+        : opType === 'rebase'
+          ? t('conflict.opRebase')
+          : t('conflict.opGeneric');
+    openModal({
+      title: t('conflict.modalAbortTitle', { op: opLabel }),
+      body: t('conflict.modalAbortBody', { op: opLabel }),
+      confirmLabel: t('conflict.modalAbortConfirm'),
+      cancelLabel: t('modal.cancel'),
+      variant: 'danger',
+      onConfirm: () => {
+        void runMutation(
+          'conflict-abort',
+          () => apiClient.abortConflict({ worktreePath: activeRepo.worktreePath }),
+          conflictBannerEl,
+        );
+      },
+    });
+  };
+
+  const handleRemoveWorktree = (wt) => {
+    const activeRepo = state.snapshot?.activeRepo;
+    if (!activeRepo?.worktreePath || !wt?.path) return;
+    const t = getT();
+    const hasDeletableBranch = Boolean(wt.branch && !wt.isDetached);
+    openModal({
+      title: t('worktrees.modalCleanTitle'),
+      body: t('worktrees.modalCleanBody', { name: wt.name || wt.branch || wt.path, path: wt.path }),
+      confirmLabel: t('worktrees.modalCleanConfirm'),
+      cancelLabel: t('modal.cancel'),
+      checkbox: hasDeletableBranch
+        ? {
+          label: t('worktrees.modalCleanDeleteBranch', { branch: wt.branch }),
+          checked: true,
+        }
+        : null,
+      onConfirm: (result) => {
+        const deleteBranch = Boolean(hasDeletableBranch && result?.checked);
+        void runMutation(
+          'worktree-remove',
+          () => apiClient.removeWorktree({
+            worktreePath: activeRepo.worktreePath,
+            targetWorktreePath: wt.path,
+            deleteBranch,
+          }),
+          worktreesSectionEl,
+          {
+            onSuccess: (res) => {
+              const removedPath = res?.removedPath || wt.path;
+              if (
+                state.selectedWorktreePath
+                && normalizeComparePath(state.selectedWorktreePath) === normalizeComparePath(removedPath)
+              ) {
+                state.selectedWorktreePath = null;
+              }
+              showToast(
+                t('worktrees.cleanedToast', { name: wt.name || wt.branch || removedPath }),
+                'success',
+                { anchor: worktreesSectionEl },
+              );
+              if (Array.isArray(res?.warnings) && res.warnings.length > 0) {
+                showToast(
+                  t('worktrees.cleanBranchWarningToast', { warning: res.warnings.join('; ') }),
+                  'warning',
+                  { anchor: worktreesSectionEl },
+                );
+              }
+            },
+          },
+        );
+      },
+    });
+  };
+
+  // --- 仓库与 Worktree 视角切换 ---
+  const switchRepo = (repoId) => {
+    if (!repoId || repoId === state.selectedRepoId) return;
+    state.selectedRepoId = repoId;
+    state.selectedWorktreePath = null;
+    state.branchesData = null;
+    state.branchesCacheKey = null;
+    headerView.closeMenus();
+    graphView.closeOverlays();
+    void loadSnapshot({ forceRefresh: false, toastAnchor: headerBarEl });
+  };
+
+  const switchWorktree = (wtPath) => {
+    const targetPath = wtPath || null;
+    const currentWtPath = state.snapshot?.activeRepo?.worktreePath || null;
+    if (targetPath === null && state.selectedWorktreePath === null) return;
+    if (
+      targetPath !== null
+      && state.selectedWorktreePath !== null
+      && normalizeComparePath(targetPath) === normalizeComparePath(state.selectedWorktreePath)
+    ) {
+      return;
+    }
+    if (
+      targetPath !== null
+      && state.selectedWorktreePath === null
+      && currentWtPath
+      && normalizeComparePath(targetPath) === normalizeComparePath(currentWtPath)
+    ) {
+      return;
+    }
+    state.selectedWorktreePath = targetPath;
+    state.worktreeSwitchPending = true;
+    state.branchesData = null;
+    state.branchesCacheKey = null;
+    headerView.closeMenus();
+    graphView.closeOverlays();
+    void loadSnapshot({ forceRefresh: false, toastAnchor: headerBarEl });
+  };
+
+  // --- 分支标签页按需加载 ---
+  const buildBranchesCacheKey = (activeRepo) =>
+    activeRepo ? `${activeRepo.id ?? ''}\0${activeRepo.worktreePath ?? ''}\0${state.revision}` : null;
+
+  const ensureBranchesLoaded = async ({ force = false } = {}) => {
+    const activeRepo = state.snapshot?.activeRepo;
+    if (!activeRepo) return;
+    const key = buildBranchesCacheKey(activeRepo);
+    if (!force && key && state.branchesCacheKey === key && state.branchesData) {
+      return;
+    }
+    state.branchesRequestSeq += 1;
+    const reqSeq = state.branchesRequestSeq;
+    const reqRepoId = activeRepo.id;
+    const reqWtPath = activeRepo.worktreePath ?? null;
+    state.branchesLoading = true;
+    renderBranches();
+    try {
+      const data = await apiClient.fetchBranches({
+        worktreePath: reqWtPath,
+        repoId: reqRepoId ?? null,
+      });
+      if (reqSeq !== state.branchesRequestSeq) return;
+      const latestRepo = state.snapshot?.activeRepo;
+      if (!latestRepo || latestRepo.id !== reqRepoId || (latestRepo.worktreePath ?? null) !== reqWtPath) {
+        return;
+      }
+      state.branchesData = data;
+      state.branchesCacheKey = buildBranchesCacheKey(latestRepo);
+    } catch (err) {
+      if (reqSeq === state.branchesRequestSeq) {
+        handleApiError(err, branchesBodyEl);
+      }
+    } finally {
+      if (reqSeq === state.branchesRequestSeq) {
+        state.branchesLoading = false;
+        renderBranches();
+        renderTabs();
+      }
+    }
+  };
+
+  // --- 三标签切换 ---
+  const renderTabs = () => {
+    const t = getT();
+    const snapshot = state.snapshot;
+    const changes = snapshot?.changes;
+    const activeRepo = snapshot?.activeRepo;
+
+    tabsEl.setAttribute('aria-label', t('tabs.ariaLabel'));
+    tabChangesLabelEl.textContent = t('tabs.changes');
+    tabGraphLabelEl.textContent = t('tabs.graph');
+    tabBranchesLabelEl.textContent = t('tabs.branches');
+
+    const changesCount = (changes?.conflicted?.length ?? 0)
+      + (changes?.staged?.length ?? 0)
+      + (changes?.unstaged?.length ?? 0);
+    tabChangesCountEl.textContent = String(changesCount);
+    tabChangesCountEl.classList.toggle('hidden', changesCount <= 0);
+
+    const branchCount = state.branchesData
+      ? (state.branchesData.local?.length ?? 0) + (state.branchesData.remote?.length ?? 0)
+      : (Number(activeRepo?.branchCounts?.local ?? 0) + Number(activeRepo?.branchCounts?.remote ?? 0));
+    tabBranchesCountEl.textContent = String(branchCount);
+    tabBranchesCountEl.classList.toggle('hidden', branchCount <= 0);
+
+    const tabEntries = [
+      ['changes', tabChangesBtnEl, tabPanelChangesEl],
+      ['graph', tabGraphBtnEl, tabPanelGraphEl],
+      ['branches', tabBranchesBtnEl, tabPanelBranchesEl],
+    ];
+    for (const [tabName, btnEl, panelEl] of tabEntries) {
+      const selected = state.activeTab === tabName;
+      btnEl.classList.toggle('is-active', selected);
+      btnEl.setAttribute('aria-selected', String(selected));
+      btnEl.tabIndex = selected ? 0 : -1;
+      panelEl.classList.toggle('hidden', !selected);
+    }
+  };
+
+  const switchTab = (nextTab, { focusSearch = false, focusTabButton = false, persist = true } = {}) => {
+    if (!VALID_TABS.has(nextTab)) return;
+    headerView.closeMenus();
+    graphView.closeOverlays();
+    state.activeTab = nextTab;
+    if (persist) {
+      state.userOverrodeTab = true;
+      scheduleSavePreferences({ activeTab: nextTab }, 80);
+    }
+    renderTabs();
+    if (nextTab === 'branches') {
+      void ensureBranchesLoaded();
+      if (focusSearch) {
+        window.setTimeout(() => branchesView.focusSearch(), 0);
+      }
+    }
+    if (focusTabButton) {
+      const btnMap = {
+        changes: tabChangesBtnEl,
+        graph: tabGraphBtnEl,
+        branches: tabBranchesBtnEl,
+      };
+      btnMap[nextTab]?.focus();
+    }
+  };
+
+  tabsEl.addEventListener('click', (event) => {
+    const tabBtn = event.target instanceof Element ? event.target.closest('[data-tab]') : null;
+    if (!tabBtn) return;
+    switchTab(tabBtn.dataset.tab);
+  });
+
+  tabsEl.addEventListener('keydown', (event) => {
+    const idx = TAB_ORDER.indexOf(state.activeTab);
+    if (idx === -1) return;
+    let nextIdx = -1;
+    if (event.key === 'ArrowRight') nextIdx = (idx + 1) % TAB_ORDER.length;
+    else if (event.key === 'ArrowLeft') nextIdx = (idx - 1 + TAB_ORDER.length) % TAB_ORDER.length;
+    else if (event.key === 'Home') nextIdx = 0;
+    else if (event.key === 'End') nextIdx = TAB_ORDER.length - 1;
+    if (nextIdx === -1) return;
+    event.preventDefault();
+    switchTab(TAB_ORDER[nextIdx], { focusTabButton: true });
+  });
+
+  // --- 视图组件实例化 ---
+  const headerView = createHeaderView(
     {
-      bodyEl: changesBodyEl,
-      sectionTitleEl: changesTitleEl,
+      headerEl: headerBarEl,
+      menuEl: headerMenuEl,
     },
     {
-      createIcon,
-      createFileIcon,
+      onSelectRepo: switchRepo,
+      onReturnToConversation: () => switchWorktree(null),
+      onUpdate: (options) => runUpdate(options, headerBarEl),
+      onPush: () => {
+        if (state.snapshot?.activeRepo) runPushOrPublish(state.snapshot.activeRepo, headerBarEl);
+      },
+      onPublish: () => {
+        if (state.snapshot?.activeRepo) runPushOrPublish(state.snapshot.activeRepo, headerBarEl);
+      },
+      onFetch: () => {
+        if (state.snapshot?.activeRepo) void runManualFetch(state.snapshot.activeRepo, headerBarEl);
+      },
+      onOpenBranches: () => switchTab('branches', { focusSearch: true }),
+      onChangePreferences: applyPreferenceChanges,
+    },
+  );
+
+  const conflictBannerView = createConflictBanner(conflictBannerEl, {
+    onAiResolve: () => {
+      void handleAiResolveConflict();
+    },
+    onContinue: () => {
+      const activeRepo = state.snapshot?.activeRepo;
+      if (!activeRepo?.worktreePath) return;
+      const t = getT();
+      void runMutation(
+        'conflict-continue',
+        () => apiClient.continueConflict({ worktreePath: activeRepo.worktreePath }),
+        conflictBannerEl,
+        {
+          onSuccess: (result) => {
+            if (result?.outcome === 'conflict') {
+              showToast(t('update.conflictToast'), 'warning', { anchor: conflictBannerEl });
+            }
+          },
+        },
+      );
+    },
+    onAbort: handleAbortConflict,
+    onDismiss: () => {
+      const activeRepo = state.snapshot?.activeRepo;
+      if (!activeRepo?.worktreePath) return;
+      void runMutation(
+        'dismiss-stash',
+        () => apiClient.dismissStashConflict({ worktreePath: activeRepo.worktreePath }),
+        conflictBannerEl,
+      );
+    },
+  });
+
+  const worktreesView = createWorktreesView(
+    {
+      sectionEl: worktreesSectionEl,
+      collapseBtnEl: worktreesToggleBtnEl,
+      chevronEl: worktreesChevronEl,
+      titleEl: worktreesTitleEl,
+      pruneBtnEl: worktreesPruneBtnEl,
+      bodyEl: worktreesBodyEl,
+    },
+    {
+      onSelect: switchWorktree,
+      onMerge: (wt) => {
+        if (!wt?.branch) return;
+        openMergeConfirmModal(wt.branch, {
+          isRemote: false,
+          dirtyCount: Math.max(0, Number(wt.dirtyCount ?? 0) || 0),
+          anchor: worktreesSectionEl,
+        });
+      },
+      onRemove: handleRemoveWorktree,
+      onPrune: () => {
+        const activeRepo = state.snapshot?.activeRepo;
+        if (!activeRepo?.worktreePath) return;
+        const t = getT();
+        void runMutation(
+          'worktree-prune',
+          () => apiClient.pruneWorktrees({ worktreePath: activeRepo.worktreePath }),
+          worktreesSectionEl,
+          {
+            onSuccess: () => {
+              showToast(t('worktrees.prunedToast'), 'success', { anchor: worktreesSectionEl });
+            },
+          },
+        );
+      },
+      onToggleCollapse: (collapsed) => {
+        state.worktreesCollapsed = collapsed;
+        state.userOverrodeWorktreesCollapsed = true;
+        scheduleSavePreferences({ worktreesCollapsed: collapsed }, 80);
+      },
+    },
+  );
+
+  const branchesView = createBranchesView(branchesBodyEl, {
+    onCreateBranch: openCreateBranchModal,
+    onCheckoutLocal: (branch) => {
+      const activeRepo = state.snapshot?.activeRepo;
+      if (!activeRepo?.worktreePath || !branch?.name) return;
+      const t = getT();
+      void runMutation(
+        'checkout',
+        () => apiClient.checkoutBranch({
+          worktreePath: activeRepo.worktreePath,
+          branch: branch.name,
+        }),
+        branchesBodyEl,
+        {
+          onSuccess: () => {
+            showToast(t('branches.switchedToast', { branch: branch.name }), 'success', { anchor: branchesBodyEl });
+          },
+        },
+      );
+    },
+    onCheckoutRemote: handleCheckoutRemote,
+    onViewWorktree: switchWorktree,
+    onMerge: (sourceRef, { isRemote }) => {
+      openMergeConfirmModal(sourceRef, { isRemote, anchor: branchesBodyEl });
+    },
+    onDelete: (branch) => openDeleteBranchModal(branch, { force: false }),
+  });
+
+  const changesView = createChangesView(
+    { bodyEl: changesBodyEl },
+    {
       createSplitPath,
       captureFocus,
       restoreFocus,
@@ -837,13 +1791,13 @@ const bootstrapPanel = () => {
       onStage: async ({ worktreePath, all, paths }) => {
         await runMutation('stage', async () => {
           const payload = all ? { worktreePath, all: true } : { worktreePath, all: false, paths };
-          await apiClient.stageChanges(payload);
+          return apiClient.stageChanges(payload);
         }, commitButtonEl);
       },
       onUnstage: async ({ worktreePath, all, paths }) => {
         await runMutation('unstage', async () => {
           const payload = all ? { worktreePath, all: true } : { worktreePath, all: false, paths };
-          await apiClient.unstageChanges(payload);
+          return apiClient.unstageChanges(payload);
         }, commitButtonEl);
       },
       onDiscard: async ({ worktreePath, allTracked, paths, untracked }) => {
@@ -851,36 +1805,37 @@ const bootstrapPanel = () => {
           const payload = allTracked
             ? { worktreePath, allTracked: true, untracked: false }
             : { worktreePath, allTracked: false, paths, untracked };
-          await apiClient.discardChanges(payload);
+          return apiClient.discardChanges(payload);
         }, commitButtonEl);
       },
-      onCommit: ({ worktreePath, message, autoStageAll }) => runMutation('commit', async () => {
-        await apiClient.commitChanges({ worktreePath, message, autoStageAll });
-        changesView.clearDraft();
-      }, commitButtonEl),
+      onCommit: async ({ worktreePath, message, autoStageAll }) => {
+        const res = await runMutation('commit', async () => {
+          const committed = await apiClient.commitChanges({ worktreePath, message, autoStageAll });
+          changesView.clearDraft();
+          return committed;
+        }, commitButtonEl);
+        return Boolean(res);
+      },
       onPublish: (repo) => runPushOrPublish(repo, commitButtonEl),
       onSync: (repo) => runSync(repo, commitButtonEl),
     },
   );
-  // 上区操作（提交、暂存、推送等）的提示统一显示在提交按钮下方
   const commitButtonEl = document.getElementById('commit-primary-btn');
 
-  const handleManualRefresh = async (anchor) => {
+  const handleManualRefresh = async (anchor = headerBarEl) => {
     if (state.pendingOp) return;
     graphView.clearDetailCache();
-    // 刷新同时重新读取更改列表与提交图表，两个标题栏都显示进度条
-    const endProgress = [changesProgress.begin(), graphProgress.begin()];
+    const endProgress = headerProgress.begin();
     try {
       await loadSnapshot({ forceRefresh: true, toastAnchor: anchor });
     } finally {
-      for (const end of endProgress) end();
+      endProgress();
     }
   };
 
   const graphView = createGraphView(
     {
       headerEl: graphHeaderEl,
-      sectionTitleEl: graphTitleEl,
       toolbarActionsEl: graphToolbarEl,
       searchBarEl: graphSearchBarEl,
       bodyEl: graphBodyEl,
@@ -888,13 +1843,12 @@ const bootstrapPanel = () => {
       popoverEl,
     },
     {
-      createIcon,
-      createFileIcon,
       createSplitPath,
       captureFocus,
       restoreFocus,
       showToast,
       onOpenFile: openFileInHost,
+      onCherryPick: openCherryPickModal,
       onToggleScope: (nextScope) => {
         state.userOverrodeScope = true;
         state.graphScope = nextScope;
@@ -902,11 +1856,11 @@ const bootstrapPanel = () => {
         scheduleSavePreferences({ graphScope: nextScope }, 80);
         void loadSnapshot({ forceRefresh: false, toastAnchor: graphHeaderEl });
       },
-      onFetch: (repo) => runMutation('fetch', () => apiClient.fetchRemotes({
-        worktreePath: repo.worktreePath ?? null,
-        repoId: repo.id ?? null,
-      }), graphHeaderEl),
-      onPull: (repo) => runMutation('pull', () => apiClient.pullBranch({ worktreePath: repo.worktreePath }), graphHeaderEl),
+      onFetch: (repo) => void runManualFetch(repo, graphHeaderEl),
+      onPull: () => runUpdate({
+        strategy: state.defaultUpdateStrategy,
+        autoStash: state.autoStashOnUpdate,
+      }, graphHeaderEl),
       onPushOrPublish: (repo) => runPushOrPublish(repo, graphHeaderEl),
       onRefresh: () => handleManualRefresh(graphHeaderEl),
       onLoadMore: async () => {
@@ -923,12 +1877,7 @@ const bootstrapPanel = () => {
       },
       onSwitchLanguage: () => {
         const nextLocale = state.effectiveLocale === 'zh-CN' ? 'en' : 'zh-CN';
-        state.userOverrodeLocale = true;
-        state.prefLocale = nextLocale;
-        state.effectiveLocale = resolveLocale(nextLocale);
-        document.documentElement.lang = state.effectiveLocale;
-        scheduleSavePreferences({ locale: nextLocale }, 80);
-        renderAll();
+        applyPreferenceChanges({ locale: nextLocale });
       },
       onLoadCommitDetail: (params) => apiClient.fetchCommitDetail(params),
       onLoadCommitStats: async (worktreePath, sha, repoId) =>
@@ -936,145 +1885,51 @@ const bootstrapPanel = () => {
     },
   );
 
-  // --- 双区折叠与 4px 中缝拖拽 ---
-  const applyPaneLayout = () => {
-    const t = getT();
-    state.splitRatio = clampSplitRatio(state.splitRatio);
-    dualPaneEl.style.setProperty('--gw-split-ratio', String(state.splitRatio));
-
-    const changesExpanded = !state.changesCollapsed;
-    const graphExpanded = !state.graphCollapsed;
-
-    changesSectionEl.classList.toggle('is-collapsed', state.changesCollapsed);
-    changesSectionEl.classList.toggle('is-expanded-sole', changesExpanded && !graphExpanded);
-    changesCollapseBtnEl.setAttribute('aria-expanded', String(changesExpanded));
-    changesCollapseBtnEl.setAttribute(
-      'aria-label',
-      changesExpanded
-        ? t('section.collapse', { section: t('section.changes') })
-        : t('section.expand', { section: t('section.changes') }),
-    );
-    changesChevronEl.replaceChildren(createIcon(changesExpanded ? 'chevronDown' : 'chevronRight'));
-
-    graphSectionEl.classList.toggle('is-collapsed', state.graphCollapsed);
-    graphSectionEl.classList.toggle('is-expanded-sole', graphExpanded && !changesExpanded);
-    graphCollapseBtnEl.setAttribute('aria-expanded', String(graphExpanded));
-    graphCollapseBtnEl.setAttribute(
-      'aria-label',
-      graphExpanded
-        ? t('section.collapse', { section: t('section.graph') })
-        : t('section.expand', { section: t('section.graph') }),
-    );
-    graphChevronEl.replaceChildren(createIcon(graphExpanded ? 'chevronDown' : 'chevronRight'));
-
-    const showSash = changesExpanded && graphExpanded;
-    sashEl.classList.toggle('hidden', !showSash);
-    sashEl.setAttribute('aria-label', t('section.resizeSash'));
-    sashEl.setAttribute('aria-valuenow', String(Math.round(state.splitRatio * 100)));
+  // --- 分区渲染 ---
+  const renderHeader = () => {
+    const snapshot = state.snapshot;
+    headerView.render({
+      repositories: Array.isArray(snapshot?.repositories) ? snapshot.repositories : [],
+      activeRepo: snapshot?.activeRepo ?? null,
+      selectedWorktreePath: state.selectedWorktreePath,
+      changes: snapshot?.changes ?? null,
+      preferences: getPreferencesObj(),
+      isFetching: state.isFetching,
+      isSyncing: state.pendingOp === 'sync' || state.pendingOp === 'update',
+      pendingOp: state.pendingOp,
+      locale: state.effectiveLocale,
+      t: getT(),
+    });
   };
 
-  changesCollapseBtnEl.addEventListener('click', () => {
-    state.changesCollapsed = !state.changesCollapsed;
-    graphView.closeOverlays();
-    applyPaneLayout();
-  });
-
-  graphCollapseBtnEl.addEventListener('click', () => {
-    state.graphCollapsed = !state.graphCollapsed;
-    graphView.closeOverlays();
-    applyPaneLayout();
-  });
-
-  let activeDragPointerId = null;
-
-  const stopSashDrag = () => {
-    if (activeDragPointerId === null) return;
-    activeDragPointerId = null;
-    sashEl.classList.remove('is-dragging');
-    document.body.classList.remove('is-resizing-panes');
-    state.userOverrodeSplit = true;
-    scheduleSavePreferences({ splitRatio: state.splitRatio }, 160);
+  const renderConflictBanner = () => {
+    const snapshot = state.snapshot;
+    conflictBannerView.render({
+      activeRepo: snapshot?.activeRepo ?? null,
+      changes: snapshot?.changes ?? null,
+      pendingOp: state.pendingOp,
+      t: getT(),
+    });
   };
 
-  sashEl.addEventListener('pointerdown', (event) => {
-    if (event.button !== 0 || state.changesCollapsed || state.graphCollapsed) return;
-    event.preventDefault();
-    activeDragPointerId = event.pointerId;
-    sashEl.setPointerCapture?.(event.pointerId);
-    sashEl.classList.add('is-dragging');
-    document.body.classList.add('is-resizing-panes');
-    graphView.closeOverlays();
-  });
-
-  sashEl.addEventListener('pointermove', (event) => {
-    if (activeDragPointerId !== event.pointerId) return;
-    const rect = dualPaneEl.getBoundingClientRect();
-    if (rect.height <= 0) return;
-    state.splitRatio = clampSplitRatio((event.clientY - rect.top) / rect.height);
-    applyPaneLayout();
-  });
-
-  sashEl.addEventListener('pointerup', (event) => {
-    if (activeDragPointerId === event.pointerId) {
-      stopSashDrag();
-    }
-  });
-
-  sashEl.addEventListener('pointercancel', (event) => {
-    if (activeDragPointerId === event.pointerId) {
-      stopSashDrag();
-    }
-  });
-
-  sashEl.addEventListener('keydown', (event) => {
-    if (state.changesCollapsed || state.graphCollapsed) return;
-    if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
-      event.preventDefault();
-      const delta = event.key === 'ArrowUp' ? -0.05 : 0.05;
-      state.splitRatio = clampSplitRatio(state.splitRatio + delta);
-      state.userOverrodeSplit = true;
-      applyPaneLayout();
-      scheduleSavePreferences({ splitRatio: state.splitRatio }, 160);
-    }
-  });
-
-  // --- 存储库列表与全局横幅渲染 ---
-  // 点击存储库行后高亮先移到新仓库，新仓库的快照到达或切换失败之前与当前显示的仓库不同
-  const isSwitchPending = () => Boolean(state.snapshot?.activeRepo) && state.selectedRepoId !== state.snapshot.activeRepo.id;
-
-  // 图表分页与提交详情缓存等新仓库的快照到达后再重置（loadSnapshot 比较前后仓库），切换失败时原仓库保持原样
-  const switchRepo = (repoId) => {
-    if (!repoId || repoId === state.selectedRepoId) return;
-    state.selectedRepoId = repoId;
-    // 高亮立即移到点击的行，不等快照返回。只重绘存储库列表：更改列表上千条时整表重建要数百毫秒
-    renderRepos();
-    void loadSnapshot({ forceRefresh: false, toastAnchor: reposBodyEl });
+  const renderWorktrees = () => {
+    const snapshot = state.snapshot;
+    worktreesView.render({
+      worktrees: Array.isArray(snapshot?.worktrees) ? snapshot.worktrees : [],
+      collapsed: state.worktreesCollapsed,
+      pendingOp: state.pendingOp,
+      locale: state.effectiveLocale,
+      t: getT(),
+    });
   };
 
-  const reposView = createReposView(
-    {
-      sectionEl: reposSectionEl,
-      collapseBtnEl: document.getElementById('repos-collapse-btn'),
-      chevronEl: document.getElementById('repos-collapse-chevron'),
-      titleEl: document.getElementById('repos-section-title'),
-      bodyEl: reposBodyEl,
-    },
-    {
-      createIcon,
-      captureFocus,
-      restoreFocus,
-      onSelect: switchRepo,
-      // 行在操作开始时就会重绘，失败提示锚定在不重建的列表容器上
-      onSync: (repo) => void runSync(repo, reposBodyEl),
-      onPublish: (repo) => runPushOrPublish(repo, reposBodyEl),
-    },
-  );
-
-  const renderRepos = () => {
-    reposView.render({
-      repositories: state.snapshot.repositories,
-      activeRepo: state.snapshot.activeRepo,
-      selectedRepoId: state.selectedRepoId,
+  const renderBranches = () => {
+    const snapshot = state.snapshot;
+    branchesView.render({
+      activeRepo: snapshot?.activeRepo ?? null,
+      branches: state.branchesData,
+      changes: snapshot?.changes ?? null,
+      loading: state.branchesLoading,
       pendingOp: state.pendingOp,
       t: getT(),
     });
@@ -1097,12 +1952,11 @@ const bootstrapPanel = () => {
     const iconWrap = document.createElement('span');
     iconWrap.className = 'gw-banner-icon';
     iconWrap.setAttribute('aria-hidden', 'true');
-    iconWrap.append(createIcon('warning'));
+    iconWrap.append(createIcon(document, 'warning'));
 
     const textEl = document.createElement('span');
     textEl.className = 'gw-banner-text';
     if (snapshot.watchState.reason === 'too_many_changes') {
-      // 截断后列表恰好保留上限条数，直接用展示条数作为上限，不单独传常量
       const changes = snapshot.changes;
       const shownCount = (changes?.conflicted?.length ?? 0) + (changes?.staged?.length ?? 0) + (changes?.unstaged?.length ?? 0);
       textEl.textContent = t('watch.tooManyChangesBanner', { count: shownCount.toLocaleString(t.locale) });
@@ -1118,7 +1972,7 @@ const bootstrapPanel = () => {
     refreshBtn.title = t('graph.action.refreshTitle');
     refreshBtn.setAttribute('aria-label', t('graph.action.refreshTitle'));
     refreshBtn.disabled = Boolean(state.pendingOp);
-    refreshBtn.append(createIcon('refresh'));
+    refreshBtn.append(createIcon(document, 'refresh'));
     const refreshLabel = document.createElement('span');
     refreshLabel.textContent = t('graph.action.refresh');
     refreshBtn.append(refreshLabel);
@@ -1137,24 +1991,27 @@ const bootstrapPanel = () => {
     const snapshot = state.snapshot;
     const repositories = Array.isArray(snapshot?.repositories) ? snapshot.repositories : [];
 
+    renderHeader();
     renderGlobalBanners(snapshot, t);
-    applyPaneLayout();
-    reposSectionEl.classList.toggle('hidden', !state.hasLoadedInitial || repositories.length === 0);
 
     if (!state.hasLoadedInitial) {
+      conflictBannerEl.classList.add('hidden');
+      worktreesSectionEl.classList.add('hidden');
       if (loadingStateTextEl) {
         loadingStateTextEl.textContent = t('loading.repository');
       }
       loadingStateEl?.classList.remove('hidden');
       emptyStateEl.classList.add('hidden');
-      dualPaneEl.classList.add('hidden');
+      workbenchEl.classList.add('hidden');
       return;
     }
 
     loadingStateEl?.classList.add('hidden');
 
     if (repositories.length === 0 || !snapshot?.activeRepo) {
-      dualPaneEl.classList.add('hidden');
+      conflictBannerEl.classList.add('hidden');
+      worktreesSectionEl.classList.add('hidden');
+      workbenchEl.classList.add('hidden');
       emptyStateEl.classList.remove('hidden');
       emptyStateTitleEl.textContent = t('empty.noRepo.title');
       emptyStateDescEl.textContent = t('empty.noRepo.description');
@@ -1162,9 +2019,11 @@ const bootstrapPanel = () => {
     }
 
     emptyStateEl.classList.add('hidden');
-    dualPaneEl.classList.remove('hidden');
+    workbenchEl.classList.remove('hidden');
 
-    renderRepos();
+    renderConflictBanner();
+    renderWorktrees();
+    renderTabs();
 
     changesView.render({
       activeRepo: snapshot.activeRepo,
@@ -1173,8 +2032,10 @@ const bootstrapPanel = () => {
       t,
     });
 
+    // Wave 2 handoff: pass changes into graphView.render so Cherry-pick reacts to live conflict count
     graphView.render({
       activeRepo: snapshot.activeRepo,
+      changes: snapshot.changes,
       graph: snapshot.graph,
       graphScope: state.graphScope ?? snapshot.graph?.scope ?? 'auto',
       pendingOp: state.pendingOp,
@@ -1182,6 +2043,8 @@ const bootstrapPanel = () => {
       locale: state.effectiveLocale,
       t,
     });
+
+    renderBranches();
   };
 
   // --- 快照加载与挂起式长轮询 ---
@@ -1226,16 +2089,13 @@ const bootstrapPanel = () => {
 
             const refresh = eventRes?.refresh ?? 'none';
             if (refresh === 'none') continue;
-            // 只有工作区文件变化时只刷新上区，留在当前循环继续等待；失败时回退到完整快照
             if (refresh === 'status' && state.snapshot?.activeRepo?.worktreePath && await refreshStatus()) {
               continue;
             }
             if (token !== eventsLoopToken || document.hidden) return;
-            // loadSnapshot 会立即接管长轮询生命周期（成功重启、失败退避重连），当前循环直接退出
             await loadSnapshot({ forceRefresh: false });
             return;
           } catch (err) {
-            // 仅本端主动取消或页面不可见时退出；宿主 fetch 超时/连接重置等外部 AbortError 必须退避重连
             if (controller.signal.aborted || token !== eventsLoopToken || document.hidden) {
               return;
             }
@@ -1257,14 +2117,7 @@ const bootstrapPanel = () => {
     void poll();
   };
 
-  /**
-   * 只重跑 git status，刷新上区变更列表、分支上下游与监听状态，保留提交图谱与远端列表。
-   * 与 `loadSnapshot` 共用请求序号，任一方发起新请求都会让另一方的旧响应作废。
-   *
-   * @returns {Promise<boolean>} 是否已应用新结果；失败、被取消、会话已切换或切换仓库尚未完成时返回 false，由调用方决定是否回退到完整快照
-   */
   const refreshStatus = async () => {
-    // 切换中的快照不能被只刷新旧仓库的请求打断，交给调用方改发带着切换的完整快照
     if (isSwitchPending()) return false;
     snapshotRequestSeq += 1;
     const reqSeq = snapshotRequestSeq;
@@ -1286,17 +2139,33 @@ const bootstrapPanel = () => {
 
     if (reqSeq !== snapshotRequestSeq || state.snapshot?.workspaceKey !== result.workspaceKey) return false;
 
-    state.revision = Number(result.revision ?? state.revision);
-    // 反复保存已修改的文件时 status 结果不变；变更上千条时整表重建要数百毫秒，结果相同就不重绘
     const current = state.snapshot;
-    if (JSON.stringify([result.activeRepo, result.changes, result.watchState])
+    // 若同仓 Worktree 集合或数量变化，回退完整快照刷新态势条
+    if (result.worktreesSummary) {
+      const nextSig = result.worktreesSummary.signature ?? null;
+      const prevLen = Array.isArray(current.worktrees) ? current.worktrees.length : 0;
+      if (
+        (state.worktreesSummarySignature !== null && nextSig !== state.worktreesSummarySignature)
+        || result.worktreesSummary.count !== prevLen
+      ) {
+        return false;
+      }
+      state.worktreesSummarySignature = nextSig;
+    }
+
+    state.revision = Number(result.revision ?? state.revision);
+    const mergedActiveRepo = current.activeRepo
+      ? { ...current.activeRepo, ...result.activeRepo }
+      : result.activeRepo;
+
+    if (JSON.stringify([mergedActiveRepo, result.changes, result.watchState])
       === JSON.stringify([current.activeRepo, current.changes, current.watchState])) {
       return true;
     }
 
     state.snapshot = {
       ...state.snapshot,
-      activeRepo: result.activeRepo,
+      activeRepo: mergedActiveRepo,
       changes: result.changes,
       watchState: result.watchState,
     };
@@ -1315,21 +2184,22 @@ const bootstrapPanel = () => {
     const controller = new AbortController();
     snapshotAbortController = controller;
 
-    // 切换仓库的快照可能被后台刷新、切回窗口等新请求接替，接替的请求仍带着切换，所以每个这样的请求各自显示进度条
     const switchPending = isSwitchPending();
-    const endSwitchProgress = switchPending ? [changesProgress.begin(), graphProgress.begin()] : [];
+    const endSwitchProgress = switchPending ? [headerProgress.begin()] : [];
+    const requestedWorktreePath = state.selectedWorktreePath;
     const payload = {
       workspaceUris: state.workspaceUris,
-      // 原仓库加载过的分页数不带到新仓库
       graphLimit: switchPending ? INITIAL_GRAPH_LIMIT : state.graphLimit,
       forceRefresh,
     };
     if (!state.hasLoadedInitial && !forceRefresh) {
-      // 首屏冷启动（含宿主切换 conversationId 重建 iframe）允许复用短期快照缓存以消除重载停顿
       payload.allowCached = true;
     }
     if (state.selectedRepoId) {
       payload.selectedRepoId = state.selectedRepoId;
+    }
+    if (requestedWorktreePath) {
+      payload.selectedWorktreePath = requestedWorktreePath;
     }
     if (state.graphScope) {
       payload.graphScope = state.graphScope;
@@ -1340,13 +2210,12 @@ const bootstrapPanel = () => {
       nextSnapshot = await apiClient.fetchSnapshot(payload, controller.signal);
     } catch (err) {
       if (reqSeq === snapshotRequestSeq) {
-        // 切换仓库时高亮先于快照移走，请求失败要回到仍在显示的仓库
         state.selectedRepoId = state.snapshot?.activeRepo?.id ?? null;
+        state.worktreeSwitchPending = false;
         const failed = !controller.signal.aborted && err?.name !== 'AbortError';
         if (failed) state.hasLoadedInitial = true;
         renderAll();
         if (failed) handleApiError(err, toastAnchor);
-        // 快照失败后仍需退避恢复长轮询，防止页面回切或瞬时异常后自动同步永久停摆
         scheduleEventsWaitRestart();
       }
       return false;
@@ -1362,19 +2231,37 @@ const bootstrapPanel = () => {
     const prevRepo = state.snapshot?.activeRepo;
     const nextRepo = nextSnapshot?.activeRepo;
     const nextRepoId = nextRepo?.id ?? null;
-    // 同一仓库的各个 Worktree 共用 id，但提交详情里的文件链接与更改列表都按 Worktree 区分；裸仓库没有 worktreePath，所以连同 id 一起比较
+    const prevRevision = state.revision;
+
+    // Review Focus #5: 若请求的 selectedWorktreePath 已失效，后端回退至对话 Worktree，前端同步清空避免死循环
+    if (
+      requestedWorktreePath
+      && nextRepo?.worktreePath
+      && normalizeComparePath(requestedWorktreePath) !== normalizeComparePath(nextRepo.worktreePath)
+      && state.selectedWorktreePath === requestedWorktreePath
+    ) {
+      state.selectedWorktreePath = null;
+      showToast(getT()('worktrees.staleFallbackToast'), 'info', { anchor: headerBarEl });
+    }
+
     const repoOrWorktreeChanged = prevRepo?.id !== nextRepo?.id || prevRepo?.worktreePath !== nextRepo?.worktreePath;
     const shouldAutoFetch = !forceRefresh && (autoFetch || (Boolean(nextRepo) && repoOrWorktreeChanged));
     if (repoOrWorktreeChanged) {
       graphView.handleWorktreeSwitch();
       changesView.handleWorktreeSwitch();
       state.graphLimit = INITIAL_GRAPH_LIMIT;
+      state.branchesData = null;
+      state.branchesCacheKey = null;
     }
 
     state.snapshot = nextSnapshot;
     state.revision = Number(nextSnapshot?.revision ?? 0);
     state.selectedRepoId = nextRepoId;
+    state.worktreeSwitchPending = false;
     state.hasLoadedInitial = true;
+    state.worktreesSummarySignature = Array.isArray(nextSnapshot?.worktrees)
+      ? nextSnapshot.worktrees.map((wt) => `${wt.path}|${wt.branch ?? ''}|${wt.status}`).join('\n')
+      : null;
     eventsBackoffMs = 1200;
 
     if (!state.hasSyncedInitialPrefs) {
@@ -1385,8 +2272,20 @@ const bootstrapPanel = () => {
         state.effectiveLocale = resolveLocale(state.prefLocale);
         document.documentElement.lang = state.effectiveLocale;
       }
-      if (!state.userOverrodeSplit && Number.isFinite(prefs?.splitRatio)) {
-        state.splitRatio = clampSplitRatio(prefs.splitRatio);
+      if (!state.userOverrodeTab && VALID_TABS.has(prefs?.activeTab)) {
+        state.activeTab = prefs.activeTab;
+      }
+      if (!state.userOverrodeWorktreesCollapsed && typeof prefs?.worktreesCollapsed === 'boolean') {
+        state.worktreesCollapsed = prefs.worktreesCollapsed;
+      }
+      if (!state.userOverrodeStrategy && VALID_STRATEGIES.has(prefs?.defaultUpdateStrategy)) {
+        state.defaultUpdateStrategy = prefs.defaultUpdateStrategy;
+      }
+      if (!state.userOverrodeAutoStash && typeof prefs?.autoStashOnUpdate === 'boolean') {
+        state.autoStashOnUpdate = prefs.autoStashOnUpdate;
+      }
+      if (!state.userOverrodeAutoFetch && VALID_INTERVALS.has(prefs?.autoFetchIntervalSec)) {
+        state.autoFetchIntervalSec = prefs.autoFetchIntervalSec;
       }
       if (!state.userOverrodeScope) {
         const persistedScope = prefs?.graphScope;
@@ -1395,16 +2294,22 @@ const bootstrapPanel = () => {
         if (persistedScope && returnedScope && persistedScope !== returnedScope) {
           state.graphScope = persistedScope;
           renderAll();
+          periodicAutoFetchController.reschedule();
           void loadSnapshot({ forceRefresh: false, autoFetch: shouldAutoFetch });
           return true;
         }
       }
+      periodicAutoFetchController.reschedule();
     } else if (!state.graphScope && nextSnapshot?.graph?.scope) {
       state.graphScope = nextSnapshot.graph.scope;
     }
 
     renderAll();
     restartEventsWaitLoop();
+
+    if (state.activeTab === 'branches' && (repoOrWorktreeChanged || state.revision !== prevRevision || !state.branchesData)) {
+      void ensureBranchesLoaded({ force: repoOrWorktreeChanged || state.revision !== prevRevision });
+    }
     if (shouldAutoFetch && nextRepo) {
       void autoFetchController.trigger(nextRepo);
     }
@@ -1417,18 +2322,41 @@ const bootstrapPanel = () => {
     isHidden: () => document.hidden,
     isDisabled: () => readQueryParam('fixture') === 'mock',
     getActiveRepo: () => state.snapshot?.activeRepo ?? null,
-    onRemoteUpdated: (result) => {
+    onFetchStateChange: (fetching) => {
+      if (state.isFetching !== fetching) {
+        state.isFetching = fetching;
+        renderHeader();
+      }
+    },
+    onRemoteUpdated: (result, repo) => {
+      if (result?.lastFetchedAt && state.snapshot?.activeRepo?.id === repo.id) {
+        state.snapshot = {
+          ...state.snapshot,
+          activeRepo: {
+            ...state.snapshot.activeRepo,
+            lastFetchedAt: result.lastFetchedAt,
+          },
+        };
+        renderHeader();
+      }
       const nextRevision = Number(result?.revision ?? 0);
-      // 正常情况下事件长轮询会自动触发完整快照；仅当长轮询尚未恢复且存在更新版本号时在此兜底
       if (
-        Number.isFinite(nextRevision) &&
-        nextRevision > state.revision &&
-        !eventsLoopActive &&
-        !snapshotAbortController
+        result?.updated
+        && Number.isFinite(nextRevision)
+        && nextRevision > state.revision
+        && !eventsLoopActive
+        && !snapshotAbortController
       ) {
         void loadSnapshot({ forceRefresh: false });
       }
     },
+  });
+
+  const periodicAutoFetchController = createPeriodicAutoFetchController({
+    getIntervalSec: () => (readQueryParam('fixture') === 'mock' ? 0 : state.autoFetchIntervalSec),
+    isVisible: () => !document.hidden,
+    isBusy: () => Boolean(state.pendingOp) || isSwitchPending() || state.isFetching,
+    triggerFetch: () => autoFetchController.trigger(state.snapshot?.activeRepo ?? null),
   });
 
   // --- 宿主工作区跟随与页面可见性联动 ---
@@ -1440,6 +2368,10 @@ const bootstrapPanel = () => {
       : null,
     onLoadWorkspace: (uris) => {
       state.workspaceUris = uris;
+      state.selectedRepoId = null;
+      state.selectedWorktreePath = null;
+      state.branchesData = null;
+      state.branchesCacheKey = null;
       state.graphLimit = INITIAL_GRAPH_LIMIT;
       void loadSnapshot({ forceRefresh: false });
     },
@@ -1448,7 +2380,9 @@ const bootstrapPanel = () => {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       abortEventsWait();
+      periodicAutoFetchController.stop();
     } else if (state.hasLoadedInitial) {
+      periodicAutoFetchController.reschedule();
       void loadSnapshot({ forceRefresh: false, autoFetch: true });
     }
   });
@@ -1458,10 +2392,10 @@ const bootstrapPanel = () => {
       return;
     }
     if (
-      state.snapshot?.workspaceKey &&
-      !eventsLoopActive &&
-      !snapshotAbortController &&
-      eventsRestartTimer === null
+      state.snapshot?.workspaceKey
+      && !eventsLoopActive
+      && !snapshotAbortController
+      && eventsRestartTimer === null
     ) {
       restartEventsWaitLoop();
     }
@@ -1472,6 +2406,7 @@ const bootstrapPanel = () => {
 
   window.addEventListener('beforeunload', () => {
     workspaceController.dispose();
+    periodicAutoFetchController.stop();
     abortEventsWait();
     snapshotAbortController?.abort();
   });
@@ -1483,7 +2418,7 @@ const bootstrapPanel = () => {
   if (loadingStateTextEl) {
     loadingStateTextEl.textContent = getT()('loading.repository');
   }
-  applyPaneLayout();
+  renderTabs();
   void workspaceController.boot();
 };
 

@@ -59,7 +59,6 @@ import {
   FILE_ROW_HEIGHT_PX,
 } from '../../sidecars/panel/public/modules/changes-view.js';
 import { canCherryPickCommit } from '../../sidecars/panel/public/modules/graph-view.js';
-import { describeRepoStatus } from '../../sidecars/panel/public/modules/repos-view.js';
 
 import { FILE_CATEGORIES, resolveFileCategory } from '../../sidecars/panel/public/modules/file-icons.js';
 import { ICON_SVG_SPECS } from '../../sidecars/panel/public/modules/icons.js';
@@ -802,46 +801,6 @@ test('graph-view: canCherryPickCommit 正确拦截 HEAD、合并提交、虚拟�
   assert.deepEqual(canCherryPickCommit(normalCommit, { ...normalRepo, inProgressOp: { type: 'rebase' } }), { allowed: false, reasonKey: 'cherryPick.disabledConflict' });
 });
 
-test('repos-view: 存储库行按 VS Code 状态栏规则显示分支与同步状态，同步状态只在当前仓库那一行显示', () => {
-  const t = createTranslator('zh-CN');
-  const repo = {
-    isBare: false, isUnborn: false, isDetached: false, headOid: '0123456789abcdef',
-    branch: 'main', upstream: 'origin/main', ahead: 21, behind: 0, remotes: ['origin'],
-  };
-  const active = { t, isActive: true };
-
-  assert.deepEqual(describeRepoStatus(repo, active), {
-    branch: { icon: 'gitBranch', label: 'main' },
-    sync: { icon: 'sync', label: '0↓ 21↑', title: '将 21 个提交推送到 origin/main', spinning: false, command: 'sync' },
-  });
-  assert.deepEqual(
-    [describeRepoStatus({ ...repo, ahead: 0 }, active).sync.label, describeRepoStatus({ ...repo, ahead: 0 }, active).sync.command],
-    ['', 'sync'],
-    '与上游一致时只显示同步图标，仍可点击同步',
-  );
-  assert.deepEqual(
-    describeRepoStatus({ ...repo, upstream: null }, active).sync,
-    { icon: 'cloudUpload', label: '', title: '发布分支', spinning: false, command: 'publish' },
-  );
-  assert.equal(describeRepoStatus({ ...repo, remotes: [] }, active).sync, null, '没有远端时不显示同步项');
-
-  // 非当前仓库的摘要只有分支信息，不显示同步状态（后端不监听它，领先、落后数会过时）
-  const inactiveSummary = { isBare: false, isDetached: false, headOid: '0123456789abcdef', branch: 'develop' };
-  assert.deepEqual(describeRepoStatus(inactiveSummary, { t, isActive: false }), { branch: { icon: 'gitBranch', label: 'develop' }, sync: null });
-
-  const detached = describeRepoStatus({ ...repo, isDetached: true, branch: null }, active);
-  assert.deepEqual(detached.branch, { icon: 'gitCommit', label: '01234567' }, '游离 HEAD 显示 8 位短 SHA');
-  assert.deepEqual(detached.sync, { icon: 'sync', label: '', title: '', spinning: false, command: null }, '游离 HEAD 的同步项不可点');
-
-  assert.deepEqual(
-    describeRepoStatus({ ...repo, isBare: true, branch: null, upstream: null }, active),
-    { branch: { icon: null, label: '裸仓库' }, sync: null },
-  );
-
-  const syncing = describeRepoStatus(repo, { ...active, isSyncing: true }).sync;
-  assert.deepEqual([syncing.spinning, syncing.title, syncing.label, syncing.command], [true, '正在同步更改...', '0↓ 21↑', null]);
-});
-
 test('public-bundle: 零构建经典脚本可作为 classic JS 编译运行且 HTML 禁止 type="module"', () => {
   const publicDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../sidecars/panel/public');
   const bundle = buildPanelAppBundle(publicDir);
@@ -967,43 +926,64 @@ test('file-icons: V2 12 类低饱和文件类别解析大小写不敏感且防�
   assert.equal(resolveFileCategory('a.hasownproperty'), 'file');
 });
 
-// 图标名出现在 createIcon 的参数、icon / iconName 属性或变量、*_ICON_BY_* 映射表里
-const ICON_EXPRESSION_START = /createIcon\(|\b(?:icon|iconName)\s*[:=](?!=)|_ICON_BY_[A-Z_]+\s*=/g;
-// 只取位于表达式开头或 `(`、`?`、`:`、`??` 之后的字符串，排除比较值与映射表的键
-const ICON_NAME_LITERAL = /(?:^|[(?:])\s*'([^']*)'/g;
-
-// 读到同层的 `,`、`;`、换行或外层右括号为止，跳过字符串里的符号
-const readExpression = (source, start) => {
+// 读到匹配的右括号或同层分隔符为止，跳过字符串里的符号
+const readBalanced = (source, start, stopChars) => {
   let depth = 0;
   for (let i = start; i < source.length; i += 1) {
     const char = source[i];
     if (char === "'" || char === '"' || char === '`') {
-      i = source.indexOf(char, i + 1);
+      const closeIdx = source.indexOf(char, i + 1);
+      if (closeIdx === -1) return source.slice(start);
+      i = closeIdx;
     } else if ('([{'.includes(char)) {
       depth += 1;
     } else if (')]}'.includes(char)) {
       if (depth === 0) return source.slice(start, i);
       depth -= 1;
-    } else if (depth === 0 && ',;\n'.includes(char)) {
+    } else if (depth === 0 && stopChars.includes(char)) {
       return source.slice(start, i);
     }
   }
   return source.slice(start);
 };
 
-test('icons: 前端引用的图标名都在 ICON_SVG_SPECS 里', () => {
+// 图标名出现在 createIcon(...) 参数、icon / iconName 属性或变量、*_ICON_BY_* 映射表里
+const ICON_PROP_START = /\b(?:icon|iconName)\s*[:=](?!=)|_ICON_BY_[A-Z_]+\s*=/g;
+const ICON_NAME_LITERAL = /(?:^|[(?:])\s*'([^']*)'/g;
+const CREATE_ICON_CALL = /\bcreateIcon\(/g;
+
+test('icons: 前端引用的图标名都在 ICON_SVG_SPECS 里（覆盖 createIcon(doc, name) 与图标映射表）', () => {
   const publicDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../sidecars/panel/public');
   const referenced = new Map();
   for (const file of fs.readdirSync(publicDir, { recursive: true }).filter((name) => name.endsWith('.js'))) {
     const source = fs.readFileSync(path.join(publicDir, file), 'utf8');
-    for (const start of source.matchAll(ICON_EXPRESSION_START)) {
-      const expression = readExpression(source, start.index + start[0].length);
+    // 1) createIcon(arg1[, arg2, ...])：提取第一个参数（toast.js 单参形式）或第二个参数（标准 createIcon(doc, name) 形式）里的字符串字面量
+    for (const match of source.matchAll(CREATE_ICON_CALL)) {
+      const rawArgs = readBalanced(source, match.index + match[0].length, '');
+      const parts = [];
+      let cursor = 0;
+      while (cursor < rawArgs.length) {
+        const part = readBalanced(rawArgs, cursor, ',');
+        parts.push(part.trim());
+        cursor += part.length + 1;
+      }
+      const nameArg = parts.length >= 2 && /^(?:doc|document)$/.test(parts[0])
+        ? parts[1]
+        : (parts[0] ?? '');
+      for (const [, name] of nameArg.matchAll(ICON_NAME_LITERAL)) {
+        referenced.set(name, file);
+      }
+    }
+    // 2) icon / iconName / *_ICON_BY_* 映射表
+    for (const start of source.matchAll(ICON_PROP_START)) {
+      const expression = readBalanced(source, start.index + start[0].length, ',;\n');
       for (const [, name] of expression.matchAll(ICON_NAME_LITERAL)) {
         referenced.set(name, file);
       }
     }
   }
 
+  assert.ok(referenced.size >= 25, `图标扫描数量异常偏低（仅 ${referenced.size} 个），可能漏扫 createIcon(doc, name)`);
   const missing = [...referenced].filter(([name]) => !Object.hasOwn(ICON_SVG_SPECS, name)).map(([name, file]) => `${file}: ${name}`);
   assert.deepEqual(missing, [], '引用了 icons.js 里没有的图标');
 });

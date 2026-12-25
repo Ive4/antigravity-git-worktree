@@ -3,37 +3,58 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Git Graph</title>
+  <title>Git &amp; Worktree</title>
   <link rel="stylesheet" href="/styles.css" />
   <script src="/preload.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
   <main id="app" class="gw-pane" data-testid="app-pane">
-    <!-- 存储库：常驻列出当前 Workspace 命中的全部仓库，点击行切换（对齐 VS Code「存储库」视图） -->
+    <!-- 1. 紧凑双行顶栏（使用 section 供 progress-bar.js 挂载 aria-busy 与底边 2px 进度条） -->
     <section
-      id="section-repos"
-      class="gw-section gw-section-repos hidden"
-      data-testid="section-repos"
-      aria-labelledby="repos-section-title"
+      id="header-bar"
+      class="gw-header-bar"
+      data-testid="header-bar"
+      aria-label="Repository and sync toolbar"
+    ></section>
+
+    <!-- 2. 冲突与 Auto-Stash 横幅（仅冲突、进行中操作或遗留 Auto-Stash 时显示） -->
+    <div
+      id="conflict-banner"
+      class="gw-conflict-banner hidden"
+      data-testid="conflict-banner"
+    ></div>
+
+    <!-- 3. 智能折叠 Worktree 态势条（单 Worktree 自动隐藏为 0px） -->
+    <section
+      id="section-worktrees"
+      class="gw-section-worktrees hidden"
+      data-testid="section-worktrees"
+      aria-labelledby="worktrees-summary-text"
     >
-      <div class="gw-section-header" data-testid="repos-section-header">
+      <div class="gw-worktrees-header" data-testid="worktrees-header">
         <button
-          id="repos-collapse-btn"
+          id="worktrees-toggle-btn"
           type="button"
-          class="gw-section-toggle gw-clip-focus"
-          data-testid="repos-collapse-btn"
+          class="gw-worktrees-toggle gw-clip-focus"
+          data-testid="worktrees-toggle-btn"
           aria-expanded="true"
-          aria-controls="section-repos-body"
+          aria-controls="section-worktrees-body"
         >
-          <span id="repos-collapse-chevron" class="gw-chevron" aria-hidden="true"></span>
-          <span id="repos-section-title" class="gw-section-title"></span>
+          <span id="worktrees-chevron" class="gw-chevron" aria-hidden="true"></span>
+          <span id="worktrees-summary-text" class="gw-worktrees-title" data-testid="worktrees-summary-text"></span>
         </button>
+        <button
+          id="worktrees-prune-btn"
+          type="button"
+          class="gw-worktrees-prune-btn hidden"
+          data-testid="worktrees-prune-btn"
+        ></button>
       </div>
       <div
-        id="section-repos-body"
-        class="gw-section-body gw-repos-body"
-        data-testid="section-repos-body"
+        id="section-worktrees-body"
+        class="gw-worktrees-body"
+        data-testid="section-worktrees-body"
         role="listbox"
       ></div>
     </section>
@@ -41,7 +62,7 @@
     <!-- 全局状态横幅（如文件监听风暴降级告警） -->
     <div id="global-banners" class="gw-banner-stack hidden" data-testid="global-banners"></div>
 
-    <!-- 首屏加载态：避免脚本初始化与首次快照返回前出现空白面板 -->
+    <!-- 首屏加载态 -->
     <section id="loading-state" class="gw-loading-state" data-testid="loading-state" aria-live="polite" aria-busy="true">
       <div class="gw-loading-spinner" aria-hidden="true"></div>
       <p id="loading-state-text" class="gw-loading-text">正在加载 Git 仓库…</p>
@@ -54,81 +75,115 @@
       <p id="empty-state-desc" class="gw-empty-desc"></p>
     </section>
 
-    <!-- VS Code 风格上下可拖拽双区 -->
-    <div id="dual-pane" class="gw-dual-pane hidden" data-testid="dual-pane">
-      <!-- 上区：源代码管理 -->
-      <section
-        id="section-changes"
-        class="gw-section gw-section-changes"
-        data-testid="section-changes"
-        aria-labelledby="changes-section-title"
-      >
-        <div class="gw-section-header" data-testid="changes-section-header">
+    <!-- 4. 三标签专注工作区（A + C 融合布局） -->
+    <div id="workbench" class="gw-workbench hidden" data-testid="workbench">
+      <div class="gw-tabs-wrap">
+        <div
+          id="workbench-tabs"
+          class="gw-tabs"
+          data-testid="workbench-tabs"
+          role="tablist"
+          aria-label="Workbench views"
+        >
           <button
-            id="changes-collapse-btn"
+            id="tab-changes"
             type="button"
-            class="gw-section-toggle gw-clip-focus"
-            data-testid="changes-collapse-btn"
-            aria-expanded="true"
-            aria-controls="section-changes-body"
+            class="gw-tab is-active"
+            role="tab"
+            data-tab="changes"
+            data-testid="tab-changes"
+            aria-selected="true"
+            aria-controls="tab-panel-changes"
+            tabindex="0"
           >
-            <span id="changes-collapse-chevron" class="gw-chevron" aria-hidden="true"></span>
-            <span id="changes-section-title" class="gw-section-title"></span>
+            <span id="tab-changes-label" class="gw-tab-label">变更</span>
+            <span id="tab-changes-count" class="gw-tab-count hidden" data-testid="tab-changes-count"></span>
+          </button>
+          <button
+            id="tab-graph"
+            type="button"
+            class="gw-tab"
+            role="tab"
+            data-tab="graph"
+            data-testid="tab-graph"
+            aria-selected="false"
+            aria-controls="tab-panel-graph"
+            tabindex="-1"
+          >
+            <span id="tab-graph-label" class="gw-tab-label">图谱</span>
+          </button>
+          <button
+            id="tab-branches"
+            type="button"
+            class="gw-tab"
+            role="tab"
+            data-tab="branches"
+            data-testid="tab-branches"
+            aria-selected="false"
+            aria-controls="tab-panel-branches"
+            tabindex="-1"
+          >
+            <span id="tab-branches-label" class="gw-tab-label">分支</span>
+            <span id="tab-branches-count" class="gw-tab-count hidden" data-testid="tab-branches-count"></span>
           </button>
         </div>
+      </div>
+
+      <!-- 变更标签面板（去掉重复的「更改 / 更改」双标题） -->
+      <section
+        id="tab-panel-changes"
+        class="gw-tab-panel gw-panel-changes"
+        role="tabpanel"
+        aria-labelledby="tab-changes"
+        data-testid="tab-panel-changes"
+      >
         <div
           id="section-changes-body"
-          class="gw-section-body gw-changes-body"
+          class="gw-changes-body"
           data-testid="section-changes-body"
         ></div>
       </section>
 
-      <!-- 4px 中缝拖拽分隔条 -->
-      <div
-        id="pane-sash"
-        class="gw-sash"
-        data-testid="pane-sash"
-        role="separator"
-        aria-orientation="horizontal"
-        aria-valuemin="15"
-        aria-valuemax="85"
-        aria-valuenow="42"
-        tabindex="0"
-      ></div>
-
-      <!-- 下区：提交图表 -->
+      <!-- 图谱标签面板 -->
       <section
-        id="section-graph"
-        class="gw-section gw-section-graph"
-        data-testid="section-graph"
-        aria-labelledby="graph-section-title"
+        id="tab-panel-graph"
+        class="gw-tab-panel gw-panel-graph hidden"
+        role="tabpanel"
+        aria-labelledby="tab-graph"
+        data-testid="tab-panel-graph"
       >
-        <div id="graph-section-header" class="gw-section-header gw-graph-toolbar" data-testid="graph-section-header">
-          <button
-            id="graph-collapse-btn"
-            type="button"
-            class="gw-section-toggle gw-clip-focus"
-            data-testid="graph-collapse-btn"
-            aria-expanded="true"
-            aria-controls="section-graph-body"
-          >
-            <span id="graph-collapse-chevron" class="gw-chevron" aria-hidden="true"></span>
-            <span id="graph-section-title" class="gw-section-title"></span>
-          </button>
+        <div id="graph-section-header" class="gw-graph-toolbar" data-testid="graph-section-header">
           <div id="graph-toolbar-actions" class="gw-toolbar-actions" data-testid="graph-toolbar-actions"></div>
         </div>
         <div id="graph-search-bar" class="gw-search-bar hidden" data-testid="graph-search-bar"></div>
         <div
           id="section-graph-body"
-          class="gw-section-body gw-graph-body"
+          class="gw-graph-body"
           data-testid="section-graph-body"
           tabindex="0"
+        ></div>
+      </section>
+
+      <!-- 分支标签面板 -->
+      <section
+        id="tab-panel-branches"
+        class="gw-tab-panel gw-panel-branches hidden"
+        role="tabpanel"
+        aria-labelledby="tab-branches"
+        data-testid="tab-panel-branches"
+      >
+        <div
+          id="section-branches-body"
+          class="gw-branches-body"
+          data-testid="section-branches-body"
         ></div>
       </section>
     </div>
   </main>
 
   <!-- 浮层置于 container-type 容器外，保证 position: fixed 严格相对于 iframe 视口定位 -->
+  <div id="header-menu" class="gw-popover-menu hidden" data-testid="header-menu" role="menu"></div>
+
   <div id="graph-more-menu" class="gw-dropdown-menu hidden" data-testid="graph-more-menu" role="menu"></div>
 
   <aside
