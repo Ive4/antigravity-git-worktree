@@ -550,6 +550,12 @@ const bootstrapPanel = () => {
     peekRepoId: null,
     repoHealthById: new Map(),
     overviewRequestSeq: 0,
+    changesDirty: false,
+    graphDirty: false,
+    branchesDirty: false,
+    hasRenderedGraphOnce: false,
+    lastMetadataSignature: null,
+    lastWindowResumeAt: 0,
     worktreesCollapsed: Boolean(localPrefs?.worktreesCollapsed),
     graphBranchesOpen: Boolean(localPrefs?.graphBranchesOpen),
     defaultUpdateStrategy: VALID_STRATEGIES.has(localPrefs?.defaultUpdateStrategy)
@@ -1534,6 +1540,7 @@ const bootstrapPanel = () => {
   // --- 多仓库态势汇总与忽略规则浮层协调 ---
   let ignorePopover = null;
   let overviewAbortController = null;
+  let overviewDebounceTimer = null;
 
   const closeIgnorePopover = () => {
     ignorePopover?.close();
@@ -1542,6 +1549,11 @@ const bootstrapPanel = () => {
   const renderChangesPanel = () => {
     const snapshot = state.snapshot;
     if (!snapshot?.activeRepo) return;
+    if (state.activeTab !== 'changes') {
+      state.changesDirty = true;
+      return;
+    }
+    state.changesDirty = false;
     changesView.render({
       activeRepo: snapshot.activeRepo,
       changes: snapshot.changes,
@@ -1553,6 +1565,10 @@ const bootstrapPanel = () => {
   };
 
   const refreshReposOverview = async () => {
+    if (overviewDebounceTimer !== null) {
+      window.clearTimeout(overviewDebounceTimer);
+      overviewDebounceTimer = null;
+    }
     const repositories = Array.isArray(state.snapshot?.repositories) ? state.snapshot.repositories : [];
     if (repositories.length <= 1) {
       if (state.repoHealthById.size > 0 || state.peekRepoId !== null) {
@@ -1598,6 +1614,16 @@ const bootstrapPanel = () => {
         overviewAbortController = null;
       }
     }
+  };
+
+  const scheduleReposOverviewRefresh = (delayMs = 150) => {
+    if (overviewDebounceTimer !== null) {
+      window.clearTimeout(overviewDebounceTimer);
+    }
+    overviewDebounceTimer = window.setTimeout(() => {
+      overviewDebounceTimer = null;
+      void refreshReposOverview();
+    }, delayMs);
   };
 
   const handleToggleOnlyDirty = (nextValue) => {
@@ -1649,7 +1675,7 @@ const bootstrapPanel = () => {
     branchPicker.close();
     closeIgnorePopover();
     graphView.closeOverlays();
-    void loadSnapshot({ forceRefresh: false, toastAnchor: headerBarEl });
+    void loadSnapshot({ forceRefresh: false, allowCached: true, toastAnchor: headerBarEl });
   };
 
   const switchWorktree = (wtPath) => {
@@ -1679,7 +1705,7 @@ const bootstrapPanel = () => {
     branchPicker.close();
     closeIgnorePopover();
     graphView.closeOverlays();
-    void loadSnapshot({ forceRefresh: false, toastAnchor: headerBarEl });
+    void loadSnapshot({ forceRefresh: false, allowCached: true, toastAnchor: headerBarEl });
   };
 
   // --- 分支信息按需加载 ---
@@ -1767,8 +1793,21 @@ const bootstrapPanel = () => {
       scheduleSavePreferences({ activeTab: normalizedTab }, 80);
     }
     renderTabs();
-    if (normalizedTab === 'graph' && state.graphBranchesOpen) {
-      void ensureBranchesLoaded();
+    if (normalizedTab === 'changes' && state.changesDirty && state.snapshot?.activeRepo) {
+      renderChangesPanel();
+    } else if (normalizedTab === 'graph') {
+      if (state.graphDirty && state.snapshot?.activeRepo) {
+        state.graphDirty = false;
+        renderGraph();
+      }
+      graphView.syncViewport?.();
+      if (state.graphBranchesOpen) {
+        if (state.branchesDirty && state.snapshot?.activeRepo) {
+          state.branchesDirty = false;
+          renderBranches();
+        }
+        void ensureBranchesLoaded();
+      }
     }
     if (focusTabButton) {
       const btnMap = {
@@ -2535,6 +2574,19 @@ const bootstrapPanel = () => {
         const nextLocale = state.effectiveLocale === 'zh-CN' ? 'en' : 'zh-CN';
         applyPreferenceChanges({ locale: nextLocale });
       },
+      onOptimizeGit: async (repo) => {
+        if (!repo?.worktreePath || state.pendingOp) return;
+        await runMutation(
+          'optimize-git',
+          () => apiClient.optimizeGitRepo({ worktreePath: repo.worktreePath }),
+          graphHeaderEl,
+          {
+            onSuccess: () => {
+              showToast(getT()('optimizeGit.successToast'), 'success', { anchor: graphHeaderEl });
+            },
+          },
+        );
+      },
       onLoadCommitDetail: (params) => apiClient.fetchCommitDetail(params),
       onLoadCommitStats: async (worktreePath, sha, repoId) =>
         apiClient.fetchCommitStats({ worktreePath, repoId, sha }),
@@ -2612,9 +2664,32 @@ const bootstrapPanel = () => {
     });
   };
 
+  const buildActiveRepoMetadataSignature = (snapshot) => {
+    const repo = snapshot?.activeRepo;
+    if (!repo) return null;
+    return [
+      repo.id ?? '',
+      repo.worktreePath ?? '',
+      repo.headOid ?? '',
+      repo.branch ?? '',
+      repo.upstream ?? '',
+      repo.ahead ?? 0,
+      repo.behind ?? 0,
+      repo.isDetached ? 1 : 0,
+      repo.isUnborn ? 1 : 0,
+      repo.isBare ? 1 : 0,
+      repo.inProgressOp?.type ?? '',
+      snapshot?.graph?.scope ?? '',
+      state.effectiveLocale ?? '',
+    ].join('|');
+  };
+
   const renderGraph = () => {
     const snapshot = state.snapshot;
     const activeRepo = snapshot?.activeRepo ?? null;
+    if (activeRepo) {
+      state.hasRenderedGraphOnce = true;
+    }
     const branchesCount = state.branchesData
       ? (state.branchesData.local?.length ?? 0) + (state.branchesData.remote?.length ?? 0)
       : (activeRepo?.branchCounts?.local ?? 0) + (activeRepo?.branchCounts?.remote ?? 0);
@@ -2626,6 +2701,7 @@ const bootstrapPanel = () => {
       branchesOpen: state.graphBranchesOpen,
       branchesCount,
       branchesData: state.branchesData,
+      performance: snapshot?.performance ?? null,
       pendingOp: state.pendingOp,
       loadingMore: state.loadingMore,
       locale: state.effectiveLocale,
@@ -2708,6 +2784,7 @@ const bootstrapPanel = () => {
     loadingStateEl?.classList.add('hidden');
 
     if (repositories.length === 0 || !snapshot?.activeRepo) {
+      state.lastMetadataSignature = null;
       conflictBannerEl.classList.add('hidden');
       reposSectionEl.classList.add('hidden');
       worktreesSectionEl.classList.add('hidden');
@@ -2726,17 +2803,53 @@ const bootstrapPanel = () => {
     renderWorktrees();
     renderTabs();
 
-    changesView.render({
-      activeRepo: snapshot.activeRepo,
-      changes: snapshot.changes,
-      repositories,
-      repoHealthById: state.repoHealthById,
-      pendingOp: state.pendingOp,
-      t,
-    });
+    const nextMetadataSignature = buildActiveRepoMetadataSignature(snapshot);
+    const metadataChanged = nextMetadataSignature !== state.lastMetadataSignature;
+    state.lastMetadataSignature = nextMetadataSignature;
 
-    renderGraph();
-    renderBranches();
+    if (state.activeTab === 'changes') {
+      state.changesDirty = false;
+      changesView.render({
+        activeRepo: snapshot.activeRepo,
+        changes: snapshot.changes,
+        repositories,
+        repoHealthById: state.repoHealthById,
+        pendingOp: state.pendingOp,
+        t,
+      });
+      if (metadataChanged && state.hasRenderedGraphOnce) {
+        state.graphDirty = false;
+        renderGraph();
+      } else {
+        state.graphDirty = true;
+      }
+      if (state.graphBranchesOpen) {
+        state.branchesDirty = true;
+      }
+    } else {
+      state.graphDirty = false;
+      renderGraph();
+      if (state.graphBranchesOpen) {
+        state.branchesDirty = false;
+        renderBranches();
+      } else {
+        graphBranchesDrawerEl.classList.add('hidden');
+        state.branchesDirty = true;
+      }
+      if (metadataChanged) {
+        state.changesDirty = false;
+        changesView.render({
+          activeRepo: snapshot.activeRepo,
+          changes: snapshot.changes,
+          repositories,
+          repoHealthById: state.repoHealthById,
+          pendingOp: state.pendingOp,
+          t,
+        });
+      } else {
+        state.changesDirty = true;
+      }
+    }
   };
 
   // --- 快照加载与挂起式长轮询 ---
@@ -2865,7 +2978,7 @@ const bootstrapPanel = () => {
     return true;
   };
 
-  const loadSnapshot = async ({ forceRefresh = false, toastAnchor = null, autoFetch = false } = {}) => {
+  const loadSnapshot = async ({ forceRefresh = false, allowCached = false, toastAnchor = null, autoFetch = false } = {}) => {
     snapshotRequestSeq += 1;
     const reqSeq = snapshotRequestSeq;
     abortEventsWait();
@@ -2884,7 +2997,7 @@ const bootstrapPanel = () => {
       graphLimit: switchPending ? INITIAL_GRAPH_LIMIT : state.graphLimit,
       forceRefresh,
     };
-    if (!state.hasLoadedInitial && !forceRefresh) {
+    if (!forceRefresh && (allowCached || !state.hasLoadedInitial)) {
       payload.allowCached = true;
     }
     if (state.selectedRepoId) {
@@ -3099,8 +3212,9 @@ const bootstrapPanel = () => {
       abortEventsWait();
       periodicAutoFetchController.stop();
     } else if (state.hasLoadedInitial) {
+      state.lastWindowResumeAt = Date.now();
       periodicAutoFetchController.reschedule();
-      void loadSnapshot({ forceRefresh: false, autoFetch: true });
+      void loadSnapshot({ forceRefresh: false, allowCached: true, autoFetch: true });
     }
   });
 
@@ -3116,10 +3230,14 @@ const bootstrapPanel = () => {
     ) {
       restartEventsWaitLoop();
     }
+    if (Date.now() - state.lastWindowResumeAt < 400) {
+      return;
+    }
+    state.lastWindowResumeAt = Date.now();
     if (!snapshotAbortController && state.snapshot?.activeRepo && !isSwitchPending()) {
       void autoFetchController.trigger(state.snapshot.activeRepo);
       if (Array.isArray(state.snapshot?.repositories) && state.snapshot.repositories.length > 1) {
-        void refreshReposOverview();
+        scheduleReposOverviewRefresh(150);
       }
     }
   });

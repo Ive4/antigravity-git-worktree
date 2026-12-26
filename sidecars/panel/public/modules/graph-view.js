@@ -25,6 +25,105 @@ import { resolveRemoteCheckoutAction } from './branches-view.js';
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const GRAPH_HARD_SOFT_LIMIT = 2000;
 
+export const COMMIT_ROW_HEIGHT_PX = SWIMLANE_HEIGHT;
+export const GRAPH_VIRTUAL_THRESHOLD = 50;
+export const GRAPH_OVERSCAN_ROWS = 12;
+
+/**
+ * 纯函数：按每个提交的折叠/展开状态计算虚拟滚动纵向布局（总高度与各节点偏移）。
+ *
+ * @param {Array<{ commit: { sha: string } }>} viewModels 提交视图模型数组
+ * @param {Set<string>} expandedCommits 已展开提交 SHA 集合
+ * @param {(viewModel: any) => number} [getExpandedRowCount] 返回展开后的文件/占位行数（至少 1）
+ * @returns {{ items: Array<{ index: number, top: number, height: number, rows: number, viewModel: any }>, totalHeight: number, totalVisualRows: number }} 虚拟布局描述
+ */
+export const computeGraphVirtualLayout = (
+  viewModels,
+  expandedCommits,
+  getExpandedRowCount = () => 1,
+) => {
+  const list = Array.isArray(viewModels) ? viewModels : [];
+  const items = [];
+  let top = 0;
+  let totalVisualRows = 0;
+
+  for (let index = 0; index < list.length; index += 1) {
+    const viewModel = list[index];
+    const sha = viewModel?.commit?.sha;
+    const isExpanded = Boolean(sha && expandedCommits?.has(sha));
+    const expandedRows = isExpanded ? Math.max(1, Math.trunc(Number(getExpandedRowCount(viewModel)) || 1)) : 0;
+    const rows = 1 + expandedRows;
+    const height = rows * COMMIT_ROW_HEIGHT_PX;
+    items.push({ index, top, height, rows, viewModel });
+    top += height;
+    totalVisualRows += rows;
+  }
+
+  return {
+    items,
+    totalHeight: top,
+    totalVisualRows,
+  };
+};
+
+/**
+ * 纯函数：通过二分查找计算当前视口可见（含过扫描缓冲区）的提交索引半开区间 `[start, end)`。
+ *
+ * @param {Array<{ top: number, height: number }>} items 虚拟布局项数组（按 `top` 单调递增）
+ * @param {number} scrollTop 容器当前滚动偏移
+ * @param {number} viewportHeight 容器可见高度
+ * @param {number} [overscanRows=GRAPH_OVERSCAN_ROWS] 上下预渲染行缓冲数
+ * @returns {{ start: number, end: number }} 半开渲染区间
+ */
+export const computeVirtualSlice = (
+  items,
+  scrollTop,
+  viewportHeight,
+  overscanRows = GRAPH_OVERSCAN_ROWS,
+) => {
+  const total = Array.isArray(items) ? items.length : 0;
+  if (total === 0) {
+    return { start: 0, end: 0 };
+  }
+  const safeTop = Math.max(0, Number(scrollTop) || 0);
+  const safeHeight = Math.max(COMMIT_ROW_HEIGHT_PX, Number(viewportHeight) || 600);
+  const safeBottom = safeTop + safeHeight;
+  const overscan = Math.max(0, Math.trunc(Number(overscanRows) || 0));
+
+  // 二分查找第一个底边 >= safeTop 的提交项
+  let lo = 0;
+  let hi = total - 1;
+  let firstVisible = total - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const item = items[mid];
+    if (item.top + item.height >= safeTop) {
+      firstVisible = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+
+  // 二分查找最后一个顶边 <= safeBottom 的提交项
+  lo = firstVisible;
+  hi = total - 1;
+  let lastVisible = firstVisible;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (items[mid].top <= safeBottom) {
+      lastVisible = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  const start = Math.max(0, firstVisible - overscan);
+  const end = Math.min(total, Math.max(start, lastVisible + 1 + overscan));
+  return { start, end };
+};
+
 /**
  * 纯函数：将 `groupHistoryItemBadges` 输出的单个徽标映射回 `commit.refs` 对应的引用列表。
  * 保持 `groupHistoryItemBadges` 渲染规则不变，同时为点击徽标菜单提供准确的分支与远端元信息。
@@ -267,6 +366,14 @@ export const createGraphView = (elements, deps) => {
   let refMenuOpen = false;
   let latestRenderState = null;
   let latestViewModelBySha = new Map();
+  let expandedVersion = 0;
+  let detailVersion = 0;
+  let cachedVmRef = null;
+  let cachedVmKey = null;
+  let cachedViewModels = [];
+  let lastListSignature = null;
+  let virtualState = null;
+  let virtualSyncFrame = null;
   // 当前打开详情卡的提交；详情卡只由行尾「查看提交详情」按钮打开
   let popoverSha = null;
   // 卡片当前 DOM 由哪组输入渲染而来，关闭时清空
@@ -787,8 +894,11 @@ export const createGraphView = (elements, deps) => {
 
     store.loadingDetails.add(key);
     store.detailErrors.delete(key);
-    if (expandedCommits.has(rowId) && latestRenderState) {
-      renderCommitList(latestRenderState);
+    if (expandedCommits.has(rowId)) {
+      detailVersion += 1;
+      if (latestRenderState) {
+        renderCommitList(latestRenderState);
+      }
     }
 
     try {
@@ -805,8 +915,11 @@ export const createGraphView = (elements, deps) => {
       store.detailErrors.set(key, err?.message || 'Error');
     }
     store.loadingDetails.delete(key);
-    if (expandedCommits.has(rowId) && latestRenderState) {
-      renderCommitList(latestRenderState);
+    if (expandedCommits.has(rowId)) {
+      detailVersion += 1;
+      if (latestRenderState) {
+        renderCommitList(latestRenderState);
+      }
     }
     if (popoverSha === rowId) {
       renderPopover(rowId);
@@ -849,10 +962,12 @@ export const createGraphView = (elements, deps) => {
   const toggleCommitExpand = async (sha) => {
     if (expandedCommits.has(sha)) {
       expandedCommits.delete(sha);
+      expandedVersion += 1;
       if (latestRenderState) renderCommitList(latestRenderState);
       return;
     }
     expandedCommits.add(sha);
+    expandedVersion += 1;
     if (latestRenderState) renderCommitList(latestRenderState);
     await ensureCommitDetail(sha);
   };
@@ -867,10 +982,17 @@ export const createGraphView = (elements, deps) => {
   };
 
   const renderMoreMenu = (anchorBtn, t) => {
+    const activeRepo = latestRenderState?.activeRepo ?? null;
+    const performance = latestRenderState?.performance ?? null;
+    const fsmonitorEnabled = Boolean(performance?.fsmonitorEnabled);
+    const engineMode = performance?.engine === 'rust' ? 'rust' : 'cli';
+    const isBusy = Boolean(latestRenderState?.pendingOp);
+
     const items = [
       {
         id: 'toggle-search',
         label: t('graph.menu.toggleSearch'),
+        disabled: false,
         action: () => {
           searchVisible = !searchVisible;
           searchBarEl.classList.toggle('hidden', !searchVisible);
@@ -884,19 +1006,33 @@ export const createGraphView = (elements, deps) => {
       {
         id: 'collapse-all',
         label: t('graph.menu.collapseAll'),
+        disabled: false,
         action: () => {
           expandedCommits.clear();
+          expandedVersion += 1;
           if (latestRenderState) renderCommitList(latestRenderState);
         },
       },
       {
         id: 'switch-language',
         label: t('graph.menu.switchLanguage'),
+        disabled: false,
         action: () => {
           deps.onSwitchLanguage();
         },
       },
     ];
+
+    if (activeRepo && !activeRepo.isBare && typeof deps.onOptimizeGit === 'function') {
+      items.push({
+        id: 'optimize-git',
+        label: fsmonitorEnabled ? t('graph.menu.optimizeGitDone') : t('graph.menu.optimizeGit'),
+        disabled: fsmonitorEnabled || isBusy,
+        action: () => {
+          void deps.onOptimizeGit(activeRepo);
+        },
+      });
+    }
 
     const fragment = doc.createDocumentFragment();
     for (const item of items) {
@@ -905,20 +1041,29 @@ export const createGraphView = (elements, deps) => {
       btn.className = 'gw-menu-item';
       btn.setAttribute('role', 'menuitem');
       btn.dataset.testid = `graph-menu-${item.id}`;
+      btn.disabled = Boolean(item.disabled);
       btn.textContent = item.label;
       btn.addEventListener('click', () => {
+        if (item.disabled) return;
         closeMoreMenu();
         item.action();
       });
       fragment.append(btn);
     }
 
+    const engineMeta = doc.createElement('div');
+    engineMeta.className = engineMode === 'rust' ? 'gw-menu-meta is-rust' : 'gw-menu-meta';
+    engineMeta.dataset.testid = 'graph-menu-engine-status';
+    engineMeta.dataset.engine = engineMode;
+    engineMeta.textContent = engineMode === 'rust' ? t('graph.menu.engineRust') : t('graph.menu.engineCli');
+    fragment.append(engineMeta);
+
     moreMenuEl.replaceChildren(fragment);
     moreMenuEl.classList.remove('hidden');
 
     const anchorRect = anchorBtn.getBoundingClientRect();
-    const menuWidth = moreMenuEl.offsetWidth || 196;
-    const menuHeight = moreMenuEl.offsetHeight || 110;
+    const menuWidth = moreMenuEl.offsetWidth || 212;
+    const menuHeight = moreMenuEl.offsetHeight || 160;
     const left = Math.max(8, Math.min(anchorRect.right - menuWidth, win.innerWidth - menuWidth - 8));
     const top = Math.max(8, Math.min(anchorRect.bottom + 4, win.innerHeight - menuHeight - 8));
 
@@ -940,6 +1085,90 @@ export const createGraphView = (elements, deps) => {
     searchInputEl.focus();
   });
 
+  const applyVirtualSpacers = (vs) => {
+    const startTop = vs.start < vs.items.length ? vs.items[vs.start].top : vs.totalHeight;
+    const endBottom = vs.end > 0 && vs.end <= vs.items.length
+      ? vs.items[vs.end - 1].top + vs.items[vs.end - 1].height
+      : 0;
+    vs.topSpacerEl.style.height = `${startTop}px`;
+    vs.bottomSpacerEl.style.height = `${Math.max(0, vs.totalHeight - endBottom)}px`;
+  };
+
+  const renderItemNodes = (vs, index) => {
+    const item = vs.items[index];
+    const rowEl = renderCommitRow(item.viewModel, vs.activeRepo, vs.t, {
+      pendingOp: vs.pendingOp,
+      changes: vs.changes,
+    });
+    const filesEl = expandedCommits.has(item.viewModel.commit.sha)
+      ? renderCommitFiles(item.viewModel, vs.t)
+      : null;
+    return { rowEl, filesEl };
+  };
+
+  const syncVirtualWindow = ({ force = false } = {}) => {
+    const vs = virtualState;
+    if (!vs || !vs.isVirtualized) return;
+    const scrollTop = Math.max(0, bodyEl.scrollTop || 0);
+    const viewportHeight = bodyEl.clientHeight || 600;
+    const { start, end } = computeVirtualSlice(vs.items, scrollTop, viewportHeight, GRAPH_OVERSCAN_ROWS);
+    if (!force && start === vs.start && end === vs.end) return;
+
+    const keptStart = Math.max(start, vs.start);
+    const keptEnd = Math.min(end, vs.end);
+
+    for (const [index, bundle] of vs.renderedNodes) {
+      if (index < keptStart || index >= keptEnd) {
+        if (
+          bundle.rowEl.contains(doc.activeElement)
+          || bundle.filesEl?.contains(doc.activeElement)
+        ) {
+          vs.listEl.focus({ preventScroll: true });
+        }
+        bundle.rowEl.remove();
+        bundle.filesEl?.remove();
+        vs.renderedNodes.delete(index);
+      }
+    }
+
+    const createSliceElements = (from, to) => {
+      const elements = [];
+      for (let i = from; i < to; i += 1) {
+        const bundle = renderItemNodes(vs, i);
+        vs.renderedNodes.set(i, bundle);
+        elements.push(bundle.rowEl);
+        if (bundle.filesEl) elements.push(bundle.filesEl);
+      }
+      return elements;
+    };
+
+    if (keptStart >= keptEnd) {
+      vs.topSpacerEl.after(...createSliceElements(start, end));
+    } else {
+      const headBundle = vs.renderedNodes.get(keptStart);
+      if (headBundle && start < keptStart) {
+        headBundle.rowEl.before(...createSliceElements(start, keptStart));
+      }
+      const tailBundle = vs.renderedNodes.get(keptEnd - 1);
+      if (tailBundle && keptEnd < end) {
+        const anchor = tailBundle.filesEl ?? tailBundle.rowEl;
+        anchor.after(...createSliceElements(keptEnd, end));
+      }
+    }
+
+    vs.start = start;
+    vs.end = end;
+    applyVirtualSpacers(vs);
+  };
+
+  const scheduleVirtualSync = () => {
+    if (virtualSyncFrame !== null) return;
+    virtualSyncFrame = win.requestAnimationFrame(() => {
+      virtualSyncFrame = null;
+      syncVirtualWindow();
+    });
+  };
+
   // 键盘上下浏览提交行，显式跳过表单控件与内层按钮
   bodyEl.addEventListener('keydown', (event) => {
     if (event.target instanceof Element && event.target.closest('input, select, textarea, button, [contenteditable]')) {
@@ -959,10 +1188,23 @@ export const createGraphView = (elements, deps) => {
       rows[Math.max(0, currentIndex - 1)]?.focus();
     } else if (event.key === 'Home') {
       event.preventDefault();
-      rows[0]?.focus();
+      if (virtualState?.isVirtualized) {
+        bodyEl.scrollTop = 0;
+        syncVirtualWindow({ force: true });
+        bodyEl.querySelector('.gw-commit-row')?.focus();
+      } else {
+        rows[0]?.focus();
+      }
     } else if (event.key === 'End') {
       event.preventDefault();
-      rows[rows.length - 1]?.focus();
+      if (virtualState?.isVirtualized) {
+        bodyEl.scrollTop = bodyEl.scrollHeight;
+        syncVirtualWindow({ force: true });
+        const nextRows = [...bodyEl.querySelectorAll('.gw-commit-row')];
+        nextRows.at(-1)?.focus();
+      } else {
+        rows[rows.length - 1]?.focus();
+      }
     } else if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
       const sha = currentRow.dataset.commitSha;
@@ -975,7 +1217,14 @@ export const createGraphView = (elements, deps) => {
   bodyEl.addEventListener('scroll', () => {
     closeRefMenu();
     repositionPopover();
+    scheduleVirtualSync();
   }, { passive: true });
+
+  if (typeof win.ResizeObserver === 'function') {
+    new win.ResizeObserver(() => {
+      scheduleVirtualSync();
+    }).observe(bodyEl);
+  }
 
   // 「加载更多」行进入可视区下方一屏以内时预先加载下一页，对应 VS Code 的 scm.graph.pageOnScroll
   const loadMoreObserver = new win.IntersectionObserver((entries) => {
@@ -1107,6 +1356,13 @@ export const createGraphView = (elements, deps) => {
         disabled: !activeRepo?.headOid || isUnborn,
         onClick: () => {
           if (searchQuery) clearSearch();
+          if (virtualState?.isVirtualized) {
+            const targetItem = virtualState.items.find((item) => item.viewModel?.commit?.sha === activeRepo.headOid);
+            if (targetItem) {
+              bodyEl.scrollTop = Math.max(0, targetItem.top - COMMIT_ROW_HEIGHT_PX);
+              syncVirtualWindow({ force: true });
+            }
+          }
           const headRow = findCommitRowEl(activeRepo.headOid);
           if (!headRow) {
             // 与提取、刷新等顶栏操作共用标题栏锚点，提示叠进同一栈而不是同位置重叠
@@ -1458,14 +1714,66 @@ export const createGraphView = (elements, deps) => {
     return rowEl;
   };
 
+  const getExpandedRowCount = (viewModel) => {
+    const key = detailKeyOf(viewModel);
+    const detail = detailStore.details.get(key);
+    if (detail?.files && detail.files.length > 0) {
+      return detail.files.length;
+    }
+    return 1;
+  };
+
+  const buildCommitListSignature = (state, normalizedQuery) => {
+    const { activeRepo, graph, graphScope, loadingMore, pendingOp, locale, changes } = state;
+    if (!activeRepo) return `empty:${locale}`;
+    if (activeRepo.isUnborn) return `unborn:${activeRepo.id}:${activeRepo.worktreePath ?? ''}:${locale}`;
+    return JSON.stringify([
+      activeRepo.id ?? '',
+      activeRepo.worktreePath ?? '',
+      activeRepo.headOid ?? '',
+      activeRepo.branch ?? '',
+      activeRepo.upstream ?? '',
+      Boolean(activeRepo.isDetached),
+      Boolean(activeRepo.isBare),
+      Number(changes?.conflicted?.length ?? 0),
+      graphScope ?? 'auto',
+      graph?.mergeBase ?? null,
+      Boolean(graph?.hasMore),
+      Boolean(graph?.reachedSoftLimit),
+      graph?.commits?.length ?? 0,
+      graph?.commits?.[0]?.sha ?? '',
+      graph?.commits?.at?.(-1)?.sha ?? '',
+      normalizedQuery,
+      expandedVersion,
+      detailVersion,
+      Boolean(loadingMore),
+      pendingOp ?? '',
+      locale ?? '',
+      Boolean(state.branchesOpen),
+      Number(state.branchesCount ?? 0),
+    ]);
+  };
+
   const renderCommitList = (state) => {
     const { activeRepo, graph, graphScope, loadingMore, t } = state;
+    const normalizedQuery = searchQuery.trim().toLowerCase();
+    const signature = buildCommitListSignature(state, normalizedQuery);
+    const commitsRef = Array.isArray(graph?.commits) ? graph.commits : null;
+    if (signature === lastListSignature && commitsRef === cachedVmRef) {
+      return;
+    }
+    lastListSignature = signature;
+
     const savedFocus = deps.captureFocus(bodyEl);
     loadMoreObserver.disconnect();
 
     if (!activeRepo) {
       closePopover();
       latestViewModelBySha = new Map();
+      virtualState = null;
+      cachedVmRef = null;
+      cachedVmKey = null;
+      cachedViewModels = [];
       bodyEl.replaceChildren();
       return;
     }
@@ -1473,6 +1781,10 @@ export const createGraphView = (elements, deps) => {
     if (activeRepo.isUnborn) {
       closePopover();
       latestViewModelBySha = new Map();
+      virtualState = null;
+      cachedVmRef = null;
+      cachedVmKey = null;
+      cachedViewModels = [];
       const unbornEl = doc.createElement('div');
       unbornEl.className = 'gw-quiet-empty';
       unbornEl.dataset.testid = 'graph-unborn-empty';
@@ -1481,15 +1793,72 @@ export const createGraphView = (elements, deps) => {
       return;
     }
 
-    const allCommits = Array.isArray(graph?.commits) ? graph.commits : [];
-    const normalizedQuery = searchQuery.trim().toLowerCase();
-    const matchedCommits = normalizedQuery
-      ? allCommits.filter((commit) => matchesSearchQuery(commit, normalizedQuery))
-      : allCommits;
+    const allCommits = commitsRef ?? [];
+    const currentRefId = activeRepo.branch && !activeRepo.isDetached ? `refs/heads/${activeRepo.branch}` : null;
+    const remoteRefId = activeRepo.upstream ? `refs/remotes/${activeRepo.upstream}` : null;
+    const effectiveMergeBase = normalizedQuery ? null : (graph?.mergeBase ?? null);
+    const vmKey = JSON.stringify([
+      activeRepo.headOid ?? '',
+      currentRefId ?? '',
+      remoteRefId ?? '',
+      graphScope ?? 'auto',
+      effectiveMergeBase ?? '',
+      normalizedQuery,
+      allCommits.length,
+      allCommits[0]?.sha ?? '',
+      allCommits.at?.(-1)?.sha ?? '',
+    ]);
 
-    if (matchedCommits.length === 0) {
+    let viewModels;
+    if (cachedVmRef === commitsRef && cachedVmKey === vmKey) {
+      viewModels = cachedViewModels;
+    } else {
+      const matchedCommits = normalizedQuery
+        ? allCommits.filter((commit) => matchesSearchQuery(commit, normalizedQuery))
+        : allCommits;
+
+      if (matchedCommits.length === 0) {
+        closePopover();
+        latestViewModelBySha = new Map();
+        virtualState = null;
+        cachedVmRef = commitsRef;
+        cachedVmKey = vmKey;
+        cachedViewModels = [];
+        const emptyEl = doc.createElement('div');
+        emptyEl.className = 'gw-quiet-empty';
+        emptyEl.dataset.testid = normalizedQuery ? 'graph-search-empty' : 'graph-empty';
+        emptyEl.textContent = normalizedQuery ? t('graph.search.noMatches') : t('graph.empty');
+        bodyEl.replaceChildren(emptyEl);
+        return;
+      }
+
+      // 搜索结果只连接结果集内部的父子关系，否则每个被滤掉的父提交都会留下一条贯穿到底的泳道
+      let visibleCommits = matchedCommits;
+      if (normalizedQuery) {
+        const visibleShas = new Set(matchedCommits.map((commit) => commit.sha));
+        visibleCommits = matchedCommits.map((commit) => ({
+          ...commit,
+          parents: commit.parents.filter((parentSha) => visibleShas.has(parentSha)),
+        }));
+      }
+
+      viewModels = toHistoryItemViewModels(visibleCommits, {
+        headSha: activeRepo.headOid ?? null,
+        currentRefId,
+        remoteRefId,
+        colorMap: buildRefColorMap({ currentRefId, remoteRefId, scope: graphScope, commits: visibleCommits }),
+        // 搜索结果的父子关系已被截断，合并基与 HEAD 之间的连线不成立，此时不显示虚拟行
+        mergeBase: effectiveMergeBase,
+      });
+      cachedVmRef = commitsRef;
+      cachedVmKey = vmKey;
+      cachedViewModels = viewModels;
+      latestViewModelBySha = new Map(viewModels.map((viewModel) => [viewModel.commit.sha, viewModel]));
+    }
+
+    if (viewModels.length === 0) {
       closePopover();
-      latestViewModelBySha = new Map();
+      virtualState = null;
       const emptyEl = doc.createElement('div');
       emptyEl.className = 'gw-quiet-empty';
       emptyEl.dataset.testid = normalizedQuery ? 'graph-search-empty' : 'graph-empty';
@@ -1498,38 +1867,53 @@ export const createGraphView = (elements, deps) => {
       return;
     }
 
-    // 搜索结果只连接结果集内部的父子关系，否则每个被滤掉的父提交都会留下一条贯穿到底的泳道
-    let visibleCommits = matchedCommits;
-    if (normalizedQuery) {
-      const visibleShas = new Set(matchedCommits.map((commit) => commit.sha));
-      visibleCommits = matchedCommits.map((commit) => ({
-        ...commit,
-        parents: commit.parents.filter((parentSha) => visibleShas.has(parentSha)),
-      }));
-    }
-
-    const currentRefId = activeRepo.branch && !activeRepo.isDetached ? `refs/heads/${activeRepo.branch}` : null;
-    const remoteRefId = activeRepo.upstream ? `refs/remotes/${activeRepo.upstream}` : null;
-    const viewModels = toHistoryItemViewModels(visibleCommits, {
-      headSha: activeRepo.headOid ?? null,
-      currentRefId,
-      remoteRefId,
-      colorMap: buildRefColorMap({ currentRefId, remoteRefId, scope: graphScope, commits: visibleCommits }),
-      // 搜索结果的父子关系已被截断，合并基与 HEAD 之间的连线不成立，此时不显示虚拟行
-      mergeBase: normalizedQuery ? null : (graph?.mergeBase ?? null),
-    });
-    latestViewModelBySha = new Map(viewModels.map((viewModel) => [viewModel.commit.sha, viewModel]));
+    const layout = computeGraphVirtualLayout(viewModels, expandedCommits, getExpandedRowCount);
+    const isVirtualized = layout.totalVisualRows > GRAPH_VIRTUAL_THRESHOLD;
 
     const listEl = doc.createElement('div');
-    listEl.className = 'gw-commit-list';
+    listEl.className = 'gw-commit-list gw-clip-focus';
     listEl.dataset.testid = 'graph-commit-list';
+    listEl.dataset.totalCount = String(viewModels.length);
+    listEl.dataset.virtualized = String(isVirtualized);
     listEl.setAttribute('role', 'list');
+    listEl.tabIndex = -1;
 
-    for (const viewModel of viewModels) {
-      listEl.append(renderCommitRow(viewModel, activeRepo, t, { pendingOp: state.pendingOp, changes: state.changes }));
-      if (expandedCommits.has(viewModel.commit.sha)) {
-        listEl.append(renderCommitFiles(viewModel, t));
+    const topSpacerEl = doc.createElement('div');
+    topSpacerEl.className = 'gw-list-spacer';
+    topSpacerEl.setAttribute('aria-hidden', 'true');
+    const bottomSpacerEl = topSpacerEl.cloneNode();
+
+    const nextVirtualState = {
+      listEl,
+      topSpacerEl,
+      bottomSpacerEl,
+      items: layout.items,
+      totalHeight: layout.totalHeight,
+      isVirtualized,
+      renderedNodes: new Map(),
+      start: 0,
+      end: 0,
+      activeRepo,
+      pendingOp: state.pendingOp,
+      changes: state.changes,
+      t,
+    };
+    virtualState = nextVirtualState;
+
+    if (isVirtualized) {
+      listEl.append(topSpacerEl, bottomSpacerEl);
+      bottomSpacerEl.style.height = `${layout.totalHeight}px`;
+    } else {
+      const frag = doc.createDocumentFragment();
+      for (let i = 0; i < layout.items.length; i += 1) {
+        const bundle = renderItemNodes(nextVirtualState, i);
+        nextVirtualState.renderedNodes.set(i, bundle);
+        frag.append(bundle.rowEl);
+        if (bundle.filesEl) frag.append(bundle.filesEl);
       }
+      nextVirtualState.start = 0;
+      nextVirtualState.end = layout.items.length;
+      listEl.append(frag);
     }
 
     const footerEl = renderListFooter({
@@ -1542,6 +1926,9 @@ export const createGraphView = (elements, deps) => {
       t,
     });
     bodyEl.replaceChildren(...(footerEl ? [listEl, footerEl] : [listEl]));
+    if (isVirtualized) {
+      syncVirtualWindow({ force: true });
+    }
     deps.restoreFocus(bodyEl, savedFocus);
     if (footerEl?.dataset.autoLoadKey) loadMoreObserver.observe(footerEl);
 
@@ -1563,9 +1950,18 @@ export const createGraphView = (elements, deps) => {
     renderCommitList(state);
   };
 
+  const syncViewport = () => {
+    if (virtualState?.isVirtualized) {
+      syncVirtualWindow({ force: true });
+    }
+  };
+
   const clearDetailCache = () => {
     detailStore = createDetailStore();
     expandedCommits.clear();
+    expandedVersion += 1;
+    detailVersion += 1;
+    lastListSignature = null;
     closePopover();
   };
 
@@ -1575,6 +1971,10 @@ export const createGraphView = (elements, deps) => {
    */
   const handleWorktreeSwitch = () => {
     clearDetailCache();
+    cachedVmRef = null;
+    cachedVmKey = null;
+    cachedViewModels = [];
+    virtualState = null;
     bodyEl.scrollTop = 0;
     if (bodyEl.contains(doc.activeElement)) doc.activeElement.blur();
   };
@@ -1587,6 +1987,7 @@ export const createGraphView = (elements, deps) => {
 
   return {
     render,
+    syncViewport,
     clearDetailCache,
     handleWorktreeSwitch,
     closeOverlays,

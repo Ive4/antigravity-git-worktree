@@ -1,0 +1,110 @@
+name: Build Native Rust Read Engine
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    paths:
+      - 'native/git-read-engine/**'
+      - '.github/workflows/build-native-engine.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.asset }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            asset: ag-git-engine-darwin-arm64
+            run_tests: true
+          - os: macos-14
+            target: x86_64-apple-darwin
+            asset: ag-git-engine-darwin-x64
+            run_tests: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: ag-git-engine-win32-x64.exe
+            run_tests: true
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: ag-git-engine-linux-x64
+            run_tests: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Setup Node.js 22
+        if: matrix.run_tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run Rust unit tests
+        if: matrix.run_tests
+        run: cargo test --manifest-path native/git-read-engine/Cargo.toml
+
+      - name: Build release binary
+        run: cargo build --release --manifest-path native/git-read-engine/Cargo.toml --target ${{ matrix.target }}
+
+      - name: Stage binary into sidecars/panel/bin
+        shell: bash
+        run: |
+          mkdir -p sidecars/panel/bin
+          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
+            cp "native/git-read-engine/target/${{ matrix.target }}/release/ag-git-engine.exe" "sidecars/panel/bin/${{ matrix.asset }}"
+          else
+            cp "native/git-read-engine/target/${{ matrix.target }}/release/ag-git-engine" "sidecars/panel/bin/${{ matrix.asset }}"
+            chmod +x "sidecars/panel/bin/${{ matrix.asset }}"
+          fi
+
+      - name: Run Node unit, integration, and parity tests
+        if: matrix.run_tests
+        shell: bash
+        env:
+          AG_GIT_ENGINE_BIN: ${{ github.workspace }}/sidecars/panel/bin/${{ matrix.asset }}
+          AG_SKIP_NATIVE_BUILD: '1'
+        run: node --test tests/unit/*.test.mjs tests/integration/*.test.mjs
+
+      - name: Upload built binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: sidecars/panel/bin/${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release Assets
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum ag-git-engine-* > SHA256SUMS.txt
+
+      - name: Upload binaries to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/ag-git-engine-*
+            release-assets/SHA256SUMS.txt

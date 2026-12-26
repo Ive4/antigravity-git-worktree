@@ -1178,3 +1178,37 @@ export async function removeIgnorePattern(params) {
   });
 }
 
+/**
+ * 在仓库本地配置（`.git/config`）启用 Git 官方原生 `core.fsmonitor` 与 `core.untrackedCache`。
+ * 仅修改当前 Repository 的 `--local` 配置，不影响全局 `~/.gitconfig`。
+ *
+ * @param {{
+ *   worktreePath: string,
+ *   gitCommonDir?: string,
+ *   runGitWrite?: typeof runGitWrite,
+ *   timeoutMs?: number,
+ *   lockRetryDelaysMs?: number[],
+ * }} params 参数
+ * @returns {Promise<{ fsmonitorEnabled: boolean, untrackedCacheEnabled: boolean }>} 启用状态
+ */
+export async function enableRepoFsmonitor(params) {
+  const worktreePath = assertValidWorktreePath(params?.worktreePath);
+  const gitCommonDir = params?.gitCommonDir ?? worktreePath;
+  const runWriteFn = params?.runGitWrite ?? runGitWrite;
+  const writeOpts = extractWriteRunnerOptions(params ?? {});
+
+  return enqueueRepositoryWrite(gitCommonDir, async () => {
+    await runWriteFn(
+      buildGitArgs('config', { flags: ['--local', 'core.fsmonitor', 'true'] }),
+      { cwd: worktreePath, lockMode: 'none', ...writeOpts },
+    );
+    await runWriteFn(
+      buildGitArgs('config', { flags: ['--local', 'core.untrackedCache', 'true'] }),
+      { cwd: worktreePath, lockMode: 'none', ...writeOpts },
+    );
+    return {
+      fsmonitorEnabled: true,
+      untrackedCacheEnabled: true,
+    };
+  });
+}

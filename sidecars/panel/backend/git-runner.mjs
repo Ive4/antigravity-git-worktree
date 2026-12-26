@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -253,7 +254,20 @@ export class KeyedSerialQueue {
   }
 }
 
-const readPool = new ConcurrencyPool(READ_POOL_CONCURRENCY);
+/**
+ * 根据宿主逻辑 CPU 核数计算自适应只读并发上限（始终钳制在 [READ_POOL_CONCURRENCY, 12]）。
+ *
+ * @param {number} [cpuCount] 可选逻辑核数覆盖（供单测使用）
+ * @returns {number} 并发槽位上限
+ */
+export function resolveAdaptiveReadConcurrency(
+  cpuCount = (typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length),
+) {
+  const normalized = Number.isFinite(cpuCount) ? Math.floor(cpuCount) : READ_POOL_CONCURRENCY;
+  return Math.min(12, Math.max(READ_POOL_CONCURRENCY, normalized));
+}
+
+const readPool = new ConcurrencyPool(resolveAdaptiveReadConcurrency());
 const worktreeWriteQueue = new KeyedSerialQueue();
 const repositoryWriteQueue = new KeyedSerialQueue();
 

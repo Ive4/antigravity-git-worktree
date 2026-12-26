@@ -1476,3 +1476,107 @@ test('V2.2 E2E (mock): multi-repo overview badges, inline peek, composer context
   await page.close();
 });
 
+test('浏览器端到端（V3 性能）：懒渲染隐藏 Tab、虚拟滚动与 goToCurrent、⋯ 菜单引擎标识与 fsmonitor 加速', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-v3-browser-e2e-'));
+  const repoDir = path.join(tempRoot, 'perf-repo');
+  await initConfiguredRepo(repoDir, 'main');
+  for (let i = 1; i <= 80; i += 1) {
+    writeRepoFile(repoDir, 'history.txt', `commit ${i}\n`);
+    await execGit(['add', 'history.txt'], repoDir);
+    await execGit(['commit', '-m', `perf commit ${i}`], repoDir);
+  }
+
+  const server = await spawnPanelServer({
+    workspacePaths: [repoDir],
+    preferencesDir: path.join(tempRoot, 'prefs'),
+  });
+  const browser = await launchHeadlessBrowser({ width: 380, height: 680 });
+  t.after(async () => {
+    await browser.close();
+    await server.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  const page = await browser.newPage({ width: 380, height: 680 });
+  await page.navigate(server.url);
+  await page.waitFor(
+    '!document.getElementById("workbench")?.classList.contains("hidden")',
+    { description: 'perf repo workbench loaded' },
+  );
+
+  // 1) 在「更改」Tab 下隐藏的「图表」尚未建 DOM；后台新增文件只更新更改计数，不重建隐藏图表
+  const hiddenGraphBefore = await page.evaluate(
+    'document.querySelectorAll("[data-testid=commit-row]").length',
+  );
+  assert.equal(hiddenGraphBefore, 0, '停留在「更改」Tab 时隐藏的「图表」不应预渲染 commit 行');
+
+  fs.writeFileSync(path.join(repoDir, 'lazy-probe.txt'), 'hello\n', 'utf8');
+  await page.waitFor(
+    'Number(document.querySelector("[data-testid=tab-changes-count]")?.textContent || 0) === 1',
+    { description: 'background file edit updates changes tab' },
+  );
+  const hiddenGraphAfterEdit = await page.evaluate(
+    'document.querySelectorAll("[data-testid=commit-row]").length',
+  );
+  assert.equal(hiddenGraphAfterEdit, 0, '后台变更刷新不得构建隐藏的「图表」DOM');
+
+  // 2) 切换到「图表」Tab 立即渲染虚拟滚动列表（总 80 条，DOM 行数明显低于总数）
+  await page.clickSelector('[data-testid="tab-graph"]');
+  await page.waitFor(
+    'Number(document.querySelector("[data-testid=graph-commit-list]")?.dataset.totalCount || 0) === 80',
+    { description: 'graph rendered lazily on tab switch' },
+  );
+  const virtStats = await page.evaluate(`(() => {
+    const list = document.querySelector('[data-testid="graph-commit-list"]');
+    return {
+      virtualized: list?.dataset.virtualized,
+      totalCount: Number(list?.dataset.totalCount || 0),
+      domRows: document.querySelectorAll('[data-testid="commit-row"]').length,
+    };
+  })()`);
+  assert.equal(virtStats.virtualized, 'true');
+  assert.equal(virtStats.totalCount, 80);
+  assert.ok(virtStats.domRows > 0 && virtStats.domRows < 80, `DOM 行数应被虚拟化限制，实际 ${virtStats.domRows}`);
+
+  // 滚动到底部后点击 goToCurrent 应精准滚回并聚焦 HEAD（而非弹出未加载提示）
+  await page.evaluate(`(() => {
+    const body = document.querySelector('[data-testid="section-graph-body"]');
+    body.scrollTop = body.scrollHeight;
+  })()`);
+  await page.clickSelector('[data-testid="graph-go-to-current-btn"]');
+  await page.waitFor(
+    'document.querySelector("[data-testid=commit-row]")?.getBoundingClientRect().top >= 0 && document.querySelector("[data-testid=commit-row]")?.dataset.commitSha === document.activeElement?.dataset?.commitSha',
+    { description: 'goToCurrent scrolled back and focused HEAD row in virtualized list' },
+  );
+
+  // 3) ⋯ 菜单展示引擎标识与 fsmonitor 加速按钮；点击开启后变成已开启并禁用
+  await page.clickSelector('[data-testid="graph-more-btn"]');
+  await page.waitFor(
+    'Boolean(document.querySelector("[data-testid=graph-menu-engine-status]")) && Boolean(document.querySelector("[data-testid=graph-menu-optimize-git]"))',
+    { description: 'overflow menu shows engine status and optimize-git button' },
+  );
+  const engineAttr = await page.evaluate(
+    'document.querySelector("[data-testid=graph-menu-engine-status]")?.dataset.engine',
+  );
+  assert.ok(engineAttr === 'rust' || engineAttr === 'cli', `Unexpected engine attribute: ${engineAttr}`);
+  const optDisabledBefore = await page.evaluate(
+    'document.querySelector("[data-testid=graph-menu-optimize-git]")?.disabled',
+  );
+  assert.equal(optDisabledBefore, false);
+  await page.clickSelector('[data-testid="graph-menu-optimize-git"]');
+  await page.waitFor(
+    'Boolean(document.querySelector("[data-testid=toast-success]"))',
+    { description: 'optimize-git success toast displayed' },
+  );
+  await page.clickSelector('[data-testid="graph-more-btn"]');
+  await page.waitFor(
+    'document.querySelector("[data-testid=graph-menu-optimize-git]")?.disabled === true',
+    { description: 'optimize-git button disabled once fsmonitor enabled' },
+  );
+
+  const errors = page.getErrors();
+  assert.deepEqual(errors.consoleErrors, [], `V3 console errors: ${errors.consoleErrors.join('; ')}`);
+  assert.deepEqual(errors.pageErrors, [], `V3 page errors: ${errors.pageErrors.join('; ')}`);
+  assert.deepEqual(errors.failedRequests, [], `V3 failed requests: ${JSON.stringify(errors.failedRequests)}`);
+  await page.close();
+});

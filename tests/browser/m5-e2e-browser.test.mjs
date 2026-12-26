@@ -858,13 +858,16 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
   assert.deepEqual(singleRepoHeader, { repoName: 'single-repo', wtHidden: true }, '单仓时顶栏静态显示仓库名且单 Worktree 态势条隐藏');
 
   await singlePage.clickSelector('[data-testid="tab-graph"]');
-  await singlePage.waitFor(`${commitRowCount} === ${GRAPH_FIRST_PAGE}`, {
+  const totalGraphCount = 'Number(document.querySelector("[data-testid=graph-commit-list]")?.dataset.totalCount ?? 0)';
+  await singlePage.waitFor(`${totalGraphCount} === ${GRAPH_FIRST_PAGE}`, {
     description: 'single-repo graph initial page rendered',
   });
+  const initialDomRows = await singlePage.evaluate(commitRowCount);
+  assert.ok(initialDomRows > 0 && initialDomRows < 100, `虚拟滚动应限制首屏 DOM 提交行数，实际 ${initialDomRows}`);
 
   // 滚动分页：停在列表顶部时不加载；「加载更多」行进入可视区下方一屏以内即预先加载下一页，无需点击，直到全部加载完
   const rowsWhileAtTop = await singlePage.evaluate(
-    `new Promise((resolve) => setTimeout(() => resolve(${commitRowCount}), 500))`,
+    `new Promise((resolve) => setTimeout(() => resolve(${totalGraphCount}), 500))`,
   );
   assert.equal(rowsWhileAtTop, GRAPH_FIRST_PAGE, '「加载更多」行离可视区很远时不得自动加载');
   const preloadScroll = await singlePage.evaluate(`new Promise((resolve) => {
@@ -874,7 +877,7 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
     resolve({ footerBelowView: footerTop > body.getBoundingClientRect().bottom });
   })`);
   assert.equal(preloadScroll.footerBelowView, true, '「加载更多」行还没滚进可视区');
-  await singlePage.waitFor(`${commitRowCount} === ${GRAPH_FIRST_PAGE + GRAPH_PAGE_STEP}`, {
+  await singlePage.waitFor(`${totalGraphCount} === ${GRAPH_FIRST_PAGE + GRAPH_PAGE_STEP}`, {
     description: 'next page preloaded before reaching the end',
   });
   const scrollGraphBody = (where) => singlePage.evaluate(`(() => {
@@ -887,15 +890,15 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
   await scrollGraphBody('top');
   const snapshotsBeforeToggle = await singlePage.evaluate(snapshotCount);
   await singlePage.clickSelector('[data-testid="graph-scope-btn"]');
-  await singlePage.waitFor(`${snapshotCount} >= ${snapshotsBeforeToggle + 1} && ${commitRowCount} === ${GRAPH_FIRST_PAGE}`, {
+  await singlePage.waitFor(`${snapshotCount} >= ${snapshotsBeforeToggle + 1} && ${totalGraphCount} === ${GRAPH_FIRST_PAGE}`, {
     description: 'switch to all scope',
   });
   await singlePage.clickSelector('[data-testid="graph-scope-btn"]');
-  await singlePage.waitFor(`${snapshotCount} >= ${snapshotsBeforeToggle + 2} && ${commitRowCount} === ${GRAPH_FIRST_PAGE}`, {
+  await singlePage.waitFor(`${snapshotCount} >= ${snapshotsBeforeToggle + 2} && ${totalGraphCount} === ${GRAPH_FIRST_PAGE}`, {
     description: 'switch back to auto scope',
   });
   await scrollGraphBody('bottom');
-  await singlePage.waitFor(`${commitRowCount} === ${GRAPH_FIRST_PAGE + GRAPH_PAGE_STEP}`, {
+  await singlePage.waitFor(`${totalGraphCount} === ${GRAPH_FIRST_PAGE + GRAPH_PAGE_STEP}`, {
     description: 'auto-load works again after returning to the first page',
   });
 
@@ -904,21 +907,23 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
   await singlePage.clickSelector('[data-testid="graph-menu-toggle-search"]');
   await singlePage.clickSelector('[data-testid="graph-search-input"]');
   await singlePage.insertText('history 41');
-  await singlePage.waitFor(`${commitRowCount} === 10`, { description: 'search shows matches among loaded commits' });
+  await singlePage.waitFor(`${totalGraphCount} === 10 && ${commitRowCount} === 10`, { description: 'search shows matches among loaded commits' });
   const rowsWhileSearching = await singlePage.evaluate(
-    `new Promise((resolve) => setTimeout(() => resolve(${commitRowCount}), 1500))`,
+    `new Promise((resolve) => setTimeout(() => resolve(${totalGraphCount}), 1500))`,
   );
   assert.equal(rowsWhileSearching, 10, '搜索期间不得自动加载（全部加载后会多出 history 41 共 11 条）');
   await singlePage.clickSelector('[data-testid="graph-search-clear"]');
-  await singlePage.waitFor(`${commitRowCount} === ${GRAPH_FIRST_PAGE + GRAPH_PAGE_STEP}`, {
+  await singlePage.waitFor(`${totalGraphCount} === ${GRAPH_FIRST_PAGE + GRAPH_PAGE_STEP}`, {
     description: 'search cleared',
   });
 
   await scrollGraphBody('bottom');
   await singlePage.waitFor(
-    `${commitRowCount} === ${SINGLE_REPO_COMMIT_COUNT} && !document.querySelector('[data-testid="graph-load-more-btn"]')`,
+    `${totalGraphCount} === ${SINGLE_REPO_COMMIT_COUNT} && !document.querySelector('[data-testid="graph-load-more-btn"]')`,
     { description: 'all commits loaded by scrolling' },
   );
+  const fullLoadedDomRows = await singlePage.evaluate(commitRowCount);
+  assert.ok(fullLoadedDomRows > 0 && fullLoadedDomRows < 100, `全量加载后虚拟滚动仍应限制 DOM 提交行数 < 100，实际 ${fullLoadedDomRows}`);
   const singleErrors = singlePage.getErrors();
   assert.deepEqual(singleErrors.consoleErrors, []);
   assert.deepEqual(singleErrors.pageErrors, []);
@@ -1553,13 +1558,13 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
   const afterRefresh = await page.evaluate(`(() => {
     const popover = document.querySelector('[data-testid="commit-popover"]');
     return {
-      graphRerendered: document.querySelector('[data-testid="commit-row"]') !== window.__commitRowBeforeRefresh,
+      graphPreserved: document.querySelector('[data-testid="commit-row"]') === window.__commitRowBeforeRefresh,
       open: !popover.classList.contains('hidden'),
       sameContent: popover.querySelector('.gw-markdown') === window.__popoverMarkdownBeforeRefresh,
       selectionKept: getSelection().toString().length > 0,
     };
   })()`);
-  assert.deepEqual(afterRefresh, { graphRerendered: true, open: true, sameContent: true, selectionKept: true });
+  assert.deepEqual(afterRefresh, { graphPreserved: true, open: true, sameContent: true, selectionKept: true });
   await page.evaluate('document.querySelector("[data-testid=popover-close-btn]").click()');
   fs.rmSync(refreshProbePath);
   await page.waitFor(

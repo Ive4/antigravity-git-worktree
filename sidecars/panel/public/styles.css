@@ -1824,6 +1824,7 @@ button:disabled {
   border-radius: 5px;
   line-height: var(--gw-row-h);
   cursor: pointer;
+  contain: layout style;
 }
 
 .gw-file-row:hover {
@@ -2156,6 +2157,7 @@ button:disabled {
   cursor: pointer;
   user-select: none;
   overflow: hidden;
+  contain: layout style;
 }
 
 .gw-commit-row:hover {
@@ -2692,6 +2694,22 @@ button.gw-ref-badge.is-clickable:focus-visible {
 .gw-menu-item.is-danger:focus-visible {
   color: var(--gw-status-error);
   background: color-mix(in srgb, var(--gw-status-error) 12%, var(--gw-widget-bg));
+}
+
+.gw-menu-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px 4px;
+  margin-top: 2px;
+  border-top: 1px solid var(--gw-border-subtle);
+  font-size: 11px;
+  color: var(--gw-fg-muted);
+  user-select: none;
+}
+
+.gw-menu-meta.is-rust {
+  color: var(--gw-status-added);
 }
 
 /* 可搜索浮动分支选择器 */

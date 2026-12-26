@@ -10,6 +10,7 @@ import { createEventBus } from './backend/event-bus.mjs';
 import { AppError, ERROR_CODES } from './backend/git-runner.mjs';
 import { createMockFixtureStore } from './backend/mock-fixture.mjs';
 import { createPreferencesStore } from './backend/preferences.mjs';
+import { createRustReadEngine } from './backend/rust-engine.mjs';
 import { createWatcherPool } from './backend/watcher.mjs';
 import {
   buildPanelAppBundle,
@@ -374,11 +375,15 @@ function createCoreRuntime(options = {}) {
   const preferencesStore = createPreferencesStore({
     filePath: options.preferencesPath,
   });
+  const rustEngine = options.rustEngine !== undefined
+    ? options.rustEngine
+    : createRustReadEngine({ pluginRootDir: options.pluginRootDir ?? REPO_ROOT_DIR });
   let router = null;
   const watcher = createWatcherPool({
     ...options.watcherOptions,
-    // 工作区文件变化只需重跑 git status；.git 元数据变化（HEAD、refs、index 等）需要完整快照
+    // 工作区文件变化只需重跑 status；.git 元数据变化（HEAD、refs、index 等）需要完整快照并失效发现缓存
     onChange: (info) => {
+      router?.invalidateCachesForWatcherEvent?.(info);
       const scopeKeys = router?.resolveAffectedWorkspaceKeys(info) ?? [];
       eventBus.bumpRevision({
         scopeKeys: scopeKeys.length > 0 ? scopeKeys : undefined,
@@ -387,6 +392,7 @@ function createCoreRuntime(options = {}) {
     },
     // 只有后台监听出错会走到这里；通知前端做一次 status 刷新，取回新的 watchState 显示提示
     onDegraded: (_watchState, info) => {
+      router?.invalidateCachesForWatcherEvent?.(info);
       const scopeKeys = router?.resolveAffectedWorkspaceKeys(info) ?? [];
       eventBus.bumpRevision({
         scopeKeys: scopeKeys.length > 0 ? scopeKeys : undefined,
@@ -405,6 +411,7 @@ function createCoreRuntime(options = {}) {
     isStandalone: Boolean(options.isStandalone),
     pluginRootDir: options.pluginRootDir ?? REPO_ROOT_DIR,
     detectPowertoolsFn: options.detectPowertoolsFn,
+    rustEngine,
   });
 
   return {
@@ -413,9 +420,11 @@ function createCoreRuntime(options = {}) {
     watcher,
     mockFixture,
     router,
+    rustEngine,
     close: () => {
       watcher.close();
       eventBus.dispose();
+      rustEngine?.close?.();
     },
   };
 }
@@ -448,6 +457,7 @@ export async function startSidecarServer(options = {}) {
     eventBusOptions: options.eventBusOptions,
     pluginRootDir: options.pluginRootDir,
     detectPowertoolsFn: options.detectPowertoolsFn,
+    rustEngine: options.rustEngine,
   });
 
   const requestAbortStorage = new AsyncLocalStorage();
@@ -549,6 +559,7 @@ export async function startStandaloneServer(options = {}) {
     eventBusOptions: options.eventBusOptions,
     pluginRootDir: options.pluginRootDir,
     detectPowertoolsFn: options.detectPowertoolsFn,
+    rustEngine: options.rustEngine,
   });
 
   const server = http.createServer(async (req, res) => {

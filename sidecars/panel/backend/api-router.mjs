@@ -1,3 +1,5 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import {
   discoverRepositories,
   normalizeWorkspaceUri,
@@ -9,6 +11,7 @@ import {
   addIgnorePattern,
   commitChanges,
   discardChanges,
+  enableRepoFsmonitor,
   fetchRepository,
   pullBranch,
   pushBranch,
@@ -19,7 +22,9 @@ import {
 } from './git-mutations.mjs';
 import {
   DEFAULT_GRAPH_LIMIT,
+  buildRepoOverviewFromStatus,
   detectBaseBranch,
+  detectGitFsmonitorConfig,
   detectInProgressOp,
   discoverAndBuildSnapshotBase,
   hasAutoStashEntry,
@@ -94,6 +99,7 @@ export const API_ROUTES = Object.freeze([
   '/api/repos/overview',
   '/api/repos/batch-checkout',
   '/api/repos/batch-update',
+  '/api/repo/optimize-git',
   '/api/integrations/powertools',
 ]);
 
@@ -102,9 +108,21 @@ const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
 const MAX_AUTHORIZED_REPOS = 64;
 const MAX_SNAPSHOT_CACHE_ENTRIES = 8;
 const DEFAULT_SNAPSHOT_CACHE_TTL_MS = 15_000;
+const MAX_DISCOVERY_CACHE_ENTRIES = 8;
+const DEFAULT_DISCOVERY_CACHE_TTL_MS = 10_000;
+const MAX_OVERVIEW_CACHE_ENTRIES = 64;
+const DEFAULT_OVERVIEW_CACHE_TTL_MS = 4_000;
+const MAX_WORKTREES_SUMMARY_CACHE_ENTRIES = 32;
 const MAX_FETCH_COOLDOWN_ENTRIES = 64;
 const DEFAULT_AUTO_FETCH_COOLDOWN_MS = 60_000;
 const DEFAULT_AUTO_FETCH_TIMEOUT_MS = 15_000;
+
+function buildDiscoveryCacheKey(effectiveUris) {
+  return JSON.stringify(effectiveUris.map((uri) => {
+    const fsPath = normalizeWorkspaceUri(uri, { resolveRealpath: false });
+    return fsPath ? (toPathKey(fsPath, { resolveRealpath: false }) ?? fsPath) : uri.trim();
+  }));
+}
 
 function buildSnapshotCacheKey({ effectiveUris, selectedRepoId, selectedWorktreePath, graphScope, graphLimit }) {
   const uriKeys = effectiveUris.map((uri) => {
@@ -219,7 +237,48 @@ function assertWorkspaceUris(value) {
   return clean;
 }
 
-async function queryWorktreesSummary(worktreePath) {
+async function queryWorktreesSummary(repo, branchInfo, summaryCache = null) {
+  const worktreePath = repo?.worktreePath;
+  if (!worktreePath) {
+    return null;
+  }
+  const commonDir = repo?.gitCommonDir ?? null;
+  const commonDirKey = commonDir ? (toPathKey(commonDir) ?? commonDir) : null;
+  let worktreesMtimeMs = null;
+
+  if (commonDir) {
+    try {
+      const stat = await fs.stat(path.join(commonDir, 'worktrees'));
+      worktreesMtimeMs = stat.mtimeMs;
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        // 单工作树仓库不存在 .git/worktrees 目录，直接零子进程合成签名
+        const wtKey = toPathKey(worktreePath) ?? worktreePath;
+        const head = branchInfo?.isUnborn ? '0000000000000000000000000000000000000000' : (branchInfo?.headOid ?? '');
+        const branch = branchInfo?.isDetached ? '' : (branchInfo?.branch ?? '');
+        return {
+          count: 1,
+          prunableCount: 0,
+          signature: `${wtKey}|${branch}|${head}|0|0`,
+        };
+      }
+    }
+  }
+
+  const headOid = branchInfo?.headOid ?? '';
+  const branch = branchInfo?.branch ?? '';
+  if (summaryCache && commonDirKey && worktreesMtimeMs !== null) {
+    const cached = summaryCache.get(commonDirKey);
+    if (
+      cached
+      && cached.worktreesMtimeMs === worktreesMtimeMs
+      && cached.headOid === headOid
+      && cached.branch === branch
+    ) {
+      return cached.summary;
+    }
+  }
+
   try {
     const res = await runGitRead(['worktree', 'list', '--porcelain', '-z'], {
       cwd: worktreePath,
@@ -233,11 +292,20 @@ async function queryWorktreesSummary(worktreePath) {
     const signature = items
       .map((wt) => `${wt.pathKey ?? wt.path}|${wt.branch ?? ''}|${wt.head ?? ''}|${wt.isLocked ? 1 : 0}|${wt.prunable ? 1 : 0}`)
       .join('\n');
-    return {
+    const summary = {
       count: items.length,
       prunableCount,
       signature,
     };
+    if (summaryCache && commonDirKey && worktreesMtimeMs !== null) {
+      setLruMapEntry(summaryCache, commonDirKey, {
+        worktreesMtimeMs,
+        headOid,
+        branch,
+        summary,
+      }, MAX_WORKTREES_SUMMARY_CACHE_ENTRIES);
+    }
+    return summary;
   } catch {
     return null;
   }
@@ -245,7 +313,7 @@ async function queryWorktreesSummary(worktreePath) {
 
 /**
  * 创建统一 API 路由调度器，负责全部 `POST /api/*` 端点入参白名单校验、
- * 多仓库与多 Worktree 上下文授权、Git 读写调用、`eventBus` 修订通知与错误 HTTP 状态映射。
+ * 多仓库与多 Worktree 上下文授权、Git 读写调用、三级缓存、`eventBus` 修订通知与错误 HTTP 状态映射。
  *
  * @param {{
  *   eventBus: import('./event-bus.mjs').EventBus,
@@ -255,6 +323,8 @@ async function queryWorktreesSummary(worktreePath) {
  *   defaultWorkspaceUris?: string[],
  *   isStandalone?: boolean,
  *   snapshotCacheTtlMs?: number,
+ *   discoveryCacheTtlMs?: number,
+ *   overviewCacheTtlMs?: number,
  *   autoFetchCooldownMs?: number,
  *   autoFetchTimeoutMs?: number,
  *   nowFn?: () => number,
@@ -263,11 +333,13 @@ async function queryWorktreesSummary(worktreePath) {
  *   hasPendingRepositoryWriteFn?: typeof hasPendingRepositoryWrite,
  *   runAgentApiFn?: typeof import('./git-runner.mjs').runAgentApi,
  *   pluginRootDir?: string,
- *   detectPowertoolsFn?: (options?: { forceRefresh?: boolean }) => Promise<object>
+ *   detectPowertoolsFn?: (options?: { forceRefresh?: boolean }) => Promise<object>,
+ *   rustEngine?: object | null,
  * }} deps 后端核心组件依赖
  * @returns {{
  *   dispatch: (pathname: string, rawBody: unknown, context?: { fixture?: string | null, signal?: AbortSignal }) => Promise<{ statusCode: number, body: { ok: boolean, data?: unknown, error?: object } }>,
- *   resolveAffectedWorkspaceKeys: (info: object) => string[]
+ *   resolveAffectedWorkspaceKeys: (info: object) => string[],
+ *   invalidateCachesForWatcherEvent: (info: object) => void,
  * }} 路由分发控制器
  */
 export function createApiRouter(deps) {
@@ -279,6 +351,8 @@ export function createApiRouter(deps) {
     defaultWorkspaceUris = [],
     isStandalone = false,
     snapshotCacheTtlMs = DEFAULT_SNAPSHOT_CACHE_TTL_MS,
+    discoveryCacheTtlMs = DEFAULT_DISCOVERY_CACHE_TTL_MS,
+    overviewCacheTtlMs = DEFAULT_OVERVIEW_CACHE_TTL_MS,
     autoFetchCooldownMs = DEFAULT_AUTO_FETCH_COOLDOWN_MS,
     autoFetchTimeoutMs = DEFAULT_AUTO_FETCH_TIMEOUT_MS,
     nowFn = Date.now,
@@ -288,7 +362,9 @@ export function createApiRouter(deps) {
     runAgentApiFn,
     pluginRootDir,
     detectPowertoolsFn,
+    rustEngine = null,
   } = deps;
+  const hasCustomSnapshotBuilder = typeof deps.discoverAndBuildSnapshot === 'function';
 
   const powertoolsDetector = createPowertoolsDetector({
     pluginRootDir,
@@ -316,6 +392,9 @@ export function createApiRouter(deps) {
   let snapshotSeq = 0;
   const knownWorkspaces = new Map();
   const snapshotCache = new Map();
+  const discoveryCache = new Map();
+  const overviewCache = new Map();
+  const worktreesSummaryCache = new Map();
   const lastFetchAtByRepo = new Map();
   const lastFetchedAtByRepo = new Map();
   const stashPopWorktreeKeys = new Set();
@@ -325,6 +404,73 @@ export function createApiRouter(deps) {
   const authorizedById = new Map();
   const authorizedByWorktreeKey = new Map();
   const authorizedByCommonDirKey = new Map();
+
+  const writeOverviewCache = (repo, entry) => {
+    const wtKey = repo?.worktreePath ? toPathKey(repo.worktreePath) : null;
+    if (!wtKey || !entry || entry.error) {
+      return;
+    }
+    setLruMapEntry(overviewCache, wtKey, {
+      cachedAt: nowFn(),
+      entry,
+    }, MAX_OVERVIEW_CACHE_ENTRIES);
+  };
+
+  const readValidOverviewCache = (repo) => {
+    const wtKey = repo?.worktreePath ? toPathKey(repo.worktreePath) : null;
+    if (!wtKey) {
+      return null;
+    }
+    const cached = overviewCache.get(wtKey);
+    if (!cached) {
+      return null;
+    }
+    if (nowFn() - cached.cachedAt > overviewCacheTtlMs) {
+      overviewCache.delete(wtKey);
+      return null;
+    }
+    return cached.entry;
+  };
+
+  const invalidateOverviewCacheForRepo = (repo, { repositoryWide = false } = {}) => {
+    if (!repo) {
+      return;
+    }
+    if (repositoryWide) {
+      const commonKey = repo.gitCommonDir ? toPathKey(repo.gitCommonDir) : null;
+      if (commonKey) {
+        for (const [wtKey, cached] of overviewCache.entries()) {
+          if (cached?.entry?.id === commonKey || cached?.entry?.id === repo.id) {
+            overviewCache.delete(wtKey);
+          }
+        }
+      } else {
+        overviewCache.clear();
+      }
+      return;
+    }
+    const wtKey = repo.worktreePath ? toPathKey(repo.worktreePath) : null;
+    if (wtKey) {
+      overviewCache.delete(wtKey);
+    }
+  };
+
+  const invalidateCachesForWatcherEvent = (info) => {
+    const target = info?.target;
+    if (info?.channel === 'metadata') {
+      discoveryCache.clear();
+      snapshotCache.clear();
+      if (target?.gitCommonDir) {
+        const commonKey = toPathKey(target.gitCommonDir);
+        if (commonKey) {
+          worktreesSummaryCache.delete(commonKey);
+        }
+      }
+      invalidateOverviewCacheForRepo(target, { repositoryWide: true });
+    } else if (target) {
+      invalidateOverviewCacheForRepo(target, { repositoryWide: false });
+    }
+  };
 
   const recordWorkspaceSession = (workspaceKey, repoTarget) => {
     if (!workspaceKey) {
@@ -363,7 +509,15 @@ export function createApiRouter(deps) {
   const bumpRepoRevision = (repo, { repositoryWide = false } = {}) => {
     if (repositoryWide) {
       snapshotCache.clear();
+      discoveryCache.clear();
+      if (repo?.gitCommonDir) {
+        const commonKey = toPathKey(repo.gitCommonDir);
+        if (commonKey) {
+          worktreesSummaryCache.delete(commonKey);
+        }
+      }
     }
+    invalidateOverviewCacheForRepo(repo, { repositoryWide });
     const scopeKeys = resolveAffectedWorkspaceKeys({
       channel: repositoryWide ? 'metadata' : 'worktree',
       target: repo,
@@ -446,12 +600,29 @@ export function createApiRouter(deps) {
     }
   };
 
-  const refreshAuthorizedDiscovery = async (uris) => {
+  const refreshAuthorizedDiscovery = async (uris, { allowCached = false } = {}) => {
     if (!Array.isArray(uris) || uris.length === 0) {
       return [];
     }
+    const discoveryKey = buildDiscoveryCacheKey(uris);
+    if (allowCached && discoveryKey) {
+      const cached = discoveryCache.get(discoveryKey);
+      if (cached && nowFn() - cached.cachedAt <= discoveryCacheTtlMs) {
+        cacheDiscoveredRepos(cached.repos);
+        return cached.repos;
+      }
+      if (cached) {
+        discoveryCache.delete(discoveryKey);
+      }
+    }
     const discovered = await discoverRepositories(uris);
     cacheDiscoveredRepos(discovered);
+    if (discoveryKey && discovered.length > 0) {
+      setLruMapEntry(discoveryCache, discoveryKey, {
+        cachedAt: nowFn(),
+        repos: discovered,
+      }, MAX_DISCOVERY_CACHE_ENTRIES);
+    }
     return discovered;
   };
 
@@ -662,13 +833,34 @@ export function createApiRouter(deps) {
           lastDiscoveredSummaries = entry.snapshotData.repositories;
           currentActiveRepo = entry.activeRepo;
         }
+        const fsCfg = entry.activeRepo?.gitCommonDir
+          ? await detectGitFsmonitorConfig(entry.activeRepo.gitCommonDir)
+          : { fsmonitorEnabled: false };
         return {
           ...entry.snapshotData,
           activeRepo: applyActiveRepoRuntimeFlags(entry.snapshotData.activeRepo),
           watchState,
+          performance: {
+            engine: rustEngine?.getDiagnostics?.()?.mode ?? 'cli',
+            fsmonitorEnabled: entry.activeRepo?.gitCommonDir ? fsCfg.fsmonitorEnabled : null,
+          },
           powertools: await safeDetectPowertools({ forceRefresh: false }),
           preferences,
         };
+      }
+    }
+
+    const discoveryKey = effectiveUris.length > 0 ? buildDiscoveryCacheKey(effectiveUris) : null;
+    if (forceRefresh && discoveryKey) {
+      discoveryCache.delete(discoveryKey);
+    }
+    let preDiscoveredRepos = null;
+    if (!forceRefresh && !hasCustomSnapshotBuilder && discoveryKey) {
+      const cachedDiscovery = discoveryCache.get(discoveryKey);
+      if (cachedDiscovery && nowFn() - cachedDiscovery.cachedAt <= discoveryCacheTtlMs) {
+        preDiscoveredRepos = cachedDiscovery.repos;
+      } else if (cachedDiscovery) {
+        discoveryCache.delete(discoveryKey);
       }
     }
 
@@ -685,6 +877,8 @@ export function createApiRouter(deps) {
       stashPopWorktreeKeys,
       graphScope,
       graphLimit,
+      rustEngine,
+      preDiscoveredRepos,
       onActiveRepoDiscovered: (activeDiscovery, discoveredRepos) => {
         discoveredForCache = Array.isArray(discoveredRepos) ? discoveredRepos : [];
         cacheDiscoveredRepos(discoveredForCache);
@@ -695,12 +889,31 @@ export function createApiRouter(deps) {
     });
     const powertools = await powertoolsPromise;
 
+    if (!hasCustomSnapshotBuilder && discoveryKey && discoveredForCache.length > 0 && !preDiscoveredRepos) {
+      setLruMapEntry(discoveryCache, discoveryKey, {
+        cachedAt: nowFn(),
+        repos: discoveredForCache,
+      }, MAX_DISCOVERY_CACHE_ENTRIES);
+    }
+
     const normalizedActiveRepo = applyActiveRepoRuntimeFlags(snapshotBase.activeRepo);
+    const fsCfg = normalizedActiveRepo?.gitCommonDir
+      ? await detectGitFsmonitorConfig(normalizedActiveRepo.gitCommonDir)
+      : { fsmonitorEnabled: false };
 
     if (normalizedActiveRepo) {
       cacheRepoRecord(normalizedActiveRepo);
       recordWorkspaceSession(snapshotBase.workspaceKey, normalizedActiveRepo);
       watcher.applyStatusBudget(snapshotBase.changes, normalizedActiveRepo);
+      if (!normalizedActiveRepo.isBare && normalizedActiveRepo.worktreePath) {
+        writeOverviewCache(
+          normalizedActiveRepo,
+          buildRepoOverviewFromStatus(normalizedActiveRepo, {
+            branchInfo: normalizedActiveRepo,
+            changes: snapshotBase.changes,
+          }),
+        );
+      }
     }
 
     // 仅最新快照更新默认回退上下文，避免并发乱序覆盖
@@ -755,12 +968,16 @@ export function createApiRouter(deps) {
     return {
       ...snapshotData,
       watchState,
+      performance: {
+        engine: rustEngine?.getDiagnostics?.()?.mode ?? 'cli',
+        fsmonitorEnabled: normalizedActiveRepo?.gitCommonDir ? fsCfg.fsmonitorEnabled : null,
+      },
       powertools,
       preferences,
     };
   };
 
-  // 工作区文件变化只需刷新上区：沿用上次快照记录的仓库，只跑 git status，不再重跑仓库发现、log 与 remote
+  // 工作区文件变化只需刷新上区：沿用上次快照记录的仓库，只跑 status（优先常驻 Rust 引擎），不再重跑仓库发现、log 与 remote
   const handleStatus = async (rawBody) => {
     const body = assertPlainObject(rawBody);
     const workspaceKey = assertRequiredNonEmptyString(body.workspaceKey, 'workspaceKey');
@@ -776,11 +993,16 @@ export function createApiRouter(deps) {
       ? sinceRevision
       : eventBus.getRevision(workspaceKey);
     watcher.setTarget(repo);
-    const [{ branchInfo, changes }, detectedOp, stashFound, worktreesSummary] = await Promise.all([
-      queryWorktreeStatus(repo.worktreePath),
+    const [{ branchInfo, changes }, detectedOp] = await Promise.all([
+      queryWorktreeStatus(repo.worktreePath, { rustEngine }),
       detectInProgressOp(repo.gitDir),
-      hasAutoStashEntry(repo.worktreePath),
-      queryWorktreesSummary(repo.worktreePath),
+    ]);
+    const [stashFound, worktreesSummary] = await Promise.all([
+      hasAutoStashEntry(repo.worktreePath, {
+        gitCommonDir: repo.gitCommonDir,
+        stashCount: branchInfo.stashCount,
+      }),
+      queryWorktreesSummary(repo, branchInfo, worktreesSummaryCache),
     ]);
     const watchState = watcher.applyStatusBudget(changes, repo);
     const wtKey = toPathKey(repo.worktreePath);
@@ -789,6 +1011,8 @@ export function createApiRouter(deps) {
     const hideAutoStash = Boolean(wtKey && dismissedAutoStashKeys.has(wtKey) && !hasStashPop);
     const hasAutoStash = hideAutoStash ? false : Boolean(stashFound || hasStashPop);
     const lastFetchedAt = lastFetchedAtByRepo.get(resolveCommonDirKey(repo)) ?? null;
+
+    writeOverviewCache(repo, buildRepoOverviewFromStatus(repo, { branchInfo, changes }));
 
     return {
       workspaceKey,
@@ -1529,7 +1753,7 @@ export function createApiRouter(deps) {
     return preferencesStore.update(allowedPatch);
   };
 
-  const resolveAuthorizedBatchRepos = async ({ worktreePaths, workspaceUris }) => {
+  const resolveAuthorizedBatchRepos = async ({ worktreePaths, workspaceUris, allowCachedDiscovery = false }) => {
     const seenIds = new Set();
     const targets = [];
 
@@ -1550,7 +1774,9 @@ export function createApiRouter(deps) {
     const uris = Array.isArray(workspaceUris) && workspaceUris.length > 0
       ? workspaceUris
       : lastWorkspaceUris;
-    const discovered = uris.length > 0 ? await refreshAuthorizedDiscovery(uris) : [];
+    const discovered = uris.length > 0
+      ? await refreshAuthorizedDiscovery(uris, { allowCached: allowCachedDiscovery })
+      : [];
     for (const repo of discovered) {
       if (!repo?.id || seenIds.has(repo.id)) continue;
       seenIds.add(repo.id);
@@ -1722,6 +1948,7 @@ export function createApiRouter(deps) {
     const body = assertPlainObject(rawBody);
     const worktreePaths = assertOptionalStringArray(body.worktreePaths, 'worktreePaths');
     const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+    const forceRefresh = assertOptionalBoolean(body.forceRefresh, 'forceRefresh') ?? false;
     let maxPreviewFiles = 20;
     if (body.maxPreviewFiles !== undefined) {
       if (typeof body.maxPreviewFiles !== 'number' || !Number.isInteger(body.maxPreviewFiles) || body.maxPreviewFiles < 1) {
@@ -1734,8 +1961,60 @@ export function createApiRouter(deps) {
       return mockFixture.getReposOverview({ worktreePaths, maxPreviewFiles });
     }
 
-    const repos = await resolveAuthorizedBatchRepos({ worktreePaths, workspaceUris });
-    return queryReposOverview({ repos, maxPreviewFiles });
+    const repos = await resolveAuthorizedBatchRepos({
+      worktreePaths,
+      workspaceUris,
+      allowCachedDiscovery: !forceRefresh,
+    });
+    const preloadedById = new Map();
+    if (!forceRefresh) {
+      for (const repo of repos) {
+        if (!repo || repo.isBare || !repo.worktreePath) continue;
+        const cached = readValidOverviewCache(repo);
+        if (cached && (!cached.previewTruncated || (cached.previewFiles?.length ?? 0) >= maxPreviewFiles)) {
+          preloadedById.set(
+            repo.id,
+            cached.previewFiles && cached.previewFiles.length > maxPreviewFiles
+              ? { ...cached, previewFiles: cached.previewFiles.slice(0, maxPreviewFiles), previewTruncated: true }
+              : cached,
+          );
+        }
+      }
+    }
+
+    const result = await queryReposOverview({
+      repos,
+      maxPreviewFiles,
+      preloadedById,
+      rustEngine,
+    });
+    const repoById = new Map(repos.map((repo) => [repo.id, repo]));
+    for (const item of result.repos) {
+      if (!item || item.isBare || item.error || preloadedById.has(item.id)) continue;
+      const sourceRepo = repoById.get(item.id);
+      if (sourceRepo) {
+        writeOverviewCache(sourceRepo, item);
+      }
+    }
+    return result;
+  };
+
+  const handleRepoOptimizeGit = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePath = assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.optimizeGitRepo({ worktreePath });
+    }
+
+    const repo = await resolveAuthorizedRepo({ worktreePath, workspaceUris });
+    const result = await enableRepoFsmonitor({
+      worktreePath: repo.worktreePath,
+      gitCommonDir: repo.gitCommonDir,
+    });
+    const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
+    return { ...result, revision };
   };
 
   const routeMap = new Map([
@@ -1771,6 +2050,7 @@ export function createApiRouter(deps) {
     ['/api/repos/overview', handleReposOverview],
     ['/api/repos/batch-checkout', handleReposBatchCheckout],
     ['/api/repos/batch-update', handleReposBatchUpdate],
+    ['/api/repo/optimize-git', handleRepoOptimizeGit],
     ['/api/integrations/powertools', handlePowertoolsStatus],
   ]);
 
@@ -1801,5 +2081,6 @@ export function createApiRouter(deps) {
   return {
     dispatch,
     resolveAffectedWorkspaceKeys,
+    invalidateCachesForWatcherEvent,
   };
 }

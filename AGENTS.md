@@ -5,7 +5,7 @@
 ## 工程约定
 
 - 仅使用纯官方 Sidecar 机制与本地文件系统监听，禁止通过 CDP 探测或向 Antigravity 宿主渲染进程注入脚本（见 `docs/adr/0001-pure-official-sidecar-and-scope-focus.md`）。
-- 前后端保持零构建、无外部运行时依赖的纯 Node.js ESM 与原生 ES2022 模块化设计（见 `docs/adr/0002-zero-build-esm-and-svg-graph.md`）。
+- 核心前后端保持零构建、无外部运行时依赖的纯 Node.js ESM 与原生 ES2022 模块化设计；高频只读路径支持可选的常驻 Rust（`gix`）加速引擎，缺失或不支持时自动无感回退系统 `git` CLI，写与网络操作始终走系统 `git`（见 `docs/adr/0002-zero-build-esm-and-svg-graph.md`）。
 - 概念命名严格对齐 `GLOSSARY.md`，避免将 `Workspace`、`Repository` 与 `Worktree` 混用。
 
 ## Agent skills

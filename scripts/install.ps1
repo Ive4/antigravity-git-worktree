@@ -14,12 +14,16 @@
 .PARAMETER Uninstall
     安全移除已安装的目录或目录联接，绝不删除源码仓库内容。
     Safely remove the installed directory or junction without touching source repository files.
+.PARAMETER NoNative
+    跳过可选 Rust 只读加速引擎安装/编译（亦可设环境变量 AG_SKIP_NATIVE_BUILD=1）。
+    Skip optional Rust read-only accelerator setup (or set AG_SKIP_NATIVE_BUILD=1).
 #>
 [CmdletBinding()]
 param(
     [string]$TargetDir = (Join-Path $home '.gemini\config\plugins\antigravity-git-worktree'),
     [switch]$Link,
-    [switch]$Uninstall
+    [switch]$Uninstall,
+    [switch]$NoNative
 )
 
 Set-StrictMode -Version Latest
@@ -555,20 +559,98 @@ if (-not [string]::IsNullOrWhiteSpace($parentDir)) {
     [System.IO.Directory]::CreateDirectory($parentDir) | Out-Null
 }
 
+function Install-NativeEngine {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$BaseDir,
+        [Parameter(Mandatory = $true)]
+        [string]$RepoRoot,
+        [switch]$SkipNative
+    )
+
+    $envSkip = [string]$env:AG_SKIP_NATIVE_BUILD
+    if ($SkipNative -or $envSkip -eq '1' -or $envSkip -ieq 'true') {
+        return @{
+            Zh = '已跳过可选 Rust 只读加速引擎安装（将使用 Node.js + Git CLI 模式）。'
+            En = 'Skipped optional Rust read-only accelerator setup (using Node.js + Git CLI mode).'
+        }
+    }
+
+    $assetName = 'ag-git-engine-win32-x64.exe'
+    $binDir = Join-Path (Join-Path (Join-Path $BaseDir 'sidecars') 'panel') 'bin'
+    $destBin = Join-Path $binDir $assetName
+    $devBin = Join-Path (Join-Path (Join-Path (Join-Path (Join-Path $RepoRoot 'native') 'git-read-engine') 'target') 'release') 'ag-git-engine.exe'
+    $cargoManifest = Join-Path (Join-Path (Join-Path $RepoRoot 'native') 'git-read-engine') 'Cargo.toml'
+
+    Ensure-RealDirectory -Path $binDir
+
+    if (-not (Test-EntryExists -Path $destBin)) {
+        if (Test-EntryExists -Path $devBin) {
+            try {
+                Copy-FileSafely -SourceFile $devBin -DestFile $destBin
+            }
+            catch {
+                # 忽略复制失败，回退 Node.js + Git CLI
+            }
+        }
+        elseif ((Get-Command cargo -ErrorAction SilentlyContinue) -and (Test-EntryExists -Path $cargoManifest)) {
+            Write-Host '正在本地编译可选 Rust 只读加速引擎（首次编译可能需要 1–2 分钟）...'
+            try {
+                & cargo build --release --manifest-path $cargoManifest | Out-Host
+                if ($LASTEXITCODE -eq 0 -and (Test-EntryExists -Path $devBin)) {
+                    Copy-FileSafely -SourceFile $devBin -DestFile $destBin
+                }
+            }
+            catch {
+                # 忽略编译失败，回退 Node.js + Git CLI
+            }
+        }
+        else {
+            $tmpBin = "$destBin.tmp"
+            $url = "https://github.com/Ive4/antigravity-git-worktree/releases/latest/download/$assetName"
+            try {
+                Invoke-WebRequest -Uri $url -OutFile $tmpBin -TimeoutSec 25 -UseBasicParsing -ErrorAction Stop
+                if (Test-EntryExists -Path $tmpBin) {
+                    Move-Item -Path $tmpBin -Destination $destBin -Force
+                }
+            }
+            catch {
+                if (Test-EntryExists -Path $tmpBin) {
+                    Remove-Item -Path $tmpBin -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
+
+    if (Test-EntryExists -Path $destBin) {
+        return @{
+            Zh = "已启用可选 Rust (gix) 只读加速引擎：$destBin"
+            En = "Enabled optional Rust (gix) read-only accelerator: $destBin"
+        }
+    }
+    return @{
+        Zh = '未安装 Rust 加速二进制，将自动使用 Node.js + Git CLI 模式运行。'
+        En = 'Rust accelerator binary not installed; falling back automatically to Node.js + Git CLI mode.'
+    }
+}
+
 if ($Link) {
     if (Test-EntryExists -Path $normalizedTarget) {
         Remove-PathSafely -Path $normalizedTarget
     }
     New-Item -ItemType Junction -Path $normalizedTarget -Target $repoRoot | Out-Null
+    $nativeStatus = Install-NativeEngine -BaseDir $repoRoot -RepoRoot $repoRoot -SkipNative:$NoNative
     $restartedPid = Stop-SidecarFromRecord -Record $runningSidecar
     $hint = Get-EnablementHint -IsUpdate:$wasAlreadyInstalled -RestartedPid $restartedPid
     Write-BilingualResult `
         -ZhLines @(
         "已创建 `"Git Graph`" (antigravity-git-worktree) 目录联接（Junction）：$normalizedTarget -> $repoRoot",
+        $nativeStatus.Zh,
         $hint.Zh
     ) `
         -EnLines @(
         "Linked 'Git Graph' (antigravity-git-worktree) junction: $normalizedTarget -> $repoRoot",
+        $nativeStatus.En,
         $hint.En
     )
     exit 0
@@ -586,6 +668,7 @@ Sync-FilteredTree `
 Copy-FileSafely `
     -SourceFile (Join-Path $repoRoot 'plugin.json') `
     -DestFile (Join-Path $normalizedTarget 'plugin.json')
+$nativeStatus = Install-NativeEngine -BaseDir $normalizedTarget -RepoRoot $repoRoot -SkipNative:$NoNative
 
 Remove-UnexpectedChildren -Directory $destSidecarsDir -AllowedNames @('panel')
 Remove-UnexpectedChildren -Directory $normalizedTarget -AllowedNames @('plugin.json', 'assets', 'sidecars')
@@ -602,6 +685,6 @@ else {
     $enStatus = "Installed 'Git Graph' (antigravity-git-worktree) to: $normalizedTarget"
 }
 Write-BilingualResult `
-    -ZhLines @($zhStatus, $hint.Zh) `
-    -EnLines @($enStatus, $hint.En)
+    -ZhLines @($zhStatus, $nativeStatus.Zh, $hint.Zh) `
+    -EnLines @($enStatus, $nativeStatus.En, $hint.En)
 exit 0

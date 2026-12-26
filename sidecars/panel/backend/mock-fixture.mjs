@@ -709,6 +709,7 @@ export function createMockFixtureStore(options = {}) {
   let commitCounter = 0;
   let mockIgnoreRules = new Map();
   let mockIgnoreUndo = new Map();
+  let mockFsmonitorByRepo = new Map();
 
   const bump = () => {
     if (options.eventBus) {
@@ -743,6 +744,7 @@ export function createMockFixtureStore(options = {}) {
     commitCounter = 0;
     mockIgnoreRules = new Map();
     mockIgnoreUndo = new Map();
+    mockFsmonitorByRepo = new Map();
   };
 
   const getSnapshot = (params = {}, preferences = { locale: 'auto', graphScope: 'auto', splitRatio: 0.42 }) => {
@@ -840,6 +842,10 @@ export function createMockFixtureStore(options = {}) {
         active: true,
         degraded: false,
         reason: null,
+      },
+      performance: {
+        engine: 'cli',
+        fsmonitorEnabled: Boolean(mockFsmonitorByRepo.get(active.id)),
       },
       powertools: getPowertoolsStatus(),
       preferences,
@@ -1901,6 +1907,16 @@ export function createMockFixtureStore(options = {}) {
     };
   };
 
+  const optimizeGitRepo = (params = {}) => {
+    const { repo } = findRepoAndWorktree(params.worktreePath, params.repoId);
+    mockFsmonitorByRepo.set(repo.id, true);
+    return {
+      fsmonitorEnabled: true,
+      untrackedCacheEnabled: true,
+      revision: bump(),
+    };
+  };
+
   return {
     reset,
     getSnapshot,
@@ -1933,5 +1949,6 @@ export function createMockFixtureStore(options = {}) {
     batchCheckout,
     batchUpdate,
     getPowertoolsStatus,
+    optimizeGitRepo,
   };
 }

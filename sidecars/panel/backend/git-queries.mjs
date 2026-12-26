@@ -469,10 +469,19 @@ export function parseCommitNumstatZ(buffer) {
  * 边读 stdout 边解析，变更条目超过 `maxEntries`（默认 5000）时立即结束 git 进程，只返回前 `maxEntries` 条。
  *
  * @param {string} worktreePath Worktree 根目录路径
- * @param {{ maxEntries?: number, timeoutMs?: number, runGitRead?: typeof runGitRead }} [options] 查询选项
+ * @param {{ maxEntries?: number, timeoutMs?: number, runGitRead?: typeof runGitRead, rustEngine?: { queryStatus?: Function } | null }} [options] 查询选项
  * @returns {Promise<{ branchInfo: object, changes: object }>} 分支元数据与 Working Tree Changes
  */
 export async function queryWorktreeStatus(worktreePath, options = {}) {
+  if (!options.runGitRead && options.rustEngine && typeof options.rustEngine.queryStatus === 'function') {
+    const fast = await options.rustEngine.queryStatus(worktreePath, {
+      maxEntries: options.maxEntries,
+      timeoutMs: options.timeoutMs,
+    });
+    if (fast) {
+      return fast;
+    }
+  }
   const runReadFn = options.runGitRead ?? runGitRead;
   const parser = createStatusParser({ maxEntries: options.maxEntries, worktreePath });
   const args = buildGitArgs('status', {
@@ -524,7 +533,7 @@ function normalizeGraphOptions(options = {}) {
  * 对 0 提交 unborn 仓库安全返回空列表而不报错。
  *
  * @param {string} repoPath Repository 或 Worktree 目录路径
- * @param {{ scope?: 'auto' | 'all', limit?: number, isUnborn?: boolean, upstream?: string | null, timeoutMs?: number, runGitRead?: typeof runGitRead }} [options] 图谱查询参数
+ * @param {{ scope?: 'auto' | 'all', limit?: number, isUnborn?: boolean, upstream?: string | null, timeoutMs?: number, runGitRead?: typeof runGitRead, rustEngine?: { queryCommitGraph?: Function } | null }} [options] 图谱查询参数
  * @returns {Promise<{ scope: 'auto' | 'all', limit: number, hasMore: boolean, reachedSoftLimit: boolean, commits: Array<object> }>} Commit Graph 分页结果
  */
 export async function queryCommitGraph(repoPath, options = {}) {
@@ -541,6 +550,19 @@ export async function queryCommitGraph(repoPath, options = {}) {
       reachedSoftLimit: false,
       commits: [],
     };
+  }
+
+  if (!options.runGitRead && options.rustEngine && typeof options.rustEngine.queryCommitGraph === 'function') {
+    const fast = await options.rustEngine.queryCommitGraph(repoPath, {
+      scope,
+      limit,
+      isUnborn,
+      upstream,
+      timeoutMs: options.timeoutMs,
+    });
+    if (fast) {
+      return fast;
+    }
   }
 
   const baseFlags = [
@@ -878,10 +900,23 @@ export async function detectInProgressOp(gitDir) {
  * 检查当前仓库 Stash 栈中是否保留有更新引擎生成的 Auto-Stash 条目。
  *
  * @param {string} worktreePath Worktree 根目录路径
- * @param {{ timeoutMs?: number, runGitRead?: typeof runGitRead }} [options] 查询选项
+ * @param {{ timeoutMs?: number, runGitRead?: typeof runGitRead, gitCommonDir?: string | null, stashCount?: number | null }} [options] 查询选项
  * @returns {Promise<boolean>} 是否存在 `AUTO_STASH_MESSAGE` 条目
  */
 export async function hasAutoStashEntry(worktreePath, options = {}) {
+  if (options.stashCount === 0) {
+    return false;
+  }
+  if (!options.runGitRead && typeof options.gitCommonDir === 'string' && options.gitCommonDir.length > 0) {
+    try {
+      const stashLog = await fs.readFile(path.join(options.gitCommonDir, 'logs', 'refs', 'stash'), 'utf8');
+      return stashLog.includes(AUTO_STASH_MESSAGE);
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        return false;
+      }
+    }
+  }
   const runReadFn = options.runGitRead ?? runGitRead;
   const result = await runReadFn(['stash', 'list', '--format=%gs'], {
     cwd: worktreePath,
@@ -894,6 +929,54 @@ export async function hasAutoStashEntry(worktreePath, options = {}) {
   return result.stdoutText
     .split(/\r?\n/)
     .some((line) => line.includes(AUTO_STASH_MESSAGE));
+}
+
+/**
+ * 零子进程解析仓库 `.git/config` 中的 `[core] fsmonitor` 与 `untrackedCache` 配置状态。
+ *
+ * @param {string | null | undefined} gitCommonDir 仓库共享 `gitCommonDir` 路径
+ * @returns {Promise<{ fsmonitorEnabled: boolean, untrackedCacheEnabled: boolean }>} 配置状态
+ */
+export async function detectGitFsmonitorConfig(gitCommonDir) {
+  if (typeof gitCommonDir !== 'string' || gitCommonDir.length === 0) {
+    return { fsmonitorEnabled: false, untrackedCacheEnabled: false };
+  }
+  let content = '';
+  try {
+    content = await fs.readFile(path.join(gitCommonDir, 'config'), 'utf8');
+  } catch {
+    return { fsmonitorEnabled: false, untrackedCacheEnabled: false };
+  }
+
+  let inCore = false;
+  let fsmonitorEnabled = false;
+  let untrackedCacheEnabled = false;
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith(';')) {
+      continue;
+    }
+    if (line.startsWith('[') && line.endsWith(']')) {
+      inCore = line.slice(1, -1).trim().toLowerCase() === 'core';
+      continue;
+    }
+    if (!inCore) {
+      continue;
+    }
+    const eqIndex = line.indexOf('=');
+    if (eqIndex === -1) {
+      continue;
+    }
+    const key = line.slice(0, eqIndex).trim().toLowerCase();
+    const value = line.slice(eqIndex + 1).trim();
+    const normalizedVal = value.toLowerCase();
+    if (key === 'fsmonitor') {
+      fsmonitorEnabled = normalizedVal !== '' && normalizedVal !== 'false' && normalizedVal !== '0' && normalizedVal !== 'no' && normalizedVal !== 'off';
+    } else if (key === 'untrackedcache') {
+      untrackedCacheEnabled = normalizedVal === 'true' || normalizedVal === '1' || normalizedVal === 'yes' || normalizedVal === 'on';
+    }
+  }
+  return { fsmonitorEnabled, untrackedCacheEnabled };
 }
 
 /**
@@ -932,56 +1015,50 @@ export function parseRemoteBranchName(fullRemoteName, remotes = []) {
 }
 
 /**
- * 按规格 4.4 的 6 步优先级推断仓库基准分支 `baseBranch`，并按本地优先原则确定比对基准 `baseRef`。
- * 确定 `baseBranch` 后始终优先使用本地 `refs/heads/<baseBranch>`，仅在本地不存在时回退为远端引用。
+ * 纯函数：从单次 `for-each-ref --format=%(refname)%1f%(symref)%1f%(objectname)` 输出同时计算分支计数与 6 步基准分支。
  *
- * @param {string} repoCwd Repository 或 Worktree 目录路径
+ * @param {string} stdoutText `git for-each-ref` 输出文本
  * @param {Array<{ branch?: string | null, isDetached?: boolean, isMain?: boolean, isBare?: boolean }>} [worktrees=[]] Worktree 列表
- * @param {{ remotes?: string[], timeoutMs?: number, runGitRead?: typeof runGitRead }} [options] 查询选项
- * @returns {Promise<{ baseBranch: string | null, baseRef: string | null }>} 基准分支短名与完整引用名
+ * @param {string[]} [remotes=[]] 远端名称列表
+ * @returns {{ branchCounts: { local: number, remote: number }, baseBranch: string | null, baseRef: string | null, baseOid: string | null }} 解析结果
  */
-export async function detectBaseBranch(repoCwd, worktrees = [], options = {}) {
-  const runReadFn = options.runGitRead ?? runGitRead;
-  const timeoutMs = options.timeoutMs;
-  const [refsResult, resolvedRemotes] = await Promise.all([
-    runReadFn(['for-each-ref', '--format=%(refname)%1f%(symref)', 'refs/heads', 'refs/remotes'], {
-      cwd: repoCwd,
-      allowNonZero: true,
-      timeoutMs,
-    }),
-    Array.isArray(options.remotes)
-      ? Promise.resolve(options.remotes)
-      : queryRemotes(repoCwd, { timeoutMs, runGitRead: runReadFn }).catch(() => []),
-  ]);
-
-  if (refsResult.exitCode !== 0) {
-    return { baseBranch: null, baseRef: null };
-  }
-
+export function resolveRefsAndBaseBranchFromOutput(stdoutText, worktrees = [], remotes = []) {
   const localRefs = new Set();
   const remoteRefs = new Set();
   const symRefs = new Map();
+  const oidsByRef = new Map();
+  let localCount = 0;
+  let remoteCount = 0;
 
-  for (const line of refsResult.stdoutText.split(/\r?\n/)) {
+  for (const line of String(stdoutText ?? '').split(/\r?\n/)) {
     if (!line) {
       continue;
     }
-    const sepIndex = line.indexOf('\x1f');
-    const refName = sepIndex === -1 ? line : line.slice(0, sepIndex);
-    const symTarget = sepIndex === -1 ? '' : line.slice(sepIndex + 1).trim();
+    const parts = line.split('\x1f');
+    const refName = parts[0] ?? '';
+    const symTarget = (parts[1] ?? '').trim();
+    const oid = (parts[2] ?? '').trim();
     if (refName.startsWith('refs/heads/')) {
       localRefs.add(refName);
+      localCount += 1;
     } else if (refName.startsWith('refs/remotes/')) {
       remoteRefs.add(refName);
+      if (!refName.endsWith('/HEAD')) {
+        remoteCount += 1;
+      }
     }
     if (symTarget) {
       symRefs.set(refName, symTarget);
     }
+    if (oid && !isZeroOid(oid)) {
+      oidsByRef.set(refName, oid);
+    }
   }
 
+  const branchCounts = { local: localCount, remote: remoteCount };
   const orderedRemotes = [
-    ...(resolvedRemotes.includes('origin') ? ['origin'] : []),
-    ...resolvedRemotes.filter((item) => item !== 'origin'),
+    ...(remotes.includes('origin') ? ['origin'] : []),
+    ...remotes.filter((item) => item !== 'origin'),
   ];
 
   const resolveBaseRef = (branchName, preferredRemote = null) => {
@@ -1007,6 +1084,13 @@ export async function detectBaseBranch(repoCwd, worktrees = [], options = {}) {
     return null;
   };
 
+  const makeResult = (baseBranch, baseRef) => ({
+    branchCounts,
+    baseBranch,
+    baseRef,
+    baseOid: baseRef ? (oidsByRef.get(baseRef) ?? null) : null,
+  });
+
   // 步骤 1 & 2：origin/HEAD 优先，其次首个包含有效符号引用的远端 HEAD
   for (const remote of orderedRemotes) {
     const symTarget = symRefs.get(`refs/remotes/${remote}/HEAD`);
@@ -1015,7 +1099,7 @@ export async function detectBaseBranch(repoCwd, worktrees = [], options = {}) {
       const branchName = symTarget.slice(prefix.length);
       const baseRef = resolveBaseRef(branchName, remote);
       if (baseRef) {
-        return { baseBranch: branchName, baseRef };
+        return makeResult(branchName, baseRef);
       }
     }
   }
@@ -1031,28 +1115,89 @@ export async function detectBaseBranch(repoCwd, worktrees = [], options = {}) {
   if (mainBranch && COMMON_BASE_BRANCHES.includes(mainBranch)) {
     const localRef = `refs/heads/${mainBranch}`;
     if (localRefs.has(localRef)) {
-      return { baseBranch: mainBranch, baseRef: localRef };
+      return makeResult(mainBranch, localRef);
     }
   }
 
   // 步骤 4：本地存在的 main 或 master
   if (localRefs.has('refs/heads/main')) {
-    return { baseBranch: 'main', baseRef: 'refs/heads/main' };
+    return makeResult('main', 'refs/heads/main');
   }
   if (localRefs.has('refs/heads/master')) {
-    return { baseBranch: 'master', baseRef: 'refs/heads/master' };
+    return makeResult('master', 'refs/heads/master');
   }
 
   // 步骤 5：主工作树当前非游离分支（且对应本地分支已存在，避免 unborn 误命中）
   if (mainBranch) {
     const localRef = `refs/heads/${mainBranch}`;
     if (localRefs.has(localRef)) {
-      return { baseBranch: mainBranch, baseRef: localRef };
+      return makeResult(mainBranch, localRef);
     }
   }
 
   // 步骤 6：均未命中（unborn 或游离主工作树且无 main/master）
-  return { baseBranch: null, baseRef: null };
+  return makeResult(null, null);
+}
+
+/**
+ * 单次查询同时返回分支计数（local/remote）、基准分支 `baseBranch`/`baseRef` 与其目标 commit OID。
+ * 支持可选常驻 Rust 加速引擎，失败或不支持时自动回退至单条 `git for-each-ref`。
+ *
+ * @param {string} repoCwd Repository 或 Worktree 目录路径
+ * @param {Array<{ branch?: string | null, isDetached?: boolean, isMain?: boolean, isBare?: boolean }>} [worktrees=[]] Worktree 列表
+ * @param {{ remotes?: string[], timeoutMs?: number, runGitRead?: typeof runGitRead, rustEngine?: { queryBranchesAndBase?: Function } | null, preloadedRefsResult?: { exitCode: number, stdoutText: string } | null }} [options] 查询选项
+ * @returns {Promise<{ branchCounts: { local: number, remote: number }, baseBranch: string | null, baseRef: string | null, baseOid: string | null }>} 汇总结果
+ */
+export async function inspectRefsAndBaseBranch(repoCwd, worktrees = [], options = {}) {
+  const runReadFn = options.runGitRead ?? runGitRead;
+  const timeoutMs = options.timeoutMs;
+  const resolvedRemotes = Array.isArray(options.remotes)
+    ? options.remotes
+    : await queryRemotes(repoCwd, { timeoutMs, runGitRead: runReadFn }).catch(() => []);
+
+  if (!options.runGitRead && !options.preloadedRefsResult && options.rustEngine && typeof options.rustEngine.queryBranchesAndBase === 'function') {
+    const fast = await options.rustEngine.queryBranchesAndBase(repoCwd, {
+      remotes: resolvedRemotes,
+      worktrees,
+      timeoutMs,
+    });
+    if (fast) {
+      return fast;
+    }
+  }
+
+  const refsResult = options.preloadedRefsResult ?? await runReadFn(
+    ['for-each-ref', '--format=%(refname)%1f%(symref)%1f%(objectname)', 'refs/heads', 'refs/remotes'],
+    {
+      cwd: repoCwd,
+      allowNonZero: true,
+      timeoutMs,
+    },
+  );
+
+  if (refsResult.exitCode !== 0) {
+    return {
+      branchCounts: { local: 0, remote: 0 },
+      baseBranch: null,
+      baseRef: null,
+      baseOid: null,
+    };
+  }
+  return resolveRefsAndBaseBranchFromOutput(refsResult.stdoutText, worktrees, resolvedRemotes);
+}
+
+/**
+ * 按规格 4.4 的 6 步优先级推断仓库基准分支 `baseBranch`，并按本地优先原则确定比对基准 `baseRef`。
+ * 确定 `baseBranch` 后始终优先使用本地 `refs/heads/<baseBranch>`，仅在本地不存在时回退为远端引用。
+ *
+ * @param {string} repoCwd Repository 或 Worktree 目录路径
+ * @param {Array<{ branch?: string | null, isDetached?: boolean, isMain?: boolean, isBare?: boolean }>} [worktrees=[]] Worktree 列表
+ * @param {{ remotes?: string[], timeoutMs?: number, runGitRead?: typeof runGitRead, rustEngine?: { queryBranchesAndBase?: Function } | null }} [options] 查询选项
+ * @returns {Promise<{ baseBranch: string | null, baseRef: string | null }>} 基准分支短名与完整引用名
+ */
+export async function detectBaseBranch(repoCwd, worktrees = [], options = {}) {
+  const { baseBranch, baseRef } = await inspectRefsAndBaseBranch(repoCwd, worktrees, options);
+  return { baseBranch, baseRef };
 }
 
 /**
@@ -1128,68 +1273,103 @@ function countUniqueDirtyFiles(changes) {
   return paths.size;
 }
 
-async function queryLastCommitMeta(repoCwd, headOid, runReadFn, timeoutMs) {
-  if (isZeroOid(headOid)) {
-    return { lastCommitSubject: null, lastCommitTime: null };
+async function queryLastCommitMetaBatch(repoCwd, oids, { preloadedCommitsByOid = null, customRunRead = null, rustEngine = null, timeoutMs } = {}) {
+  const result = new Map();
+  const missingOids = [];
+  const seen = new Set();
+
+  for (const oid of oids) {
+    if (isZeroOid(oid) || seen.has(oid)) {
+      continue;
+    }
+    seen.add(oid);
+    const preloaded = preloadedCommitsByOid?.get(oid);
+    if (preloaded) {
+      result.set(oid, preloaded);
+    } else {
+      missingOids.push(oid);
+    }
   }
-  const result = await runReadFn(
-    buildGitArgs('log', { flags: ['-1', '--format=%at%x1f%s'], refs: [headOid] }),
+
+  if (missingOids.length === 0) {
+    return result;
+  }
+
+  if (!customRunRead && rustEngine && typeof rustEngine.queryLastCommits === 'function') {
+    const fast = await rustEngine.queryLastCommits(repoCwd, missingOids, { timeoutMs });
+    if (fast) {
+      for (const [oid, meta] of fast.entries()) {
+        result.set(oid, meta);
+      }
+      const stillMissing = missingOids.filter((oid) => !result.has(oid));
+      if (stillMissing.length === 0) {
+        return result;
+      }
+      missingOids.length = 0;
+      missingOids.push(...stillMissing);
+    }
+  }
+
+  const runReadFn = customRunRead ?? runGitRead;
+  const showRes = await runReadFn(
+    buildGitArgs('show', { flags: ['-s', '--format=%H%x1f%at%x1f%s'], refs: missingOids }),
     { cwd: repoCwd, allowNonZero: true, timeoutMs },
   );
-  if (result.exitCode !== 0 || !result.stdoutText.trim()) {
-    return { lastCommitSubject: null, lastCommitTime: null };
+  if (showRes.exitCode === 0 && showRes.stdoutText) {
+    for (const line of showRes.stdoutText.split(/\r?\n/)) {
+      if (!line) continue;
+      const parts = line.split('\x1f');
+      const fullOid = (parts[0] ?? '').trim();
+      if (!fullOid) continue;
+      const timeVal = Number.parseInt(parts[1] ?? '', 10);
+      result.set(fullOid, {
+        lastCommitTime: Number.isFinite(timeVal) ? timeVal : null,
+        lastCommitSubject: parts.slice(2).join('\x1f') || null,
+      });
+    }
   }
-  const raw = result.stdoutText.replace(/\r?\n$/, '');
-  const sepIndex = raw.indexOf('\x1f');
-  if (sepIndex === -1) {
-    return { lastCommitSubject: raw || null, lastCommitTime: null };
-  }
-  const timeVal = Number.parseInt(raw.slice(0, sepIndex), 10);
-  return {
-    lastCommitTime: Number.isFinite(timeVal) ? timeVal : null,
-    lastCommitSubject: raw.slice(sepIndex + 1) || null,
-  };
+  return result;
 }
 
-async function queryMergeMetrics(repoCwd, headOid, baseRef, runReadFn, timeoutMs) {
+async function queryMergeMetrics(repoCwd, headOid, baseRef, runReadFn, timeoutMs, baseOid = null) {
   if (!baseRef || isZeroOid(headOid)) {
     return { unmergedCommits: null, isMergedIntoBase: null };
   }
-  const [ancestorRes, countRes] = await Promise.all([
-    runReadFn(
-      buildGitArgs('merge-base', { flags: ['--is-ancestor'], refs: [headOid, baseRef] }),
-      { cwd: repoCwd, allowExitCodes: [0, 1], allowNonZero: true, timeoutMs },
-    ),
-    runReadFn(
-      buildGitArgs('rev-list', { flags: ['--count'], refs: [`${baseRef}..${headOid}`] }),
-      { cwd: repoCwd, allowNonZero: true, timeoutMs },
-    ),
-  ]);
-  const isMergedIntoBase = ancestorRes.exitCode === 0
-    ? true
-    : ancestorRes.exitCode === 1
-      ? false
-      : null;
-  const unmergedCommits = countRes.exitCode === 0
-    ? (Number.parseInt(countRes.stdoutText.trim(), 10) || 0)
-    : null;
-  return { unmergedCommits, isMergedIntoBase };
+  if (baseOid && headOid === baseOid) {
+    return { unmergedCommits: 0, isMergedIntoBase: true };
+  }
+  const countRes = await runReadFn(
+    buildGitArgs('rev-list', { flags: ['--count'], refs: [`${baseRef}..${headOid}`] }),
+    { cwd: repoCwd, allowNonZero: true, timeoutMs },
+  );
+  if (countRes.exitCode !== 0) {
+    return { unmergedCommits: null, isMergedIntoBase: null };
+  }
+  const unmergedCommits = Number.parseInt(countRes.stdoutText.trim(), 10) || 0;
+  return {
+    unmergedCommits,
+    isMergedIntoBase: unmergedCommits === 0,
+  };
 }
 
 /**
  * 批量汇总同仓全部 Worktree（含 `prunable`）的状态、脏改动、冲突态、上游计数与相对 `baseRef` 的待合并提交数。
- * 跳过 `prunable` 工作树的 `git status` 子进程；所有 Git 读操作走全局有界并发池。
+ * 跳过 `prunable` 工作树的 `git status` 子进程；合并 `lastCommitMeta` 为单次批量查询；所有 Git 读操作走全局有界并发池。
  *
  * @param {string} repoCwd Repository 查询目录（通常为主工作树或当前工作树）
  * @param {Array<object>} discoveredWorktrees `discoverRepositories` 返回的 `worktrees` 列表
  * @param {{
  *   baseBranch?: string | null,
  *   baseRef?: string | null,
+ *   baseOid?: string | null,
  *   conversationWorktreePath?: string | null,
  *   selectedWorktreePath?: string | null,
  *   stashPopWorktreeKeys?: Set<string> | null,
+ *   preloadedByKey?: Map<string, object> | null,
+ *   preloadedCommitsByOid?: Map<string, { lastCommitSubject: string | null, lastCommitTime: number | null }> | null,
  *   timeoutMs?: number,
  *   runGitRead?: typeof runGitRead,
+ *   rustEngine?: object | null,
  * }} [options] 汇总选项
  * @returns {Promise<Array<object>>} WorktreeSummary 列表
  */
@@ -1197,17 +1377,30 @@ export async function queryWorktreesOverview(repoCwd, discoveredWorktrees = [], 
   const {
     baseBranch = null,
     baseRef = null,
+    baseOid = null,
     conversationWorktreePath = null,
     selectedWorktreePath = null,
     stashPopWorktreeKeys = null,
+    preloadedCommitsByOid = null,
     timeoutMs,
     runGitRead: customRunRead,
+    rustEngine = null,
   } = options;
   const preloadedByKey = options.preloadedByKey ?? null;
   const runReadFn = customRunRead ?? runGitRead;
 
   const conversationKey = conversationWorktreePath ? toPathKey(conversationWorktreePath) : null;
   const selectedKey = selectedWorktreePath ? toPathKey(selectedWorktreePath) : null;
+
+  const activeOids = (discoveredWorktrees || [])
+    .filter((wt) => wt && !wt.prunable && !isZeroOid(wt.headOid))
+    .map((wt) => wt.headOid);
+  const lastCommitMetaPromise = queryLastCommitMetaBatch(repoCwd, activeOids, {
+    preloadedCommitsByOid,
+    customRunRead,
+    rustEngine,
+    timeoutMs,
+  });
 
   return Promise.all((discoveredWorktrees || []).map(async (wt) => {
     const wtKey = wt.pathKey ?? toPathKey(wt.path);
@@ -1249,7 +1442,7 @@ export async function queryWorktreesOverview(repoCwd, discoveredWorktrees = [], 
     const statusPromise = preloaded
       ? Promise.resolve(preloaded.statusResult)
       : dirExists
-        ? queryWorktreeStatus(wt.path, { timeoutMs, runGitRead: runReadFn })
+        ? queryWorktreeStatus(wt.path, { timeoutMs, runGitRead: customRunRead, rustEngine })
         : Promise.resolve({
           branchInfo: {
             headOid: isZeroOid(wt.headOid) ? null : wt.headOid,
@@ -1274,12 +1467,14 @@ export async function queryWorktreesOverview(repoCwd, discoveredWorktrees = [], 
         ? detectInProgressOp(wt.gitDir)
         : Promise.resolve(null);
 
-    const [statusResult, detectedOp, lastCommitMeta, mergeMetrics] = await Promise.all([
+    const [statusResult, detectedOp, metaMap, mergeMetrics] = await Promise.all([
       statusPromise,
       opPromise,
-      queryLastCommitMeta(repoCwd, wt.headOid, runReadFn, timeoutMs),
-      queryMergeMetrics(repoCwd, wt.headOid, baseRef, runReadFn, timeoutMs),
+      lastCommitMetaPromise,
+      queryMergeMetrics(repoCwd, wt.headOid, baseRef, runReadFn, timeoutMs, baseOid),
     ]);
+    const lastCommitMeta = (!isZeroOid(wt.headOid) ? metaMap.get(wt.headOid) : null)
+      ?? { lastCommitSubject: null, lastCommitTime: null };
 
     const { branchInfo, changes } = statusResult;
     const inProgressOp = !dirExists
@@ -1529,6 +1724,8 @@ function buildWorkspaceKey(activeRepo) {
  *   maxStatusEntries?: number,
  *   timeoutMs?: number,
  *   runGitRead?: typeof runGitRead,
+ *   rustEngine?: object | null,
+ *   preDiscoveredRepos?: Array<object> | null,
  *   onActiveRepoDiscovered?: (activeDiscovery: object | null, discoveredRepos: object[]) => void,
  * }} [params] 快照请求参数
  * @returns {Promise<{
@@ -1552,16 +1749,20 @@ export async function discoverAndBuildSnapshotBase(params = {}) {
     maxStatusEntries = MAX_STATUS_ENTRIES,
     timeoutMs,
     runGitRead: customRunRead,
+    rustEngine = null,
+    preDiscoveredRepos = null,
     onActiveRepoDiscovered,
   } = params;
 
   const { scope, limit } = normalizeGraphOptions({ scope: graphScope, limit: graphLimit });
   const runReadFn = customRunRead ?? runGitRead;
 
-  const discovered = await discoverRepositories(workspaceUris, {
-    timeoutMs,
-    runGitRead: runReadFn,
-  });
+  const discovered = Array.isArray(preDiscoveredRepos)
+    ? preDiscoveredRepos
+    : await discoverRepositories(workspaceUris, {
+      timeoutMs,
+      runGitRead: runReadFn,
+    });
 
   if (discovered.length === 0) {
     onActiveRepoDiscovered?.(null, []);
@@ -1649,20 +1850,32 @@ export async function discoverAndBuildSnapshotBase(params = {}) {
     limit,
     isUnborn: true,
     timeoutMs,
-    runGitRead: runReadFn,
+    runGitRead: customRunRead,
+    rustEngine,
   });
 
+  const useRustRefs = !customRunRead && Boolean(rustEngine && typeof rustEngine.queryBranchesAndBase === 'function');
+  const fetchRawRefsCli = () => runReadFn(
+    ['for-each-ref', '--format=%(refname)%1f%(symref)%1f%(objectname)', 'refs/heads', 'refs/remotes'],
+    {
+      cwd: repoCwd,
+      allowNonZero: true,
+      timeoutMs,
+    },
+  );
+
+  let preloadedRefsResult = null;
   if (activeDiscovery.isBare) {
-    const [bareHead, repoRemotes, allGraph, counts] = await Promise.all([
+    const [bareHead, repoRemotes, allGraph, rawRefs] = await Promise.all([
       queryBareHeadMetadata(repoCwd, runReadFn, timeoutMs),
       queryRemotes(repoCwd, { timeoutMs, runGitRead: runReadFn }),
       scope === 'all' ? runAllGraph() : Promise.resolve(null),
-      queryBranchCounts(repoCwd, { timeoutMs, runGitRead: runReadFn }),
+      useRustRefs ? Promise.resolve(null) : fetchRawRefsCli(),
     ]);
     branchMeta = bareHead;
     remotes = repoRemotes;
     graph = allGraph;
-    branchCounts = counts;
+    preloadedRefsResult = rawRefs;
     changes = {
       conflicted: [],
       staged: [],
@@ -1670,25 +1883,30 @@ export async function discoverAndBuildSnapshotBase(params = {}) {
       truncated: false,
     };
   } else {
-    const [statusResult, repoRemotes, allGraph, op, stashPresent, counts] = await Promise.all([
+    const [statusResult, repoRemotes, allGraph, op, rawRefs] = await Promise.all([
       queryWorktreeStatus(effectiveWorktreePath, {
         maxEntries: maxStatusEntries,
         timeoutMs,
-        runGitRead: runReadFn,
+        runGitRead: customRunRead,
+        rustEngine,
       }),
       queryRemotes(repoCwd, { timeoutMs, runGitRead: runReadFn }),
       scope === 'all' ? runAllGraph() : Promise.resolve(null),
       detectInProgressOp(effectiveGitDir),
-      hasAutoStashEntry(effectiveWorktreePath, { timeoutMs, runGitRead: runReadFn }),
-      queryBranchCounts(repoCwd, { timeoutMs, runGitRead: runReadFn }),
+      useRustRefs ? Promise.resolve(null) : fetchRawRefsCli(),
     ]);
     branchMeta = statusResult.branchInfo;
     changes = statusResult.changes;
     remotes = repoRemotes;
     graph = allGraph;
     detectedOp = op;
-    autoStashFound = stashPresent;
-    branchCounts = counts;
+    preloadedRefsResult = rawRefs;
+    autoStashFound = await hasAutoStashEntry(effectiveWorktreePath, {
+      timeoutMs,
+      runGitRead: customRunRead,
+      gitCommonDir: activeDiscovery.gitCommonDir,
+      stashCount: branchMeta.stashCount,
+    });
   }
 
   const effectiveWtKey = effectiveWorktreePath ? toPathKey(effectiveWorktreePath) : null;
@@ -1699,35 +1917,63 @@ export async function discoverAndBuildSnapshotBase(params = {}) {
   const hasAutoStash = activeDiscovery.isBare ? false : Boolean(autoStashFound || hasStashPopFlag);
 
   const differsFromUpstream = Boolean(branchMeta.upstream) && (branchMeta.ahead > 0 || branchMeta.behind > 0);
-  const [resolvedGraph, mergeBase, baseInfo] = await Promise.all([
+  const [resolvedGraph, mergeBase, refsAndBase] = await Promise.all([
     graph ?? queryCommitGraph(repoCwd, {
       scope,
       limit,
       isUnborn: branchMeta.isUnborn,
       upstream: branchMeta.upstream,
       timeoutMs,
-      runGitRead: runReadFn,
+      runGitRead: customRunRead,
+      rustEngine,
     }),
     differsFromUpstream ? queryMergeBase(repoCwd, branchMeta.upstream, { timeoutMs, runGitRead: runReadFn }) : null,
-    activeDiscovery.isBare
-      ? Promise.resolve({ baseBranch: null, baseRef: null })
-      : detectBaseBranch(repoCwd, discoveredWorktrees, { remotes, timeoutMs, runGitRead: runReadFn }),
+    inspectRefsAndBaseBranch(repoCwd, activeDiscovery.isBare ? [] : discoveredWorktrees, {
+      remotes,
+      timeoutMs,
+      runGitRead: customRunRead,
+      rustEngine,
+      preloadedRefsResult,
+    }),
   ]);
+
+  branchCounts = refsAndBase.branchCounts;
+  const baseInfo = activeDiscovery.isBare
+    ? { baseBranch: null, baseRef: null, baseOid: null }
+    : {
+      baseBranch: refsAndBase.baseBranch,
+      baseRef: refsAndBase.baseRef,
+      baseOid: refsAndBase.baseOid,
+    };
 
   let worktrees = [];
   if (!activeDiscovery.isBare) {
     const preloadedByKey = effectiveWtKey
       ? new Map([[effectiveWtKey, { statusResult: { branchInfo: branchMeta, changes }, detectedOp }]])
       : null;
+    const preloadedCommitsByOid = new Map();
+    for (const commit of Array.isArray(resolvedGraph?.commits) ? resolvedGraph.commits : []) {
+      if (commit?.sha) {
+        preloadedCommitsByOid.set(commit.sha, {
+          lastCommitSubject: commit.subject ?? null,
+          lastCommitTime: typeof commit.timestamp === 'number' && Number.isFinite(commit.timestamp)
+            ? commit.timestamp
+            : null,
+        });
+      }
+    }
     worktrees = await queryWorktreesOverview(repoCwd, discoveredWorktrees, {
       baseBranch: baseInfo.baseBranch,
       baseRef: baseInfo.baseRef,
+      baseOid: baseInfo.baseOid,
       conversationWorktreePath,
       selectedWorktreePath: effectiveWorktreePath,
       stashPopWorktreeKeys,
       timeoutMs,
-      runGitRead: runReadFn,
+      runGitRead: customRunRead,
+      rustEngine,
       preloadedByKey,
+      preloadedCommitsByOid,
     });
   }
 
@@ -1846,7 +2092,7 @@ export function buildRepoOverviewFromStatus(repo, statusResult, { maxPreviewFile
 
 /**
  * 并行查询多个仓库的轻量变动与同步态势（并发度受 `runGitRead` 内置只读池限制）。
- * 裸仓直接返回零值摘要；单仓读取失败时仅在该仓条目记录 `error`，不阻塞其余仓库。
+ * 裸仓直接返回零值摘要；支持复用 `preloadedById` 缓存与可选 Rust 批量加速引擎；单仓读取失败时仅在该仓条目记录 `error`，不阻塞其余仓库。
  *
  * @param {{
  *   repos?: Array<Record<string, any>>,
@@ -1854,6 +2100,8 @@ export function buildRepoOverviewFromStatus(repo, statusResult, { maxPreviewFile
  *   maxStatusEntries?: number,
  *   timeoutMs?: number,
  *   runGitRead?: typeof runGitRead,
+ *   preloadedById?: Map<string, Record<string, any>> | null,
+ *   rustEngine?: { queryReposOverview?: Function, queryStatus?: Function } | null,
  * }} [params={}] 查询参数
  * @returns {Promise<{ repos: Array<Record<string, any>>, fetchedAt: number }>} 仓库态势汇总
  */
@@ -1864,10 +2112,82 @@ export async function queryReposOverview(params = {}) {
     maxStatusEntries = DEFAULT_OVERVIEW_STATUS_LIMIT,
     timeoutMs,
     runGitRead: customRunRead,
+    preloadedById = null,
+    rustEngine = null,
   } = params;
-  const runReadFn = customRunRead ?? runGitRead;
 
-  const items = await Promise.all(repos.map(async (repo) => {
+  const resolvedById = new Map();
+  const pendingRepos = [];
+  for (const repo of repos) {
+    if (!repo || repo.isBare || !repo.worktreePath) {
+      continue;
+    }
+    const cached = preloadedById instanceof Map ? preloadedById.get(repo.id) : null;
+    if (cached) {
+      resolvedById.set(repo.id, cached);
+    } else {
+      pendingRepos.push(repo);
+    }
+  }
+
+  let cliRepos = pendingRepos;
+  let triedRustBatch = false;
+  if (
+    pendingRepos.length > 0
+    && !customRunRead
+    && rustEngine
+    && typeof rustEngine.queryReposOverview === 'function'
+  ) {
+    triedRustBatch = true;
+    const fastBatch = await rustEngine.queryReposOverview(pendingRepos, {
+      maxPreviewFiles,
+      maxStatusEntries,
+      timeoutMs,
+    });
+    if (fastBatch && fastBatch.itemsById instanceof Map) {
+      for (const [id, item] of fastBatch.itemsById.entries()) {
+        resolvedById.set(id, item);
+      }
+      cliRepos = pendingRepos.filter((repo) => !resolvedById.has(repo.id));
+    }
+  }
+
+  await Promise.all(cliRepos.map(async (repo) => {
+    try {
+      const statusResult = await queryWorktreeStatus(repo.worktreePath, {
+        maxEntries: maxStatusEntries,
+        timeoutMs,
+        runGitRead: customRunRead,
+        rustEngine: triedRustBatch ? null : rustEngine,
+      });
+      resolvedById.set(repo.id, buildRepoOverviewFromStatus(repo, statusResult, { maxPreviewFiles }));
+    } catch (error) {
+      resolvedById.set(repo.id, {
+        id: repo.id,
+        name: repo.name || repo.id,
+        worktreePath: repo.worktreePath,
+        isBare: false,
+        branch: repo.branch ?? null,
+        isDetached: Boolean(repo.isDetached),
+        headOid: repo.headOid ?? null,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        conflictedCount: 0,
+        stagedCount: 0,
+        unstagedCount: 0,
+        untrackedCount: 0,
+        dirtyCount: 0,
+        hasConflict: false,
+        truncated: false,
+        previewFiles: [],
+        previewTruncated: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }));
+
+  const items = repos.map((repo) => {
     if (!repo || repo.isBare || !repo.worktreePath) {
       return {
         id: repo?.id ?? '',
@@ -1892,39 +2212,8 @@ export async function queryReposOverview(params = {}) {
         error: null,
       };
     }
-
-    try {
-      const statusResult = await queryWorktreeStatus(repo.worktreePath, {
-        maxEntries: maxStatusEntries,
-        timeoutMs,
-        runGitRead: runReadFn,
-      });
-      return buildRepoOverviewFromStatus(repo, statusResult, { maxPreviewFiles });
-    } catch (error) {
-      return {
-        id: repo.id,
-        name: repo.name || repo.id,
-        worktreePath: repo.worktreePath,
-        isBare: false,
-        branch: repo.branch ?? null,
-        isDetached: Boolean(repo.isDetached),
-        headOid: repo.headOid ?? null,
-        upstream: null,
-        ahead: 0,
-        behind: 0,
-        conflictedCount: 0,
-        stagedCount: 0,
-        unstagedCount: 0,
-        untrackedCount: 0,
-        dirtyCount: 0,
-        hasConflict: false,
-        truncated: false,
-        previewFiles: [],
-        previewTruncated: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
-  }));
+    return resolvedById.get(repo.id);
+  });
 
   return {
     repos: items,

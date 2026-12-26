@@ -205,6 +205,7 @@ export const createApiClient = (options = {}) => {
     fetchReposOverview: (params = {}, signal) => postRepoJson('/api/repos/overview', params, signal),
     ignorePattern: (params) => postRepoJson('/api/changes/ignore', params),
     unignorePattern: (params) => postRepoJson('/api/changes/unignore', params),
+    optimizeGitRepo: (params) => postRepoJson('/api/repo/optimize-git', params),
     savePreferences: (params) => postJson('/api/preferences', params),
     fetchPowertoolsStatus: (params = {}, signal) => postJson('/api/integrations/powertools', params, signal),
   };

@@ -8,25 +8,28 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd -P)"
 
 TARGET_DIR="${HOME}/.gemini/config/plugins/antigravity-git-worktree"
 MODE="copy"
+SKIP_NATIVE="${AG_SKIP_NATIVE_BUILD:-0}"
 
 usage() {
   cat <<'EOF'
-用法: install.sh [--target-dir <目录>] [--link | --uninstall] [-h|--help]
+用法: install.sh [--target-dir <目录>] [--link | --uninstall] [--no-native] [-h|--help]
 
 选项:
   --target-dir <目录>  目标插件安装目录
                        (默认: ~/.gemini/config/plugins/antigravity-git-worktree)
   --link               创建指向源码仓库的符号链接
   --uninstall          安全移除已安装的目录或符号链接
+  --no-native          跳过可选 Rust 只读加速引擎安装/编译（亦可设 AG_SKIP_NATIVE_BUILD=1）
   -h, --help           显示此帮助信息
 
-Usage: install.sh [--target-dir <dir>] [--link | --uninstall] [-h|--help]
+Usage: install.sh [--target-dir <dir>] [--link | --uninstall] [--no-native] [-h|--help]
 
 Options:
   --target-dir <dir>  Target plugin installation directory
                       (default: ~/.gemini/config/plugins/antigravity-git-worktree)
   --link              Create a symbolic link to the source repository
   --uninstall         Safely remove the installed directory or symbolic link
+  --no-native         Skip optional Rust read-only accelerator setup (or set AG_SKIP_NATIVE_BUILD=1)
   -h, --help          Show this help message
 EOF
 }
@@ -63,6 +66,10 @@ while [ "$#" -gt 0 ]; do
         exit 1
       fi
       MODE="uninstall"
+      shift
+      ;;
+    --no-native)
+      SKIP_NATIVE="1"
       shift
       ;;
     -h|--help)
@@ -298,12 +305,84 @@ fi
 mkdir -p "$(dirname "$NORMALIZED_TARGET")"
 remove_target_safely "$NORMALIZED_TARGET"
 
+resolve_native_asset_name() {
+  local os_name arch_name platform_key arch_key
+  os_name="$(uname -s)"
+  arch_name="$(uname -m)"
+  case "$os_name" in
+    Darwin) platform_key="darwin" ;;
+    Linux) platform_key="linux" ;;
+    *) return 1 ;;
+  esac
+  case "$arch_name" in
+    arm64|aarch64) arch_key="arm64" ;;
+    x86_64|amd64) arch_key="x64" ;;
+    *) return 1 ;;
+  esac
+  printf 'ag-git-engine-%s-%s\n' "$platform_key" "$arch_key"
+}
+
+NATIVE_STATUS_ZH=""
+NATIVE_STATUS_EN=""
+
+provision_native_engine() {
+  local base_dir="$1"
+  if [ "$SKIP_NATIVE" = "1" ] || [ "$SKIP_NATIVE" = "true" ]; then
+    NATIVE_STATUS_ZH="已跳过可选 Rust 只读加速引擎安装（将使用 Node.js + Git CLI 模式）。"
+    NATIVE_STATUS_EN="Skipped optional Rust read-only accelerator setup (using Node.js + Git CLI mode)."
+    return 0
+  fi
+
+  local asset_name=""
+  if ! asset_name="$(resolve_native_asset_name)"; then
+    NATIVE_STATUS_ZH="当前平台暂无预置 Rust 只读加速引擎，将自动使用 Node.js + Git CLI 模式运行。"
+    NATIVE_STATUS_EN="No prebuilt Rust read-only accelerator for this platform; running in Node.js + Git CLI mode."
+    return 0
+  fi
+
+  local bin_dir="${base_dir}/sidecars/panel/bin"
+  local dest_bin="${bin_dir}/${asset_name}"
+  local dev_bin="${REPO_ROOT}/native/git-read-engine/target/release/ag-git-engine"
+  local cargo_manifest="${REPO_ROOT}/native/git-read-engine/Cargo.toml"
+  mkdir -p "$bin_dir"
+
+  if [ ! -f "$dest_bin" ]; then
+    if [ -f "$dev_bin" ]; then
+      cp -p "$dev_bin" "$dest_bin" || true
+    elif command -v cargo >/dev/null 2>&1 && [ -f "$cargo_manifest" ]; then
+      echo "正在本地编译可选 Rust 只读加速引擎（首次编译可能需要 1–2 分钟）..." >&2
+      if cargo build --release --manifest-path "$cargo_manifest" >&2; then
+        [ -f "$dev_bin" ] && cp -p "$dev_bin" "$dest_bin" || true
+      fi
+    elif command -v curl >/dev/null 2>&1; then
+      local url="https://github.com/Ive4/antigravity-git-worktree/releases/latest/download/${asset_name}"
+      curl -fsSL --connect-timeout 5 --max-time 25 -o "${dest_bin}.tmp" "$url" 2>/dev/null \
+        && mv "${dest_bin}.tmp" "$dest_bin" \
+        || rm -f "${dest_bin}.tmp"
+    fi
+  fi
+
+  if [ -f "$dest_bin" ]; then
+    chmod +x "$dest_bin" 2>/dev/null || true
+    if [ "$(uname -s)" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
+      xattr -d com.apple.quarantine "$dest_bin" 2>/dev/null || true
+    fi
+    NATIVE_STATUS_ZH="⚡ 已启用可选 Rust (gix) 只读加速引擎：${dest_bin}"
+    NATIVE_STATUS_EN="Enabled optional Rust (gix) read-only accelerator: ${dest_bin}"
+  else
+    NATIVE_STATUS_ZH="未安装 Rust 加速二进制，将自动使用 Node.js + Git CLI 模式运行。"
+    NATIVE_STATUS_EN="Rust accelerator binary not installed; falling back automatically to Node.js + Git CLI mode."
+  fi
+  return 0
+}
+
 if [ "$MODE" = "link" ]; then
   ln -s "$REPO_ROOT" "$NORMALIZED_TARGET"
+  provision_native_engine "$REPO_ROOT"
   RESTARTED_PID="$(stop_sidecar_pid "$RUNNING_PID" "${NORMALIZED_TARGET}/.sidecar.pid")"
   print_install_summary \
-    "已创建 \"Git Graph\" (antigravity-git-worktree) 符号链接：${NORMALIZED_TARGET} -> ${REPO_ROOT}" \
-    "Linked 'Git Graph' (antigravity-git-worktree) symlink: ${NORMALIZED_TARGET} -> ${REPO_ROOT}" \
+    "已创建 \"Git Graph\" (antigravity-git-worktree) 符号链接：${NORMALIZED_TARGET} -> ${REPO_ROOT}${NATIVE_STATUS_ZH:+$'\n'$NATIVE_STATUS_ZH}" \
+    "Linked 'Git Graph' (antigravity-git-worktree) symlink: ${NORMALIZED_TARGET} -> ${REPO_ROOT}${NATIVE_STATUS_EN:+$'\n'$NATIVE_STATUS_EN}" \
     "$WAS_ALREADY_INSTALLED" \
     "$RESTARTED_PID"
   exit 0
@@ -313,18 +392,19 @@ mkdir -p "$NORMALIZED_TARGET"
 cp -p "${REPO_ROOT}/plugin.json" "${NORMALIZED_TARGET}/plugin.json"
 copy_filtered_dir "${REPO_ROOT}/assets" "${NORMALIZED_TARGET}/assets"
 copy_filtered_dir "${REPO_ROOT}/sidecars/panel" "${NORMALIZED_TARGET}/sidecars/panel"
+provision_native_engine "$NORMALIZED_TARGET"
 
 RESTARTED_PID="$(stop_sidecar_pid "$RUNNING_PID" "${NORMALIZED_TARGET}/.sidecar.pid")"
 if [ "$WAS_ALREADY_INSTALLED" -eq 1 ]; then
   print_install_summary \
-    "已更新 \"Git Graph\" (antigravity-git-worktree)：${NORMALIZED_TARGET}" \
-    "Updated 'Git Graph' (antigravity-git-worktree) at: ${NORMALIZED_TARGET}" \
+    "已更新 \"Git Graph\" (antigravity-git-worktree)：${NORMALIZED_TARGET}${NATIVE_STATUS_ZH:+$'\n'$NATIVE_STATUS_ZH}" \
+    "Updated 'Git Graph' (antigravity-git-worktree) at: ${NORMALIZED_TARGET}${NATIVE_STATUS_EN:+$'\n'$NATIVE_STATUS_EN}" \
     1 \
     "$RESTARTED_PID"
 else
   print_install_summary \
-    "已将 \"Git Graph\" (antigravity-git-worktree) 安装至：${NORMALIZED_TARGET}" \
-    "Installed 'Git Graph' (antigravity-git-worktree) to: ${NORMALIZED_TARGET}" \
+    "已将 \"Git Graph\" (antigravity-git-worktree) 安装至：${NORMALIZED_TARGET}${NATIVE_STATUS_ZH:+$'\n'$NATIVE_STATUS_ZH}" \
+    "Installed 'Git Graph' (antigravity-git-worktree) to: ${NORMALIZED_TARGET}${NATIVE_STATUS_EN:+$'\n'$NATIVE_STATUS_EN}" \
     0 \
     "$RESTARTED_PID"
 fi

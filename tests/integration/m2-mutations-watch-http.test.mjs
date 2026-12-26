@@ -1378,12 +1378,20 @@ test('集成测试：切分支防吞事件、watcher 合并与目录噪声过滤
   const s0 = (await postApi(server.url, '/api/snapshot', { workspaceUris: [repoUri] })).json.data;
   const revBefore = s0.revision;
 
-  const snapPromise = postApi(server.url, '/api/snapshot', { workspaceUris: [repoUri] });
-  // 在快照执行 Git 读命令期间模拟外部切分支触发事件总线递增
-  setTimeout(() => {
-    server.runtime.eventBus.bumpRevision();
-  }, 15);
-  const s1 = (await snapPromise).json.data;
+  // 在快照执行期间（watcher.setTarget 回调时，介于锁定基准版本与读取结束版本之间）确定性模拟外部切分支触发事件总线递增
+  const originalSetTarget = server.runtime.watcher.setTarget.bind(server.runtime.watcher);
+  let bumpedDuringSnapshot = false;
+  server.runtime.watcher.setTarget = (...args) => {
+    const res = originalSetTarget(...args);
+    if (!bumpedDuringSnapshot) {
+      bumpedDuringSnapshot = true;
+      server.runtime.watcher.setTarget = originalSetTarget;
+      server.runtime.eventBus.bumpRevision();
+    }
+    return res;
+  };
+  const s1 = (await postApi(server.url, '/api/snapshot', { workspaceUris: [repoUri] })).json.data;
+  assert.equal(bumpedDuringSnapshot, true, '测试钩子应在快照查询窗口内触发一次事件总线递增');
   assert.equal(
     s1.revision,
     revBefore,
