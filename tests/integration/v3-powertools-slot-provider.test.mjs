@@ -7,6 +7,9 @@ import readline from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createSlotProviderHandler } from '../../sidecars/panel/powertools-slot-provider.mjs';
+import { startStandaloneServer } from '../../sidecars/panel/main.mjs';
+import { toFileUri } from '../../sidecars/panel/backend/discovery.mjs';
+import { readFreshHostFocusRequest, resolveSharedHostFocusPath } from '../../sidecars/panel/backend/host-focus.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, '..', '..');
@@ -360,3 +363,138 @@ test('powertools-slot-provider NDJSON stdio subprocess round-trip works end-to-e
 
   child.stdin.end();
 });
+
+test('open-panel focus handoff selects clicked repo on cold load, wakes warm events/wait, preserves manual switch, and ignores unrelated workspace', async (t) => {
+  const fx = await createMultiRepoFixture();
+  t.after(fx.cleanup);
+
+  const repoC = path.join(fx.root, 'repo-c');
+  await fs.mkdir(repoC, { recursive: true });
+  git(repoC, ['init', '-b', 'main']);
+  git(repoC, ['config', 'user.name', 'Test User']);
+  git(repoC, ['config', 'user.email', 'test@example.com']);
+  await fs.writeFile(path.join(repoC, 'README.md'), '# repo-c\n', 'utf8');
+  git(repoC, ['add', 'README.md']);
+  git(repoC, ['commit', '-m', 'chore: init repo-c']);
+
+  const subDirB = path.join(fx.repoB, 'packages', 'app');
+  await fs.mkdir(subDirB, { recursive: true });
+
+  const dataDir = path.join(fx.root, 'shared-data');
+  const focusFilePath = resolveSharedHostFocusPath({ dataDir });
+  const workspacePaths = [fx.repoA, fx.repoB];
+  const workspaceUris = workspacePaths.map((p) => toFileUri(p));
+
+  const handler = createSlotProviderHandler({ prefsPath: fx.prefsPath, focusFilePath });
+  const server = await startStandaloneServer({
+    port: 0,
+    workspacePaths,
+    preferencesPath: path.join(fx.root, 'server-prefs.json'),
+    hostFocusPath: focusFilePath,
+  });
+  t.after(() => server.close());
+
+  const postApi = async (route, body) => {
+    const res = await fetch(`${server.url}${route}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: server.url,
+      },
+      body: JSON.stringify(body),
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.ok, true, JSON.stringify(json));
+    return json.data;
+  };
+
+  // 1. open-panel with repoB writes host-focus.json
+  const openRes1 = await handler({
+    id: 201,
+    op: 'action',
+    slot: 'overview',
+    actionId: 'open-panel',
+    rowId: fx.repoB,
+    workspacePaths,
+    dataDir,
+    language: 'zh-CN',
+  });
+  assert.equal(openRes1.ok, true);
+  const focus1 = await readFreshHostFocusRequest({ filePath: focusFilePath });
+  assert.ok(focus1?.nonce);
+  assert.equal(focus1.worktreePath, fx.repoB);
+
+  // 2. Cold /api/snapshot selects repoB and returns hostFocusApplied + hostFocusNonce
+  const coldSnap = await postApi('/api/snapshot', { workspaceUris, allowCached: true });
+  assert.equal(coldSnap.activeRepo.worktreePath, fx.repoB);
+  assert.equal(coldSnap.hostFocusNonce, focus1.nonce);
+  assert.equal(coldSnap.hostFocusApplied?.repoId, coldSnap.activeRepo.id);
+
+  // Manual switch back to repoA with lastHostFocusNonce stays on repoA
+  const repoASummary = coldSnap.repositories.find((r) => r.worktreePath === fx.repoA);
+  const repoBSummary = coldSnap.repositories.find((r) => r.worktreePath === fx.repoB);
+  assert.ok(repoASummary && repoBSummary);
+  const manualSnap = await postApi('/api/snapshot', {
+    workspaceUris,
+    selectedRepoId: repoASummary.id,
+    lastHostFocusNonce: focus1.nonce,
+    allowCached: true,
+  });
+  assert.equal(manualSnap.activeRepo.id, repoASummary.id);
+  assert.equal(manualSnap.hostFocusApplied, undefined);
+
+  // 3. Warm switch via subdirectory rowId under repoB wakes /api/events/wait and switches snapshot to repoB
+  const openRes2 = await handler({
+    id: 202,
+    op: 'action',
+    slot: 'overview',
+    actionId: 'open-panel',
+    rowId: subDirB,
+    workspacePaths,
+    dataDir,
+    language: 'zh-CN',
+  });
+  assert.equal(openRes2.ok, true);
+  const focus2 = await readFreshHostFocusRequest({ filePath: focusFilePath });
+  assert.ok(focus2?.nonce && focus2.nonce !== focus1.nonce);
+  assert.equal(focus2.worktreePath, fx.repoB);
+
+  const waitRes = await postApi('/api/events/wait', {
+    workspaceKey: manualSnap.workspaceKey,
+    sinceRevision: manualSnap.revision,
+    lastHostFocusNonce: focus1.nonce,
+    timeoutMs: 1500,
+  });
+  assert.equal(waitRes.refresh, 'full');
+
+  const warmSnap = await postApi('/api/snapshot', {
+    workspaceUris,
+    selectedRepoId: repoASummary.id,
+    lastHostFocusNonce: focus1.nonce,
+    allowCached: true,
+  });
+  assert.equal(warmSnap.activeRepo.id, repoBSummary.id);
+  assert.equal(warmSnap.hostFocusNonce, focus2.nonce);
+  assert.equal(warmSnap.hostFocusApplied?.repoId, repoBSummary.id);
+
+  // 4. Subsequent manual switch with new nonce stays on repoA
+  const afterWarmManual = await postApi('/api/snapshot', {
+    workspaceUris,
+    selectedRepoId: repoASummary.id,
+    lastHostFocusNonce: focus2.nonce,
+    allowCached: true,
+  });
+  assert.equal(afterWarmManual.activeRepo.id, repoASummary.id);
+  assert.equal(afterWarmManual.hostFocusApplied, undefined);
+
+  // 5. Unrelated workspace (repoC) stays on repoC with hostFocusNonce set and no hostFocusApplied
+  const unrelatedSnap = await postApi('/api/snapshot', {
+    workspaceUris: [toFileUri(repoC)],
+    allowCached: true,
+  });
+  assert.equal(unrelatedSnap.activeRepo.worktreePath, repoC);
+  assert.equal(unrelatedSnap.hostFocusNonce, focus2.nonce);
+  assert.equal(unrelatedSnap.hostFocusApplied, undefined);
+});
+

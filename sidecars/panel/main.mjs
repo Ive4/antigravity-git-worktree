@@ -9,6 +9,7 @@ import { normalizeFsPath, toFileUri, toPathKey } from './backend/discovery.mjs';
 import { createEventBus } from './backend/event-bus.mjs';
 import { AppError, ERROR_CODES } from './backend/git-runner.mjs';
 import { createMockFixtureStore } from './backend/mock-fixture.mjs';
+import { createHostFocusWatcher, resolveSharedHostFocusPath } from './backend/host-focus.mjs';
 import { createPreferencesStore } from './backend/preferences.mjs';
 import { createRustReadEngine } from './backend/rust-engine.mjs';
 import { createWatcherPool } from './backend/watcher.mjs';
@@ -402,6 +403,18 @@ function createCoreRuntime(options = {}) {
   });
   const mockFixture = createMockFixtureStore({ eventBus });
 
+  const resolvedHostFocusPath = options.hostFocusPath !== undefined
+    ? (options.hostFocusPath || '')
+    : (options.preferencesPath ? '' : resolveSharedHostFocusPath());
+  const hostFocusWatcher = resolvedHostFocusPath
+    ? createHostFocusWatcher({
+        filePath: resolvedHostFocusPath,
+        onFocusChange: () => {
+          eventBus.bumpRevision({ refresh: 'full' });
+        },
+      })
+    : null;
+
   router = createApiRouter({
     eventBus,
     watcher,
@@ -414,6 +427,7 @@ function createCoreRuntime(options = {}) {
     pluginUpdater: options.pluginUpdater,
     onAfterPluginUpdateApplied: options.onAfterPluginUpdateApplied,
     rustEngine,
+    hostFocusPath: resolvedHostFocusPath,
   });
 
   return {
@@ -424,6 +438,7 @@ function createCoreRuntime(options = {}) {
     router,
     rustEngine,
     close: () => {
+      hostFocusWatcher?.close?.();
       watcher.close();
       eventBus.dispose();
       rustEngine?.close?.();
@@ -438,6 +453,7 @@ function createCoreRuntime(options = {}) {
  * @param {{
  *   loadSdk?: typeof loadSidecarSdk,
  *   preferencesPath?: string,
+ *   hostFocusPath?: string,
  *   publicDir?: string,
  *   fixture?: string | null,
  *   watcherOptions?: object,
@@ -455,6 +471,7 @@ export async function startSidecarServer(options = {}) {
   const publicDir = options.publicDir ?? PUBLIC_DIR;
   const runtime = createCoreRuntime({
     preferencesPath: options.preferencesPath,
+    hostFocusPath: options.hostFocusPath,
     defaultWorkspaceUris: [],
     isStandalone: false,
     watcherOptions: options.watcherOptions,
@@ -541,6 +558,7 @@ export async function startSidecarServer(options = {}) {
  *   workspacePaths?: string[],
  *   defaultWorkspaceUris?: string[],
  *   preferencesPath?: string,
+ *   hostFocusPath?: string,
  *   publicDir?: string,
  *   fixture?: string | null,
  *   watcherOptions?: object,
@@ -561,6 +579,7 @@ export async function startStandaloneServer(options = {}) {
 
   const runtime = createCoreRuntime({
     preferencesPath: options.preferencesPath,
+    hostFocusPath: options.hostFocusPath,
     defaultWorkspaceUris,
     isStandalone: true,
     watcherOptions: options.watcherOptions,

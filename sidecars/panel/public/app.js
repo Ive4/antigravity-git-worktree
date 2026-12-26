@@ -541,6 +541,7 @@ const bootstrapPanel = () => {
     workspaceUris: [],
     selectedRepoId: null,
     selectedWorktreePath: null,
+    lastHostFocusNonce: null,
     worktreeSwitchPending: false,
     graphScope: null,
     graphLimit: INITIAL_GRAPH_LIMIT,
@@ -3386,6 +3387,7 @@ const bootstrapPanel = () => {
                 workspaceKey: state.snapshot.workspaceKey,
                 sinceRevision: state.revision,
                 timeoutMs: EVENTS_WAIT_TIMEOUT_MS,
+                ...(state.lastHostFocusNonce ? { lastHostFocusNonce: state.lastHostFocusNonce } : {}),
               },
               controller.signal,
             );
@@ -3509,6 +3511,9 @@ const bootstrapPanel = () => {
     if (state.graphScope) {
       payload.graphScope = state.graphScope;
     }
+    if (state.lastHostFocusNonce) {
+      payload.lastHostFocusNonce = state.lastHostFocusNonce;
+    }
 
     let nextSnapshot;
     try {
@@ -3533,6 +3538,22 @@ const bootstrapPanel = () => {
 
     if (reqSeq !== snapshotRequestSeq) return false;
 
+    if (typeof nextSnapshot?.hostFocusNonce === 'string' && nextSnapshot.hostFocusNonce) {
+      state.lastHostFocusNonce = nextSnapshot.hostFocusNonce;
+    }
+    const hostFocusApplied = nextSnapshot?.hostFocusApplied && typeof nextSnapshot.hostFocusApplied === 'object'
+      ? nextSnapshot.hostFocusApplied
+      : null;
+    if (hostFocusApplied) {
+      state.selectedWorktreePath = hostFocusApplied.selectedWorktreePath ?? null;
+      state.peekRepoId = null;
+      state.reposOnlyDirty = false;
+      headerView.closeMenus();
+      branchPicker.close();
+      closeIgnorePopover();
+      graphView.closeOverlays();
+    }
+
     const prevRepo = state.snapshot?.activeRepo;
     const nextRepo = nextSnapshot?.activeRepo;
     const nextRepoId = nextRepo?.id ?? null;
@@ -3540,7 +3561,8 @@ const bootstrapPanel = () => {
 
     // Review Focus #5: 若请求的 selectedWorktreePath 已失效，后端回退至对话 Worktree，前端同步清空避免死循环
     if (
-      requestedWorktreePath
+      !hostFocusApplied
+      && requestedWorktreePath
       && nextRepo?.worktreePath
       && normalizeComparePath(requestedWorktreePath) !== normalizeComparePath(nextRepo.worktreePath)
       && state.selectedWorktreePath === requestedWorktreePath
@@ -3626,6 +3648,9 @@ const bootstrapPanel = () => {
     }
 
     renderAll();
+    if (hostFocusApplied) {
+      reposSectionEl?.querySelector?.('.gw-repo-dock-row.is-selected')?.scrollIntoView?.({ block: 'nearest' });
+    }
     restartEventsWaitLoop();
 
     if (Array.isArray(nextSnapshot?.repositories) && nextSnapshot.repositories.length > 1) {

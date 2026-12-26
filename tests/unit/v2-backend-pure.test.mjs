@@ -39,6 +39,13 @@ import {
   detectPowertoolsIntegration,
   parsePowertoolsVersion,
 } from '../../sidecars/panel/backend/powertools-detect.mjs';
+import {
+  HOST_FOCUS_TTL_MS,
+  readFreshHostFocusRequest,
+  resolveHostFocusSelection,
+  resolveSharedHostFocusPath,
+  writeHostFocusRequest,
+} from '../../sidecars/panel/backend/host-focus.mjs';
 
 test('V2 新增 4 个错误码均映射为 HTTP 409', () => {
   const newCodes = [
@@ -647,4 +654,85 @@ test('V2.2: normalizeIgnorePattern, appendIgnoreLineContent, and removeIgnoreLin
   assert.deepEqual(removeIgnoreLineContent('a\r\n*.log\r\nb\r\n*.log\r\n', '*.log'), { content: 'a\r\n*.log\r\nb\r\n', removed: true, isEmpty: false });
   assert.deepEqual(removeIgnoreLineContent('dist/\n', '*.log'), { content: 'dist/\n', removed: false, isEmpty: false });
 });
+
+test('host-focus.mjs: resolves shared path, enforces atomic write/TTL/corrupt checks, and matches repos/worktrees/subdirectories', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agw-focus-unit-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const homePath = resolveSharedHostFocusPath({ homeDir: tmpDir });
+  assert.equal(homePath, path.join(tmpDir, '.gemini', 'antigravity', 'plugin_data', 'antigravity-git-worktree', 'host-focus.json'));
+  const customDataDir = path.join(tmpDir, 'custom-data');
+  assert.equal(resolveSharedHostFocusPath({ dataDir: customDataDir }), path.join(customDataDir, 'host-focus.json'));
+
+  const filePath = path.join(tmpDir, 'host-focus.json');
+  assert.equal(await writeHostFocusRequest({}, { filePath }), null);
+
+  const now = 1_700_000_000_000;
+  const written = await writeHostFocusRequest(
+    { repoId: 'id-b', worktreePath: path.join(tmpDir, 'repo-b'), gitCommonDir: path.join(tmpDir, 'repo-b', '.git') },
+    { filePath, now },
+  );
+  assert.ok(written?.nonce);
+  assert.equal(written.version, 1);
+
+  const fresh = await readFreshHostFocusRequest({ filePath, now: now + 1000 });
+  assert.equal(fresh?.nonce, written.nonce);
+  assert.equal(fresh?.repoId, 'id-b');
+  assert.equal(await readFreshHostFocusRequest({ filePath, now: now + HOST_FOCUS_TTL_MS + 1 }), null);
+  assert.equal(await readFreshHostFocusRequest({ filePath, now: now - 6000 }), null);
+
+  fs.writeFileSync(filePath, '{corrupt', 'utf8');
+  assert.equal(await readFreshHostFocusRequest({ filePath, now }), null);
+  assert.equal(await readFreshHostFocusRequest({ filePath: path.join(tmpDir, 'missing.json'), now }), null);
+
+  const repoA = path.join(tmpDir, 'repo-a');
+  const wtA = path.join(tmpDir, 'repo-a-wt');
+  const repoB = path.join(tmpDir, 'repo-b');
+  const repoC = path.join(tmpDir, 'repo-c');
+  const discovered = [
+    {
+      id: 'id-a',
+      worktreePath: repoA,
+      conversationWorktreePath: repoA,
+      gitCommonDir: path.join(repoA, '.git'),
+      worktrees: [
+        { path: repoA, pathKey: repoA.toLowerCase(), isMain: true, prunable: false },
+        { path: wtA, pathKey: wtA.toLowerCase(), isMain: false, prunable: false },
+      ],
+    },
+    {
+      id: 'id-b',
+      worktreePath: repoB,
+      conversationWorktreePath: repoB,
+      gitCommonDir: path.join(repoB, '.git'),
+      worktrees: [
+        { path: repoB, pathKey: repoB.toLowerCase(), isMain: true, prunable: false },
+      ],
+    },
+  ];
+
+  // Exact repo match
+  assert.deepEqual(
+    resolveHostFocusSelection({ worktreePath: repoB }, discovered),
+    { repoId: 'id-b', selectedWorktreePath: null, worktreePath: repoB },
+  );
+  // Linked worktree match (distinct from conversationWorktreePath)
+  assert.deepEqual(
+    resolveHostFocusSelection({ worktreePath: wtA }, discovered),
+    { repoId: 'id-a', selectedWorktreePath: wtA, worktreePath: wtA },
+  );
+  // Direct repoId match
+  assert.deepEqual(
+    resolveHostFocusSelection({ repoId: 'id-b' }, discovered),
+    { repoId: 'id-b', selectedWorktreePath: null, worktreePath: repoB },
+  );
+  // Subdirectory containment match
+  assert.deepEqual(
+    resolveHostFocusSelection({ worktreePath: path.join(repoB, 'src', 'nested') }, discovered),
+    { repoId: 'id-b', selectedWorktreePath: null, worktreePath: repoB },
+  );
+  // Unmatched workspace
+  assert.equal(resolveHostFocusSelection({ repoId: 'id-c', worktreePath: repoC }, discovered), null);
+});
+
 

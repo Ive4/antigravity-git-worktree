@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { discoverRepositories, toFileUri, toPathKey } from './backend/discovery.mjs';
+import { discoverRepositories, isPathInside, toFileUri, toPathKey } from './backend/discovery.mjs';
 import { commitChanges, fetchRepository, pushBranch } from './backend/git-mutations.mjs';
 import { queryBranches, queryReposOverview } from './backend/git-queries.mjs';
 import {
@@ -11,6 +11,7 @@ import {
   listDiscoveredWorktrees,
   updateBranch,
 } from './backend/git-workbench-mutations.mjs';
+import { resolveSharedHostFocusPath, writeHostFocusRequest } from './backend/host-focus.mjs';
 import { DEFAULT_PREFERENCES, resolveSharedHostPrefsPath } from './backend/preferences.mjs';
 import { createRustReadEngine } from './backend/rust-engine.mjs';
 
@@ -320,6 +321,7 @@ export function createSlotProviderHandler(deps = {}) {
   const pullUpdateFn = deps.updateBranch ?? updateBranch;
   const pushBranchFn = deps.pushBranch ?? pushBranch;
   const batchCommitFn = deps.batchCommitWorktrees ?? batchCommitWorktrees;
+  const writeHostFocusFn = deps.writeHostFocusRequest ?? writeHostFocusRequest;
 
   let rustEngine = deps.rustEngine ?? null;
   let rustInitAttempted = deps.rustEngine !== undefined;
@@ -365,6 +367,49 @@ export function createSlotProviderHandler(deps = {}) {
     const targetKey = toPathKey(typeof rowId === 'string' ? rowId.trim() : '');
     if (!targetKey) return null;
     return repos.find((r) => toPathKey(r.worktreePath) === targetKey) || null;
+  };
+
+  const resolveOpenPanelTarget = (repos, rowId) => {
+    const rawRowId = typeof rowId === 'string' ? rowId.trim() : '';
+    const targetKey = toPathKey(rawRowId);
+    if (!rawRowId || !targetKey) return null;
+
+    for (const r of repos) {
+      if (r?.worktreePath && toPathKey(r.worktreePath) === targetKey) {
+        return { repo: r, worktreePath: r.worktreePath };
+      }
+    }
+
+    for (const r of repos) {
+      const worktrees = Array.isArray(r?.worktrees) ? r.worktrees : [];
+      for (const wt of worktrees) {
+        if (!wt || wt.prunable || !wt.path) continue;
+        const wtKey = wt.pathKey || toPathKey(wt.path);
+        if (wtKey && wtKey === targetKey) {
+          return { repo: r, worktreePath: wt.path };
+        }
+      }
+    }
+
+    let bestMatch = null;
+    let bestLen = -1;
+    const consider = (repo, candidatePath) => {
+      if (!repo || !candidatePath) return;
+      if (!isPathInside(candidatePath, rawRowId)) return;
+      const candKey = toPathKey(candidatePath);
+      if (!candKey || candKey.length <= bestLen) return;
+      bestLen = candKey.length;
+      bestMatch = { repo, worktreePath: candidatePath };
+    };
+    for (const r of repos) {
+      if (r?.worktreePath) consider(r, r.worktreePath);
+      const worktrees = Array.isArray(r?.worktrees) ? r.worktrees : [];
+      for (const wt of worktrees) {
+        if (!wt || wt.prunable || !wt.path) continue;
+        consider(r, wt.path);
+      }
+    }
+    return bestMatch;
   };
 
   const buildRowsAndSummary = async (repos, prefs, isZh) => {
@@ -597,14 +642,25 @@ export function createSlotProviderHandler(deps = {}) {
 
         if (actionId === 'open-panel') {
           if (typeof req.rowId === 'string' && req.rowId.trim()) {
-            const matchedRepo = findRepoByRowId(repos, req.rowId);
-            if (!matchedRepo) {
+            const matched = resolveOpenPanelTarget(repos, req.rowId);
+            if (!matched) {
               return {
                 id,
                 ok: false,
                 error: isZh ? '未在当前工作区找到该仓库' : 'Repository not in active workspace',
                 refresh: false,
               };
+            }
+            const focusFilePath = deps.focusFilePath || resolveSharedHostFocusPath({ dataDir: req.dataDir });
+            if (focusFilePath) {
+              await writeHostFocusFn(
+                {
+                  repoId: matched.repo.id,
+                  worktreePath: matched.worktreePath,
+                  gitCommonDir: matched.repo.gitCommonDir,
+                },
+                { filePath: focusFilePath },
+              ).catch(() => {});
             }
           }
           return {

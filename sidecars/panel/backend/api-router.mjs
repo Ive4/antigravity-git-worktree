@@ -72,6 +72,10 @@ import {
 import {
   createPluginUpdater,
 } from './plugin-updater.mjs';
+import {
+  readFreshHostFocusRequest,
+  resolveHostFocusSelection,
+} from './host-focus.mjs';
 
 export const API_ROUTES = Object.freeze([
   '/api/snapshot',
@@ -379,8 +383,23 @@ export function createApiRouter(deps) {
     pluginUpdater: injectedPluginUpdater,
     onAfterPluginUpdateApplied,
     rustEngine = null,
+    hostFocusPath = '',
+    readHostFocusFn = null,
   } = deps;
   const hasCustomSnapshotBuilder = typeof deps.discoverAndBuildSnapshot === 'function';
+
+  const readPendingHostFocus = async (lastHostFocusNonce) => {
+    if (!hostFocusPath && typeof readHostFocusFn !== 'function') {
+      return null;
+    }
+    const focusReq = typeof readHostFocusFn === 'function'
+      ? await readHostFocusFn()
+      : await readFreshHostFocusRequest({ filePath: hostFocusPath, now: nowFn() });
+    if (!focusReq || (lastHostFocusNonce && focusReq.nonce === lastHostFocusNonce)) {
+      return null;
+    }
+    return focusReq;
+  };
 
   const powertoolsDetector = createPowertoolsDetector({
     pluginRootDir,
@@ -804,6 +823,7 @@ export function createApiRouter(deps) {
     const providedUris = assertWorkspaceUris(body.workspaceUris);
     const selectedRepoId = assertOptionalNonEmptyString(body.selectedRepoId, 'selectedRepoId');
     const selectedWorktreePath = assertOptionalNonEmptyString(body.selectedWorktreePath, 'selectedWorktreePath');
+    const lastHostFocusNonce = assertOptionalNonEmptyString(body.lastHostFocusNonce, 'lastHostFocusNonce');
     const forceRefresh = assertOptionalBoolean(body.forceRefresh, 'forceRefresh') ?? false;
     const allowCached = assertOptionalBoolean(body.allowCached, 'allowCached') ?? false;
 
@@ -844,8 +864,61 @@ export function createApiRouter(deps) {
     snapshotSeq += 1;
     const reqSeq = snapshotSeq;
 
+    const discoveryKey = effectiveUris.length > 0 ? buildDiscoveryCacheKey(effectiveUris) : null;
+    if (forceRefresh && discoveryKey) {
+      discoveryCache.delete(discoveryKey);
+    }
+    let preDiscoveredRepos = null;
+    if (!forceRefresh && !hasCustomSnapshotBuilder && discoveryKey) {
+      const cachedDiscovery = discoveryCache.get(discoveryKey);
+      if (cachedDiscovery && nowFn() - cachedDiscovery.cachedAt <= discoveryCacheTtlMs) {
+        preDiscoveredRepos = cachedDiscovery.repos;
+      } else if (cachedDiscovery) {
+        discoveryCache.delete(discoveryKey);
+      }
+    }
+
+    let effectiveSelectedRepoId = selectedRepoId;
+    let effectiveSelectedWorktreePath = selectedWorktreePath;
+    let hostFocusNonce = null;
+    let hostFocusApplied = null;
+    if (effectiveUris.length > 0) {
+      const pendingFocus = await readPendingHostFocus(lastHostFocusNonce);
+      if (pendingFocus) {
+        hostFocusNonce = pendingFocus.nonce;
+        if (!preDiscoveredRepos && !hasCustomSnapshotBuilder) {
+          preDiscoveredRepos = await discoverRepositories(effectiveUris, { rustEngine });
+          if (discoveryKey && preDiscoveredRepos.length > 0) {
+            setLruMapEntry(discoveryCache, discoveryKey, {
+              cachedAt: nowFn(),
+              repos: preDiscoveredRepos,
+            }, MAX_DISCOVERY_CACHE_ENTRIES);
+          }
+        }
+        if (Array.isArray(preDiscoveredRepos) && preDiscoveredRepos.length > 0) {
+          const focusMatch = resolveHostFocusSelection(pendingFocus, preDiscoveredRepos);
+          if (focusMatch) {
+            effectiveSelectedRepoId = focusMatch.repoId;
+            effectiveSelectedWorktreePath = focusMatch.selectedWorktreePath;
+            hostFocusApplied = {
+              nonce: pendingFocus.nonce,
+              repoId: focusMatch.repoId,
+              selectedWorktreePath: focusMatch.selectedWorktreePath,
+              worktreePath: focusMatch.worktreePath,
+            };
+          }
+        }
+      }
+    }
+
     const cacheKey = effectiveUris.length > 0
-      ? buildSnapshotCacheKey({ effectiveUris, selectedRepoId, selectedWorktreePath, graphScope, graphLimit })
+      ? buildSnapshotCacheKey({
+          effectiveUris,
+          selectedRepoId: effectiveSelectedRepoId,
+          selectedWorktreePath: effectiveSelectedWorktreePath,
+          graphScope,
+          graphLimit,
+        })
       : null;
 
     if (allowCached && !forceRefresh && cacheKey) {
@@ -873,21 +946,9 @@ export function createApiRouter(deps) {
           },
           powertools: await safeDetectPowertools({ forceRefresh: false }),
           preferences,
+          ...(hostFocusNonce ? { hostFocusNonce } : {}),
+          ...(hostFocusApplied ? { hostFocusApplied } : {}),
         };
-      }
-    }
-
-    const discoveryKey = effectiveUris.length > 0 ? buildDiscoveryCacheKey(effectiveUris) : null;
-    if (forceRefresh && discoveryKey) {
-      discoveryCache.delete(discoveryKey);
-    }
-    let preDiscoveredRepos = null;
-    if (!forceRefresh && !hasCustomSnapshotBuilder && discoveryKey) {
-      const cachedDiscovery = discoveryCache.get(discoveryKey);
-      if (cachedDiscovery && nowFn() - cachedDiscovery.cachedAt <= discoveryCacheTtlMs) {
-        preDiscoveredRepos = cachedDiscovery.repos;
-      } else if (cachedDiscovery) {
-        discoveryCache.delete(discoveryKey);
       }
     }
 
@@ -898,8 +959,8 @@ export function createApiRouter(deps) {
     const powertoolsPromise = safeDetectPowertools({ forceRefresh });
     const snapshotBase = await discoverAndBuildSnapshot({
       workspaceUris: effectiveUris,
-      selectedRepoId,
-      selectedWorktreePath,
+      selectedRepoId: effectiveSelectedRepoId,
+      selectedWorktreePath: effectiveSelectedWorktreePath,
       lastFetchedAtByRepo,
       stashPopWorktreeKeys,
       graphScope,
@@ -1001,6 +1062,8 @@ export function createApiRouter(deps) {
       },
       powertools,
       preferences,
+      ...(hostFocusNonce ? { hostFocusNonce } : {}),
+      ...(hostFocusApplied ? { hostFocusApplied } : {}),
     };
   };
 
@@ -1102,6 +1165,7 @@ export function createApiRouter(deps) {
       : assertRequiredNonEmptyString(body.workspaceKey, 'workspaceKey');
 
     const sinceRevision = assertRevision(body.sinceRevision, 'sinceRevision');
+    const lastHostFocusNonce = assertOptionalNonEmptyString(body.lastHostFocusNonce, 'lastHostFocusNonce');
 
     let timeoutMs;
     if (body.timeoutMs !== undefined) {
@@ -1109,6 +1173,14 @@ export function createApiRouter(deps) {
         throw new AppError(ERROR_CODES.INVALID_REQUEST, 'timeoutMs must be a finite number.');
       }
       timeoutMs = body.timeoutMs;
+    }
+
+    const pendingFocus = await readPendingHostFocus(lastHostFocusNonce);
+    if (pendingFocus) {
+      return {
+        revision: eventBus.getRevision(workspaceKey),
+        refresh: 'full',
+      };
     }
 
     // Sidecar 重启、监听目标已被 LRU 淘汰或客户端版本号高于内存版本时立即唤醒重拉快照，
