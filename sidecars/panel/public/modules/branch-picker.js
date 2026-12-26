@@ -138,7 +138,7 @@ export const createBranchPickerPopover = (popoverEl, deps = {}) => {
     const rect = anchorEl.getBoundingClientRect();
     const vpWidth = win.innerWidth || 360;
     const vpHeight = win.innerHeight || 600;
-    const measuredWidth = Math.min(260, Math.max(180, vpWidth - 16));
+    const measuredWidth = Math.min(320, Math.max(180, vpWidth - 16));
     popoverEl.style.width = `${measuredWidth}px`;
     const popHeight = Math.min(popoverEl.offsetHeight || 280, Math.max(140, vpHeight - 16));
     const left = Math.max(8, Math.min(rect.right - measuredWidth, vpWidth - measuredWidth - 8));
@@ -236,9 +236,9 @@ export const createBranchPickerPopover = (popoverEl, deps = {}) => {
         btn.disabled = busy || (!occupiedPath && !isCurrent && hasConflict);
 
         if (occupiedPath) {
-          btn.title = t('branches.actionViewWorktree');
+          btn.title = `${branch.name} · ${t('branches.actionViewWorktree')}`;
         } else if (hasConflict && !isCurrent) {
-          btn.title = t('branches.checkoutDisabledConflict');
+          btn.title = `${branch.name} · ${t('branches.checkoutDisabledConflict')}`;
         } else {
           btn.title = branch.name;
         }

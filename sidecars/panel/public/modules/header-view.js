@@ -486,6 +486,7 @@ export const createHeaderView = (elements, deps = {}) => {
       const branchSpan = doc.createElement('span');
       branchSpan.className = 'gw-menu-item-branch';
       branchSpan.textContent = branchText;
+      branchSpan.title = branchText;
       metaEl.append(branchSpan);
     }
     return metaEl;
@@ -497,11 +498,13 @@ export const createHeaderView = (elements, deps = {}) => {
     const fragment = doc.createDocumentFragment();
     for (const repo of latestDesc.repositories) {
       const selected = repo.id === activeRepo?.id;
+      const health = lookupHealth(repoHealthById, repo.id);
+      const branchText = (selected ? activeRepo?.branch : (repo.branch || health?.branch)) || '';
       const itemEl = createMenuItem({
         label: repo.name || repo.id,
         selected,
         testid: `header-repo-option-${repo.id}`,
-        description: repo.worktreePath || '',
+        description: [branchText, repo.worktreePath].filter(Boolean).join(' · '),
         onSelect: () => {
           closeMenus();
           if (!selected) deps.onSelectRepo?.(repo.id);
@@ -705,6 +708,7 @@ export const createHeaderView = (elements, deps = {}) => {
       repoBtn.setAttribute('aria-haspopup', 'menu');
       repoBtn.setAttribute('aria-expanded', String(openMenuName === 'repo'));
       repoBtn.setAttribute('aria-label', t('header.repoSwitcherAria'));
+      if (desc.activeRepoName) repoBtn.title = desc.activeRepoName;
       const repoNameEl = doc.createElement('span');
       repoNameEl.className = 'gw-header-repo-name';
       repoNameEl.textContent = desc.activeRepoName;
@@ -715,6 +719,7 @@ export const createHeaderView = (elements, deps = {}) => {
       const repoLabel = doc.createElement('span');
       repoLabel.className = 'gw-header-repo-static';
       repoLabel.dataset.testid = 'header-repo-static';
+      if (desc.activeRepoName) repoLabel.title = desc.activeRepoName;
       const repoNameEl = doc.createElement('span');
       repoNameEl.className = 'gw-header-repo-name';
       repoNameEl.textContent = desc.activeRepoName;
@@ -817,7 +822,9 @@ export const createHeaderView = (elements, deps = {}) => {
     branchBtn.type = 'button';
     branchBtn.className = 'gw-header-branch-btn';
     branchBtn.dataset.testid = 'header-branch-btn';
-    branchBtn.title = t('header.branchSwitcherTitle');
+    branchBtn.title = desc.branchLabel
+      ? `${desc.branchLabel} · ${t('header.branchSwitcherTitle')}`
+      : t('header.branchSwitcherTitle');
     branchBtn.disabled = desc.repoMode === 'none';
     const branchText = doc.createElement('span');
     branchText.className = 'gw-header-branch-name';

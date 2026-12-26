@@ -963,7 +963,7 @@ button:disabled {
   display: flex;
   flex-direction: column;
   gap: 1px;
-  max-height: 132px;
+  max-height: 164px;
   padding: 0 4px 4px;
   overflow-x: hidden;
   overflow-y: auto;
@@ -974,15 +974,27 @@ button:disabled {
 .gw-repo-dock-row {
   position: relative;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  height: 28px;
+  justify-content: space-between;
+  column-gap: 6px;
+  row-gap: 3px;
+  min-height: 28px;
   min-width: 0;
-  padding: 0 6px 0 10px;
+  padding: 3px 6px 3px 10px;
   border-radius: 5px;
   cursor: pointer;
   user-select: none;
   transition: background-color 120ms ease;
+}
+
+.gw-repo-dock-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 132px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .gw-repo-dock-row:hover {
@@ -1039,9 +1051,10 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
-  max-width: 132px;
+  max-width: 100%;
+  overflow: hidden;
   height: 20px;
   padding: 0 6px;
   border: 1px solid var(--gw-hairline-strong);
@@ -1061,6 +1074,7 @@ button:disabled {
 }
 
 .gw-repo-branch-select-label {
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3418,11 +3432,14 @@ button.gw-ref-badge.is-clickable:focus-visible {
     font-size: 10.5px;
   }
   .gw-repo-dock-row {
+    column-gap: 4px;
+    padding: 3px 4px 3px 8px;
+  }
+  .gw-repo-dock-main {
+    flex-basis: 112px;
     gap: 4px;
-    padding: 0 4px 0 8px;
   }
   .gw-repo-branch-select {
-    max-width: 112px;
     padding: 0 5px;
   }
   .gw-graph-toolbar {
@@ -3718,11 +3735,18 @@ button.gw-ref-badge.is-clickable:focus-visible {
   gap: 3px;
   margin-left: auto;
   padding-left: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 62%;
+}
+
+.gw-menu-item-meta > .gw-repo-mini-badge {
   flex: none;
 }
 
 .gw-menu-item-branch {
-  max-width: 72px;
+  min-width: 0;
+  max-width: 168px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3749,7 +3773,7 @@ button.gw-ref-badge.is-clickable:focus-visible {
   align-items: center;
   gap: 3px;
   min-width: 0;
-  max-width: 180px;
+  max-width: 100%;
   color: var(--gw-fg);
   font-family: var(--gw-font-mono-resolved);
   font-size: 10.5px;
@@ -4084,9 +4108,6 @@ button.gw-ref-badge.is-clickable:focus-visible {
   }
   .gw-repo-dock-badges {
     gap: 2px;
-  }
-  .gw-repo-branch-select {
-    max-width: 96px;
   }
 }
 

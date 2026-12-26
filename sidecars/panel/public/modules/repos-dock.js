@@ -206,6 +206,7 @@ export const describeReposDock = ({
     aggregate.totalBehind += behindCount;
     aggregate.totalAhead += aheadCount;
 
+    const baseBranchTitle = t('repos.branchSelectTitle', { repo: repo.name || repo.id });
     return {
       id: repo.id,
       name: repo.name || repo.id,
@@ -226,7 +227,7 @@ export const describeReposDock = ({
       canSelectBranch: !isBare && !busy,
       branchSelectTitle: isBare
         ? t('repo.bareLabel')
-        : t('repos.branchSelectTitle', { repo: repo.name || repo.id }),
+        : (branchLabel && branchLabel !== '—' ? `${branchLabel} · ${baseBranchTitle}` : baseBranchTitle),
     };
   });
 
@@ -619,12 +620,15 @@ export const createReposDock = (elements, deps = {}) => {
       dotEl.className = dotClasses.join(' ');
       dotEl.setAttribute('aria-hidden', 'true');
 
+      const mainEl = doc.createElement('div');
+      mainEl.className = 'gw-repo-dock-main';
+
       const nameEl = doc.createElement('span');
       nameEl.className = 'gw-repo-dock-name';
       nameEl.textContent = row.name;
-      nameEl.title = row.worktreePath || row.name;
+      nameEl.title = row.worktreePath ? `${row.name}\n${row.worktreePath}` : row.name;
 
-      rowEl.append(dotEl, nameEl);
+      mainEl.append(dotEl, nameEl);
 
       if (row.conflictedCount > 0 || row.dirtyCount > 0 || row.behindCount > 0 || row.aheadCount > 0) {
         const badgesWrap = doc.createElement('span');
@@ -671,8 +675,10 @@ export const createReposDock = (elements, deps = {}) => {
           badgesWrap.append(syncWrap);
         }
 
-        rowEl.append(badgesWrap);
+        mainEl.append(badgesWrap);
       }
+
+      rowEl.append(mainEl);
 
       const branchBtn = doc.createElement('button');
       branchBtn.type = 'button';
@@ -694,6 +700,9 @@ export const createReposDock = (elements, deps = {}) => {
       const branchLabelEl = doc.createElement('span');
       branchLabelEl.className = 'gw-repo-branch-select-label';
       branchLabelEl.textContent = row.branchLabel;
+      if (row.branchLabel && row.branchLabel !== '—') {
+        branchLabelEl.title = row.branchLabel;
+      }
       branchBtn.append(branchLabelEl);
       if (!row.isBare) {
         branchBtn.append(createIcon(doc, 'chevronDown'));

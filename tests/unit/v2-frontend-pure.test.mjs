@@ -1108,11 +1108,13 @@ test('repos-dock: describeReposDock hides on single-repo and limits sync counts 
   assert.equal(multi.rows[0].behindCount, 3);
   assert.equal(multi.rows[0].aheadCount, 2);
   assert.equal(multi.rows[0].canSelectBranch, true);
+  assert.ok(multi.rows[0].branchSelectTitle.includes('main'), 'active repo branchSelectTitle should include full branch name');
   // Non-active repo must NOT show stale sync counts
   assert.equal(multi.rows[1].behindCount, 0);
   assert.equal(multi.rows[1].aheadCount, 0);
   assert.equal(multi.rows[1].branchLabel, 'dev');
   assert.equal(multi.rows[1].canSelectBranch, true);
+  assert.ok(multi.rows[1].branchSelectTitle.includes('dev'), 'non-active repo branchSelectTitle should include full branch name');
   // Bare repo disables inline branch selector
   assert.equal(multi.rows[2].isBare, true);
   assert.equal(multi.rows[2].canSelectBranch, false);

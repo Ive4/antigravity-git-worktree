@@ -1580,3 +1580,113 @@ test('浏览器端到端（V3 性能）：懒渲染隐藏 Tab、虚拟滚动与 
   assert.deepEqual(errors.failedRequests, [], `V3 failed requests: ${JSON.stringify(errors.failedRequests)}`);
   await page.close();
 });
+
+test('浏览器端到端（长分支名布局）：多仓列表自适应换行不遮挡、短分支保持单行且全量悬停提示完整', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-long-branch-e2e-'));
+  const shortRepoDir = path.join(tempRoot, 'api-gateway');
+  const longRepoDir = path.join(tempRoot, 'checkout-billing-service');
+  const longBranch = 'feature/payment-order-settlement-2026-hotfix';
+
+  await initConfiguredRepo(shortRepoDir, 'main');
+  writeRepoFile(shortRepoDir, 'README.md', '# api-gateway\n');
+  await execGit(['add', 'README.md'], shortRepoDir);
+  await execGit(['commit', '-m', 'init short repo'], shortRepoDir);
+
+  await initConfiguredRepo(longRepoDir, 'main');
+  writeRepoFile(longRepoDir, 'README.md', '# checkout-billing-service\n');
+  await execGit(['add', 'README.md'], longRepoDir);
+  await execGit(['commit', '-m', 'init long repo'], longRepoDir);
+  await execGit(['checkout', '-b', longBranch], longRepoDir);
+
+  const server = await spawnPanelServer({
+    workspacePaths: [shortRepoDir, longRepoDir],
+    preferencesDir: path.join(tempRoot, 'prefs'),
+  });
+  const browser = await launchHeadlessBrowser({ width: 340, height: 680 });
+  t.after(async () => {
+    await browser.close();
+    await server.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  const page = await browser.newPage({ width: 340, height: 680 });
+  await page.navigate(server.url);
+  await page.waitFor(
+    'document.querySelectorAll("[data-testid=repos-dock-row]").length === 2',
+    { description: 'two repo rows loaded in multi-repo dock' },
+  );
+
+  const inspectLayout = async (width) => {
+    await page.setViewport(width, 680);
+    await sleep(120);
+    return page.evaluate(`(() => {
+      const rows = [...document.querySelectorAll('[data-testid="repos-dock-row"]')].map((row) => {
+        const main = row.querySelector('.gw-repo-dock-main');
+        const branchBtn = row.querySelector('[data-testid="repo-branch-select-btn"]');
+        const label = row.querySelector('.gw-repo-branch-select-label');
+        const rowRect = row.getBoundingClientRect();
+        const mainRect = main.getBoundingClientRect();
+        const branchRect = branchBtn.getBoundingClientRect();
+        return {
+          name: row.querySelector('.gw-repo-dock-name')?.textContent?.trim() || '',
+          repoId: row.dataset.repoId,
+          rowHeight: rowRect.height,
+          rowOverflow: row.scrollWidth - row.clientWidth,
+          mainBottom: mainRect.bottom,
+          branchTop: branchRect.top,
+          branchWidth: branchRect.width,
+          branchTitle: branchBtn.getAttribute('title') || '',
+          branchLabelText: label?.textContent?.trim() || '',
+        };
+      });
+      return {
+        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        rows,
+      };
+    })()`);
+  };
+
+  // 1) 340px 窄栏校验
+  const layout340 = await inspectLayout(340);
+  assert.ok(layout340.docOverflow <= 1, `340px doc overflow: ${layout340.docOverflow}`);
+  const short340 = layout340.rows.find((r) => r.name === 'api-gateway');
+  const long340 = layout340.rows.find((r) => r.name === 'checkout-billing-service');
+  assert.ok(short340 && long340, 'Both repo rows must render');
+  assert.ok(short340.rowOverflow <= 1, `Short row overflow at 340px: ${short340.rowOverflow}`);
+  assert.ok(long340.rowOverflow <= 1, `Long row overflow at 340px: ${long340.rowOverflow}`);
+  assert.ok(short340.rowHeight <= 32, `Short branch row should remain single line (<=32px), got ${short340.rowHeight}`);
+  assert.ok(short340.branchTitle.includes('main'), `Short branch tooltip missing branch name: ${short340.branchTitle}`);
+  assert.ok(
+    long340.branchTop >= long340.mainBottom - 1,
+    `Long branch pill should wrap onto line 2 (branchTop=${long340.branchTop}, mainBottom=${long340.mainBottom})`,
+  );
+  assert.ok(
+    long340.branchWidth >= 200,
+    `Wrapped long branch pill should expand past old 96px cap (>=200px at 340px), got ${long340.branchWidth}`,
+  );
+  assert.ok(
+    long340.branchTitle.includes(longBranch),
+    `Long branch tooltip missing full branch name: ${long340.branchTitle}`,
+  );
+
+  // 2) 320px 超窄栏校验
+  const layout320 = await inspectLayout(320);
+  assert.ok(layout320.docOverflow <= 1, `320px doc overflow: ${layout320.docOverflow}`);
+  for (const row of layout320.rows) {
+    assert.ok(row.rowOverflow <= 1, `Row ${row.name} overflow at 320px: ${row.rowOverflow}`);
+  }
+
+  // 3) 切换至长分支仓库，校验顶栏分支按钮悬停提示包含完整分支名
+  await page.clickSelector(`[data-testid="repos-dock-row"][data-repo-id="${long340.repoId}"] .gw-repo-dock-name`);
+  await page.waitFor(
+    `document.querySelector('[data-testid="header-branch-btn"]')?.getAttribute('title')?.includes(${JSON.stringify(longBranch)})`,
+    { description: 'header branch button tooltip includes full long branch name' },
+  );
+
+  const errors = page.getErrors();
+  assert.deepEqual(errors.consoleErrors, [], `Long branch console errors: ${errors.consoleErrors.join('; ')}`);
+  assert.deepEqual(errors.pageErrors, [], `Long branch page errors: ${errors.pageErrors.join('; ')}`);
+  assert.deepEqual(errors.failedRequests, [], `Long branch failed requests: ${JSON.stringify(errors.failedRequests)}`);
+  await page.close();
+});
+
