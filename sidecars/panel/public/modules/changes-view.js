@@ -152,6 +152,136 @@ export const computePrimaryButtonState = ({ activeRepo, changes, pendingOp, t })
 /** 兼容 V2 命名的主按钮状态描述导出（与 `computePrimaryButtonState` 等价） */
 export const describePrimaryAction = computePrimaryButtonState;
 
+const lookupComposerHealth = (repoHealthById, repoId) => {
+  if (!repoHealthById || !repoId) return null;
+  if (repoHealthById instanceof Map) return repoHealthById.get(repoId) ?? null;
+  return typeof repoHealthById === 'object' && Object.hasOwn(repoHealthById, repoId)
+    ? repoHealthById[repoId] ?? null
+    : null;
+};
+
+const countUniqueDirtyPaths = (changes) => {
+  const seen = new Set();
+  for (const item of changes?.conflicted ?? []) if (item?.path) seen.add(item.path);
+  for (const item of changes?.staged ?? []) if (item?.path) seen.add(item.path);
+  for (const item of changes?.unstaged ?? []) if (item?.path) seen.add(item.path);
+  return seen.size;
+};
+
+/**
+ * 纯函数：计算提交输入框上方上下文条的展示状态（当前仓库/分支/暂存/同步/其它变动仓库数）。
+ *
+ * @param {{
+ *   activeRepo?: Record<string, any> | null,
+ *   changes?: { conflicted?: any[], staged?: any[], unstaged?: any[] } | null,
+ *   repositories?: Array<Record<string, any>>,
+ *   repoHealthById?: Map<string, Record<string, any>> | Record<string, Record<string, any>> | null,
+ *   t: (key: string, params?: Record<string, unknown>) => string
+ * }} params 上下文输入
+ * @returns {{
+ *   visible: boolean,
+ *   isMultiRepo: boolean,
+ *   repoName: string,
+ *   branchLabel: string,
+ *   isDetached: boolean,
+ *   stagedCount: number,
+ *   totalDirtyCount: number,
+ *   conflictedCount: number,
+ *   behind: number,
+ *   ahead: number,
+ *   statusText: string,
+ *   otherActiveRepos: Array<{ id: string, name: string, dirtyCount: number, conflictedCount: number, behind: number, ahead: number }>,
+ *   otherReposLabel: string
+ * }} 输入框上下文条渲染描述（无副作用）
+ */
+export const describeComposerContext = ({
+  activeRepo = null,
+  changes = null,
+  repositories = [],
+  repoHealthById = null,
+  t,
+}) => {
+  if (!activeRepo || activeRepo.isBare) {
+    return {
+      visible: false,
+      isMultiRepo: false,
+      repoName: '',
+      branchLabel: '',
+      isDetached: false,
+      stagedCount: 0,
+      totalDirtyCount: 0,
+      conflictedCount: 0,
+      behind: 0,
+      ahead: 0,
+      statusText: '',
+      otherActiveRepos: [],
+      otherReposLabel: '',
+    };
+  }
+
+  const repoList = Array.isArray(repositories) ? repositories : [];
+  const isMultiRepo = repoList.length > 1;
+  const isDetached = Boolean(activeRepo.isDetached);
+  const branchLabel = isDetached
+    ? (activeRepo.headOid ? String(activeRepo.headOid).slice(0, 8) : '')
+    : (activeRepo.branch || '—');
+  const conflictedCount = Math.max(0, Number(changes?.conflicted?.length ?? 0) || 0);
+  const stagedCount = Math.max(0, Number(changes?.staged?.length ?? 0) || 0);
+  const totalDirtyCount = countUniqueDirtyPaths(changes);
+  const behind = activeRepo.upstream ? Math.max(0, Number(activeRepo.behind ?? 0) || 0) : 0;
+  const ahead = activeRepo.upstream ? Math.max(0, Number(activeRepo.ahead ?? 0) || 0) : 0;
+
+  let statusText = t('composer.clean');
+  if (conflictedCount > 0) {
+    statusText = t('composer.conflictedCount', { count: conflictedCount });
+  } else if (stagedCount > 0) {
+    statusText = t('composer.stagedRatio', { staged: stagedCount, total: totalDirtyCount });
+  } else if (totalDirtyCount > 0) {
+    statusText = t('composer.unstagedCount', { count: totalDirtyCount });
+  }
+
+  const otherActiveRepos = [];
+  if (isMultiRepo) {
+    for (const repo of repoList) {
+      if (!repo || repo.id === activeRepo.id || repo.isBare) continue;
+      const health = lookupComposerHealth(repoHealthById, repo.id);
+      if (!health) continue;
+      const otherConflicted = Math.max(0, Number(health.conflictedCount ?? 0) || 0);
+      const otherDirty = Math.max(0, Number(health.dirtyCount ?? 0) || 0);
+      const otherBehind = health.upstream ? Math.max(0, Number(health.behind ?? 0) || 0) : 0;
+      const otherAhead = health.upstream ? Math.max(0, Number(health.ahead ?? 0) || 0) : 0;
+      if (otherConflicted > 0 || otherDirty > 0 || otherBehind > 0 || otherAhead > 0) {
+        otherActiveRepos.push({
+          id: repo.id,
+          name: repo.name || repo.id,
+          dirtyCount: otherDirty,
+          conflictedCount: otherConflicted,
+          behind: otherBehind,
+          ahead: otherAhead,
+        });
+      }
+    }
+  }
+
+  return {
+    visible: true,
+    isMultiRepo,
+    repoName: activeRepo.name || '',
+    branchLabel,
+    isDetached,
+    stagedCount,
+    totalDirtyCount,
+    conflictedCount,
+    behind,
+    ahead,
+    statusText,
+    otherActiveRepos,
+    otherReposLabel: otherActiveRepos.length > 0
+      ? t('composer.otherReposActive', { count: otherActiveRepos.length })
+      : '',
+  };
+};
+
 /**
  * 创建上区「源代码管理」视图控制器，管理草稿输入、智能提交、分组列表与确认弹窗。
  *
@@ -167,6 +297,8 @@ export const describePrimaryAction = computePrimaryButtonState;
  *   restoreFocus: (container: HTMLElement, savedFocus: { focusId: string | null, wasFocusVisible: boolean, group?: string, index?: number } | null) => void,
  *   openModal: (config: Record<string, any>) => void,
  *   onOpenFile: (file: Record<string, any>, anchorEl: Element) => void,
+ *   onRequestIgnore?: (payload: { repo: Record<string, any>, filePath: string, tracked: boolean, source: string, anchorEl?: Element | null, clientX?: number | null, clientY?: number | null }) => void,
+ *   onJumpToDirtyRepos?: () => void,
  *   onStage: (payload: { worktreePath: string, all: boolean, paths?: string[] }) => Promise<void>,
  *   onUnstage: (payload: { worktreePath: string, all: boolean, paths?: string[] }) => Promise<void>,
  *   onDiscard: (payload: { worktreePath: string, allTracked: boolean, paths?: string[], untracked: boolean }) => Promise<void>,
@@ -175,7 +307,7 @@ export const describePrimaryAction = computePrimaryButtonState;
  *   onSync: (repo: Record<string, any>) => Promise<void>
  * }} deps 外部服务与交互回调
  * @returns {{
- *   render: (state: { activeRepo: Record<string, any> | null, changes: Record<string, any> | null, pendingOp: string | null, t: (key: string, params?: Record<string, unknown>) => string }) => void,
+ *   render: (state: { activeRepo: Record<string, any> | null, changes: Record<string, any> | null, repositories?: Array<Record<string, any>>, repoHealthById?: Map<string, Record<string, any>> | null, pendingOp: string | null, t: (key: string, params?: Record<string, unknown>) => string }) => void,
  *   clearDraft: () => void,
  *   handleWorktreeSwitch: () => void
  * }} 上区视图控制接口（有 DOM 读写与事件监听副作用）
@@ -204,6 +336,10 @@ export const createChangesView = (elements, deps) => {
   composerEl.className = 'gw-composer';
   composerEl.dataset.testid = 'commit-composer';
 
+  const composerContextEl = doc.createElement('div');
+  composerContextEl.className = 'gw-composer-context hidden';
+  composerContextEl.dataset.testid = 'commit-composer-context';
+
   const textareaEl = doc.createElement('textarea');
   textareaEl.id = 'commit-message-input';
   textareaEl.className = 'gw-commit-input';
@@ -225,7 +361,7 @@ export const createChangesView = (elements, deps) => {
   const primaryLabelEl = doc.createElement('span');
   primaryLabelEl.className = 'gw-primary-btn-label';
 
-  composerEl.append(textareaEl, validationEl, primaryBtnEl);
+  composerEl.append(composerContextEl, textareaEl, validationEl, primaryBtnEl);
 
   const groupsEl = doc.createElement('div');
   groupsEl.className = 'gw-changes-groups';
@@ -440,6 +576,26 @@ export const createChangesView = (elements, deps) => {
       });
       rowActions.append(resolveBtn);
     } else if (groupKey === 'staged') {
+      if (typeof deps.onRequestIgnore === 'function') {
+        const ignoreBtn = createActionButton({
+          iconName: 'ban',
+          title: t('ignore.actionTitle'),
+          focusId: `file-act:${groupKey}:ignore:${file.path}`,
+          onClick: () => {
+            if (latestRenderState?.pendingOp) return;
+            deps.onRequestIgnore({
+              repo: activeRepo,
+              filePath: file.path,
+              tracked: true,
+              source: 'changes',
+              anchorEl: ignoreBtn,
+            });
+          },
+        });
+        ignoreBtn.dataset.testid = 'file-ignore-btn';
+        ignoreBtn.disabled = Boolean(latestRenderState?.pendingOp);
+        rowActions.append(ignoreBtn);
+      }
       const unstageBtn = createActionButton({
         iconName: 'remove',
         title: t('action.unstage'),
@@ -456,6 +612,26 @@ export const createChangesView = (elements, deps) => {
       rowActions.append(unstageBtn);
     } else if (groupKey === 'unstaged') {
       const isUntracked = Boolean(file.untracked);
+      if (typeof deps.onRequestIgnore === 'function') {
+        const ignoreBtn = createActionButton({
+          iconName: 'ban',
+          title: t('ignore.actionTitle'),
+          focusId: `file-act:${groupKey}:ignore:${file.path}`,
+          onClick: () => {
+            if (latestRenderState?.pendingOp) return;
+            deps.onRequestIgnore({
+              repo: activeRepo,
+              filePath: file.path,
+              tracked: !isUntracked,
+              source: 'changes',
+              anchorEl: ignoreBtn,
+            });
+          },
+        });
+        ignoreBtn.dataset.testid = 'file-ignore-btn';
+        ignoreBtn.disabled = Boolean(latestRenderState?.pendingOp);
+        rowActions.append(ignoreBtn);
+      }
       const discardBtn = createActionButton({
         iconName: 'discard',
         title: isUntracked ? t('action.deleteUntracked') : t('action.discard'),
@@ -520,6 +696,22 @@ export const createChangesView = (elements, deps) => {
         deps.onOpenFile(file, rowEl);
       }
     });
+    if (!isConflicted && groupKey !== 'conflicted' && typeof deps.onRequestIgnore === 'function') {
+      rowEl.addEventListener('contextmenu', (event) => {
+        if (latestRenderState?.pendingOp) return;
+        event.preventDefault();
+        event.stopPropagation();
+        deps.onRequestIgnore({
+          repo: activeRepo,
+          filePath: file.path,
+          tracked: !(groupKey === 'unstaged' && file.untracked),
+          source: 'changes',
+          anchorEl: rowEl,
+          clientX: event.clientX,
+          clientY: event.clientY,
+        });
+      });
+    }
 
     return rowEl;
   };
@@ -743,14 +935,81 @@ export const createChangesView = (elements, deps) => {
     return groupEl;
   };
 
+  const renderComposerContext = ({ activeRepo, changes, repositories = [], repoHealthById = null, t }) => {
+    const desc = describeComposerContext({ activeRepo, changes, repositories, repoHealthById, t });
+    if (!desc.visible) {
+      composerContextEl.classList.add('hidden');
+      composerContextEl.replaceChildren();
+      return;
+    }
+
+    const nodes = [];
+    const identityEl = doc.createElement('span');
+    identityEl.className = 'gw-composer-identity';
+    identityEl.append(createIcon(doc, desc.isDetached ? 'gitCommit' : 'gitBranch'));
+    const labelText = desc.isMultiRepo && desc.repoName
+      ? `${desc.repoName} · ${desc.branchLabel}`
+      : desc.branchLabel;
+    const identityText = doc.createElement('span');
+    identityText.className = 'gw-composer-identity-text';
+    identityText.textContent = labelText;
+    identityText.title = labelText;
+    identityEl.append(identityText);
+    nodes.push(identityEl);
+
+    const statusEl = doc.createElement('span');
+    const statusTone = desc.conflictedCount > 0
+      ? 'is-conflict'
+      : (desc.stagedCount > 0 ? 'is-staged' : (desc.totalDirtyCount > 0 ? 'is-dirty' : 'is-clean'));
+    statusEl.className = `gw-composer-stat ${statusTone}`;
+    statusEl.textContent = desc.statusText;
+    nodes.push(statusEl);
+
+    if (desc.behind > 0 || desc.ahead > 0) {
+      const syncEl = doc.createElement('span');
+      syncEl.className = 'gw-composer-sync';
+      if (desc.behind > 0) {
+        const b = doc.createElement('span');
+        b.className = 'gw-repo-dock-behind';
+        b.textContent = `↓${desc.behind}`;
+        syncEl.append(b);
+      }
+      if (desc.ahead > 0) {
+        const a = doc.createElement('span');
+        a.className = 'gw-repo-dock-ahead';
+        a.textContent = `↑${desc.ahead}`;
+        syncEl.append(a);
+      }
+      nodes.push(syncEl);
+    }
+
+    if (desc.otherActiveRepos.length > 0 && typeof deps.onJumpToDirtyRepos === 'function') {
+      const jumpBtn = doc.createElement('button');
+      jumpBtn.type = 'button';
+      jumpBtn.className = 'gw-composer-other-repos';
+      jumpBtn.dataset.testid = 'composer-other-repos-btn';
+      jumpBtn.title = t('composer.otherReposActiveTitle');
+      jumpBtn.textContent = desc.otherReposLabel;
+      jumpBtn.addEventListener('click', () => {
+        deps.onJumpToDirtyRepos();
+      });
+      nodes.push(jumpBtn);
+    }
+
+    composerContextEl.replaceChildren(...nodes);
+    composerContextEl.classList.remove('hidden');
+  };
+
   const render = (state) => {
     latestRenderState = state;
-    const { activeRepo, changes, pendingOp, t } = state;
+    const { activeRepo, changes, repositories = [], repoHealthById = null, pendingOp, t } = state;
 
     groupViews = [];
     if (!activeRepo) {
       bannersEl.classList.add('hidden');
       composerEl.classList.add('hidden');
+      composerContextEl.classList.add('hidden');
+      composerContextEl.replaceChildren();
       groupsEl.replaceChildren();
       return;
     }
@@ -763,11 +1022,14 @@ export const createChangesView = (elements, deps) => {
 
     if (activeRepo.isBare) {
       composerEl.classList.add('hidden');
+      composerContextEl.classList.add('hidden');
+      composerContextEl.replaceChildren();
       groupsEl.replaceChildren();
       return;
     }
 
     composerEl.classList.remove('hidden');
+    renderComposerContext({ activeRepo, changes, repositories, repoHealthById, t });
     const canNameBranch = activeRepo.branch && !activeRepo.isDetached;
     textareaEl.placeholder = canNameBranch
       ? t('commit.placeholderWithBranch', { shortcut: commitShortcut, branch: activeRepo.branch })

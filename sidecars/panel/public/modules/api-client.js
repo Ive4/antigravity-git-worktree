@@ -202,6 +202,9 @@ export const createApiClient = (options = {}) => {
     pruneWorktrees: (params) => postRepoJson('/api/worktree/prune', params),
     batchCheckoutRepos: (params) => postRepoJson('/api/repos/batch-checkout', params),
     batchUpdateRepos: (params = {}) => postRepoJson('/api/repos/batch-update', params),
+    fetchReposOverview: (params = {}, signal) => postRepoJson('/api/repos/overview', params, signal),
+    ignorePattern: (params) => postRepoJson('/api/changes/ignore', params),
+    unignorePattern: (params) => postRepoJson('/api/changes/unignore', params),
     savePreferences: (params) => postJson('/api/preferences', params),
     fetchPowertoolsStatus: (params = {}, signal) => postJson('/api/integrations/powertools', params, signal),
   };

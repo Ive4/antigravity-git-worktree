@@ -491,7 +491,26 @@ function createInitialMockRepositories() {
   const docsHeadSha = makeMockSha('mock-docs-head');
   const docsUpstreamSha = makeMockSha('mock-docs-upstream');
 
-  const docsChanges = { conflicted: [], staged: [], unstaged: [] };
+  const docsChanges = {
+    conflicted: [],
+    staged: [],
+    unstaged: [
+      {
+        path: 'guide/getting-started.md',
+        origPath: null,
+        status: 'M',
+        untracked: false,
+        fileUri: buildMockFileUri(docsWorktree, 'guide/getting-started.md'),
+      },
+      {
+        path: 'logs/preview.log',
+        origPath: null,
+        status: 'U',
+        untracked: true,
+        fileUri: buildMockFileUri(docsWorktree, 'logs/preview.log'),
+      },
+    ],
+  };
   const repoDocs = {
     id: 'd:/mock-workspace/docs-portal/.git',
     name: 'docs-portal',
@@ -688,6 +707,8 @@ export function createMockFixtureStore(options = {}) {
   let repositories = createInitialMockRepositories();
   let localRevision = 1;
   let commitCounter = 0;
+  let mockIgnoreRules = new Map();
+  let mockIgnoreUndo = new Map();
 
   const bump = () => {
     if (options.eventBus) {
@@ -720,6 +741,8 @@ export function createMockFixtureStore(options = {}) {
   const reset = () => {
     repositories = createInitialMockRepositories();
     commitCounter = 0;
+    mockIgnoreRules = new Map();
+    mockIgnoreUndo = new Map();
   };
 
   const getSnapshot = (params = {}, preferences = { locale: 'auto', graphScope: 'auto', splitRatio: 0.42 }) => {
@@ -1630,6 +1653,254 @@ export function createMockFixtureStore(options = {}) {
     return { results, summary, revision: currentRevision() };
   };
 
+  const escapeMockRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  const matchesMockIgnorePattern = (filePath, pattern) => {
+    const cleanPath = String(filePath ?? '').replaceAll('\\', '/');
+    if (!pattern) return false;
+    if (pattern.endsWith('/')) {
+      return cleanPath.startsWith(pattern);
+    }
+    if (pattern.startsWith('*.')) {
+      return cleanPath.toLowerCase().endsWith(pattern.slice(1).toLowerCase());
+    }
+    const regex = new RegExp(`^${escapeMockRegex(pattern).replace(/\\\*/g, '.*')}$`);
+    return regex.test(cleanPath) || cleanPath.endsWith(`/${pattern}`);
+  };
+
+  const normalizeMockIgnorePattern = (rawPattern) => {
+    if (typeof rawPattern !== 'string' || /[\x00-\x1f\x7f\r\n]/.test(rawPattern)) {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Ignore pattern must be a single-line string without control characters.');
+    }
+    const trimmed = rawPattern.trim();
+    if (!trimmed) {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Ignore pattern cannot be empty.');
+    }
+    let normalized = trimmed.replaceAll('\\', '/');
+    if (normalized.length > 2 && normalized.startsWith('./')) {
+      normalized = normalized.slice(2);
+    }
+    return normalized;
+  };
+
+  const buildMockRepoOverview = (repo, maxPreviewFiles) => {
+    if (repo.isBare) {
+      return {
+        id: repo.id,
+        name: repo.name,
+        worktreePath: repo.worktreePath,
+        isBare: true,
+        branch: repo.branch,
+        isDetached: repo.isDetached,
+        headOid: repo.headOid,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        conflictedCount: 0,
+        stagedCount: 0,
+        unstagedCount: 0,
+        untrackedCount: 0,
+        dirtyCount: 0,
+        hasConflict: false,
+        truncated: false,
+        previewFiles: [],
+        previewTruncated: false,
+        error: null,
+      };
+    }
+
+    const wt = repo.worktrees.find((item) => item.isConversation) ?? repo.worktrees[0];
+    const changes = wt?.changes ?? { conflicted: [], staged: [], unstaged: [] };
+    const uniqueByPath = new Map();
+    const pushEntry = (item, group, priority) => {
+      if (!item?.path) return;
+      const untracked = group === 'unstaged' && Boolean(item.untracked);
+      const entry = {
+        path: item.path,
+        origPath: item.origPath ?? null,
+        status: group === 'conflicted' ? '!' : (untracked ? 'U' : (item.status || 'M')),
+        group,
+        untracked,
+        tracked: !untracked,
+        fileUri: item.fileUri ?? null,
+        priority,
+      };
+      const existing = uniqueByPath.get(item.path);
+      if (!existing || priority < existing.priority) {
+        uniqueByPath.set(item.path, entry);
+      }
+    };
+    for (const item of changes.conflicted) pushEntry(item, 'conflicted', 0);
+    for (const item of changes.staged) pushEntry(item, 'staged', 1);
+    for (const item of changes.unstaged) pushEntry(item, 'unstaged', 2);
+
+    const uniqueFiles = [...uniqueByPath.values()].map(({ priority: _priority, ...rest }) => rest);
+    const previewFiles = uniqueFiles.slice(0, maxPreviewFiles);
+    const upstream = wt?.upstream ?? null;
+    return {
+      id: repo.id,
+      name: repo.name,
+      worktreePath: repo.worktreePath,
+      isBare: false,
+      branch: wt?.branch ?? repo.branch,
+      isDetached: Boolean(wt?.isDetached ?? repo.isDetached),
+      headOid: wt?.headOid ?? repo.headOid,
+      upstream,
+      ahead: upstream ? Math.max(0, Number(wt?.ahead ?? 0) || 0) : 0,
+      behind: upstream ? Math.max(0, Number(wt?.behind ?? 0) || 0) : 0,
+      conflictedCount: changes.conflicted.length,
+      stagedCount: changes.staged.length,
+      unstagedCount: changes.unstaged.length,
+      untrackedCount: changes.unstaged.filter((item) => Boolean(item.untracked)).length,
+      dirtyCount: uniqueFiles.length,
+      hasConflict: changes.conflicted.length > 0,
+      truncated: false,
+      previewFiles,
+      previewTruncated: uniqueFiles.length > maxPreviewFiles,
+      error: null,
+    };
+  };
+
+  const getReposOverview = (params = {}) => {
+    const rawLimit = params.maxPreviewFiles ?? 20;
+    const maxPreviewFiles = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(50, rawLimit) : 20;
+    const targetPaths = Array.isArray(params.worktreePaths) && params.worktreePaths.length > 0
+      ? new Set(params.worktreePaths.map(normalizeMockKey))
+      : null;
+    const selected = targetPaths
+      ? repositories.filter((repo) => targetPaths.has(normalizeMockKey(repo.worktreePath)))
+      : repositories;
+    return {
+      repos: selected.map((repo) => buildMockRepoOverview(repo, maxPreviewFiles)),
+      fetchedAt: Date.now(),
+    };
+  };
+
+  const getRepoIgnoreSet = (repoId, target) => {
+    const key = `${repoId}|${target}`;
+    let rules = mockIgnoreRules.get(key);
+    if (!rules) {
+      rules = new Set();
+      mockIgnoreRules.set(key, rules);
+    }
+    return rules;
+  };
+
+  const ignorePattern = (params = {}) => {
+    const { repo, wt } = findRepoAndWorktree(params.worktreePath);
+    const pattern = normalizeMockIgnorePattern(params.pattern);
+    const target = params.target ?? '.gitignore';
+    if (target !== '.gitignore' && target !== '.git/info/exclude') {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, `Invalid ignore target "${String(target)}".`);
+    }
+    const untrackPaths = Array.isArray(params.untrackPaths)
+      ? params.untrackPaths.map(validateMockRelativePath)
+      : [];
+
+    for (const relPath of untrackPaths) {
+      if (wt.changes.conflicted.some((item) => item.path === relPath)) {
+        throw new AppError(ERROR_CODES.CONFLICT_BLOCKED, '存在未解决冲突的文件，无法忽略并停止跟踪。');
+      }
+    }
+
+    const rules = getRepoIgnoreSet(repo.id, target);
+    const createdFile = rules.size === 0;
+    const alreadyExists = rules.has(pattern);
+    if (!alreadyExists) {
+      rules.add(pattern);
+    }
+
+    const untrackSet = new Set(untrackPaths);
+    const removedStaged = [];
+    const removedUnstaged = [];
+    const untrackedPaths = [];
+
+    for (const item of wt.changes.staged) {
+      if (untrackSet.has(item.path) || matchesMockIgnorePattern(item.path, pattern)) {
+        if (untrackSet.has(item.path)) {
+          removedStaged.push({ ...item });
+          if (!untrackedPaths.includes(item.path)) untrackedPaths.push(item.path);
+        }
+      }
+    }
+    wt.changes.staged = wt.changes.staged.filter((item) => !removedStaged.some((r) => r.path === item.path));
+
+    for (const item of wt.changes.unstaged) {
+      const hitRule = matchesMockIgnorePattern(item.path, pattern);
+      const hitUntrack = untrackSet.has(item.path);
+      if ((item.untracked && hitRule) || (!item.untracked && hitUntrack)) {
+        removedUnstaged.push({ ...item });
+        if (!item.untracked && !untrackedPaths.includes(item.path)) {
+          untrackedPaths.push(item.path);
+        }
+      }
+    }
+    wt.changes.unstaged = wt.changes.unstaged.filter((item) => !removedUnstaged.some((r) => r.path === item.path));
+
+    for (const relPath of untrackPaths) {
+      const existsInCommit = repo.commits.some((commit) => commit.files.some((f) => f.path === relPath));
+      if (existsInCommit && !untrackedPaths.includes(relPath)) {
+        untrackedPaths.push(relPath);
+      }
+    }
+
+    const undoKey = `${repo.id}|${target}|${pattern}`;
+    mockIgnoreUndo.set(undoKey, {
+      wtPath: wt.path,
+      staged: removedStaged,
+      unstaged: removedUnstaged,
+    });
+    syncMainRepoMirror(repo, wt);
+    return {
+      pattern,
+      target,
+      added: !alreadyExists,
+      alreadyExists,
+      createdFile: !alreadyExists && createdFile,
+      untrackedPaths,
+      revision: bump(),
+    };
+  };
+
+  const unignorePattern = (params = {}) => {
+    const { repo, wt } = findRepoAndWorktree(params.worktreePath);
+    const pattern = normalizeMockIgnorePattern(params.pattern);
+    const target = params.target ?? '.gitignore';
+    if (target !== '.gitignore' && target !== '.git/info/exclude') {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, `Invalid ignore target "${String(target)}".`);
+    }
+    const retrackPaths = Array.isArray(params.retrackPaths)
+      ? params.retrackPaths.map(validateMockRelativePath)
+      : [];
+
+    const rules = getRepoIgnoreSet(repo.id, target);
+    const removed = rules.delete(pattern);
+
+    const undoKey = `${repo.id}|${target}|${pattern}`;
+    const saved = mockIgnoreUndo.get(undoKey);
+    if (saved) {
+      for (const item of saved.staged) {
+        if (!wt.changes.staged.some((existing) => existing.path === item.path)) {
+          wt.changes.staged.push(item);
+        }
+      }
+      for (const item of saved.unstaged) {
+        if (!wt.changes.unstaged.some((existing) => existing.path === item.path)) {
+          wt.changes.unstaged.push(item);
+        }
+      }
+      mockIgnoreUndo.delete(undoKey);
+    }
+    syncMainRepoMirror(repo, wt);
+    return {
+      pattern,
+      target,
+      removed,
+      retrackedPaths: retrackPaths,
+      revision: bump(),
+    };
+  };
+
   return {
     reset,
     getSnapshot,
@@ -1656,6 +1927,9 @@ export function createMockFixtureStore(options = {}) {
     dismissStash,
     removeWorktree,
     pruneWorktrees,
+    getReposOverview,
+    ignorePattern,
+    unignorePattern,
     batchCheckout,
     batchUpdate,
     getPowertoolsStatus,

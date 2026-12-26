@@ -44,7 +44,7 @@ export const computeToastPlacement = (anchorRect, viewportHeight, clipRects = []
  *
  * @param {{ layerEl: HTMLElement, createIcon: (name: string, className?: string) => SVGElement }} options 提示栈挂载层与图标工厂
  * @returns {{
- *   show: (message: string, variant?: 'info' | 'success' | 'warning' | 'error', options?: { detail?: string, anchor?: Element | null }) => void
+ *   show: (message: string, variant?: 'info' | 'success' | 'warning' | 'error', options?: { detail?: string, anchor?: Element | null, action?: { label: string, testid?: string, onClick: () => void | Promise<void> } | null, durationMs?: number }) => void
  * }} 提示控制接口（有 DOM 写入、定时器与 resize 监听副作用）
  */
 export const createToastController = ({ layerEl, createIcon }) => {
@@ -81,7 +81,7 @@ export const createToastController = ({ layerEl, createIcon }) => {
     return stackEl;
   };
 
-  const show = (message, variant = 'info', { detail = '', anchor = null } = {}) => {
+  const show = (message, variant = 'info', { detail = '', anchor = null, action = null, durationMs = null } = {}) => {
     const stackEl = getStack(anchor);
     while (stackEl.children.length >= MAX_TOASTS_PER_STACK) {
       stackEl.firstElementChild.remove();
@@ -128,9 +128,26 @@ export const createToastController = ({ layerEl, createIcon }) => {
     };
 
     closeBtn.addEventListener('click', dismiss);
-    toastEl.append(iconWrap, contentWrap, closeBtn);
+    toastEl.append(iconWrap, contentWrap);
+
+    if (action && typeof action.onClick === 'function' && typeof action.label === 'string' && action.label) {
+      const actionBtn = doc.createElement('button');
+      actionBtn.type = 'button';
+      actionBtn.className = 'gw-toast-action-btn';
+      actionBtn.dataset.testid = action.testid || 'toast-action-btn';
+      actionBtn.textContent = action.label;
+      actionBtn.addEventListener('click', () => {
+        dismiss();
+        void action.onClick();
+      });
+      toastEl.append(actionBtn);
+    }
+
+    toastEl.append(closeBtn);
     stackEl.append(toastEl);
-    timerId = win.setTimeout(dismiss, variant === 'error' || variant === 'warning' ? 5500 : 3400);
+    const defaultDuration = action ? 6000 : (variant === 'error' || variant === 'warning' ? 5500 : 3400);
+    const effectiveDuration = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : defaultDuration;
+    timerId = win.setTimeout(dismiss, effectiveDuration);
   };
 
   win.addEventListener('resize', () => {

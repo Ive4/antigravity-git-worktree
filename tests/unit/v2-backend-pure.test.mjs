@@ -20,9 +20,16 @@ import {
 } from '../../sidecars/panel/backend/preferences.mjs';
 import {
   AUTO_STASH_MESSAGE,
+  buildRepoOverviewFromStatus,
   classifyWorktreeStatus,
   parseRemoteBranchName,
 } from '../../sidecars/panel/backend/git-queries.mjs';
+import {
+  ALLOWED_IGNORE_TARGETS,
+  appendIgnoreLineContent,
+  normalizeIgnorePattern,
+  removeIgnoreLineContent,
+} from '../../sidecars/panel/backend/git-mutations.mjs';
 import {
   MIN_COMPOSER_GIT_BAR_VERSION,
   POWERTOOLS_STATUSES,
@@ -532,3 +539,64 @@ test('powertools-detect: createPowertoolsDetector 支持 TTL 缓存、forceRefre
   assert.equal(calls, 3);
   assert.equal(refreshed.status, 'active');
 });
+
+test('V2.2: buildRepoOverviewFromStatus deduplicates MM/conflict paths and caps previewFiles', () => {
+  const repo = { id: 'repo-1', name: 'app', worktreePath: '/ws/app', branch: 'main' };
+  const statusResult = {
+    branchInfo: { branch: 'main', upstream: 'origin/main', ahead: 3, behind: 1, isDetached: false, headOid: 'abc1234' },
+    changes: {
+      conflicted: [{ path: 'shared.js', status: '!' }],
+      staged: [{ path: 'shared.js', status: 'M' }, { path: 'mm.js', status: 'M' }],
+      unstaged: [{ path: 'mm.js', status: 'M', untracked: false }, { path: 'tmp.log', status: 'U', untracked: true }],
+      truncated: false,
+    },
+  };
+  const ov = buildRepoOverviewFromStatus(repo, statusResult, { maxPreviewFiles: 2 });
+  assert.equal(ov.dirtyCount, 3);
+  assert.equal(ov.conflictedCount, 1);
+  assert.equal(ov.stagedCount, 2);
+  assert.equal(ov.unstagedCount, 2);
+  assert.equal(ov.untrackedCount, 1);
+  assert.equal(ov.ahead, 3);
+  assert.equal(ov.behind, 1);
+  assert.equal(ov.hasConflict, true);
+  assert.equal(ov.previewFiles.length, 2);
+  assert.equal(ov.previewTruncated, true);
+  assert.equal(ov.previewFiles[0].path, 'shared.js');
+  assert.equal(ov.previewFiles[0].group, 'conflicted');
+  assert.equal(ov.previewFiles[1].path, 'mm.js');
+  assert.equal(ov.previewFiles[1].group, 'staged');
+
+  // Without upstream, ahead/behind forced to 0
+  const noUp = buildRepoOverviewFromStatus(repo, {
+    branchInfo: { branch: 'feat', upstream: null, ahead: 5, behind: 2 },
+    changes: { conflicted: [], staged: [], unstaged: [] },
+  });
+  assert.equal(noUp.ahead, 0);
+  assert.equal(noUp.behind, 0);
+  assert.equal(noUp.dirtyCount, 0);
+});
+
+test('V2.2: normalizeIgnorePattern, appendIgnoreLineContent, and removeIgnoreLineContent enforce safety and idempotency', () => {
+  assert.deepEqual(ALLOWED_IGNORE_TARGETS, ['.gitignore', '.git/info/exclude']);
+  assert.equal(normalizeIgnorePattern('  .\\logs\\debug.log  '), 'logs/debug.log');
+  assert.equal(normalizeIgnorePattern('*.tmp'), '*.tmp');
+  assert.throws(() => normalizeIgnorePattern(''), /empty/i);
+  assert.throws(() => normalizeIgnorePattern('   '), /empty/i);
+  assert.throws(() => normalizeIgnorePattern('a\nb'), /single-line/i);
+  assert.throws(() => normalizeIgnorePattern('a\rb'), /single-line/i);
+  assert.throws(() => normalizeIgnorePattern('a\0b'), /single-line/i);
+  assert.throws(() => normalizeIgnorePattern('x'.repeat(513)), /exceeds/i);
+
+  // Append on empty / without trailing newline / CRLF / idempotent duplicate
+  assert.deepEqual(appendIgnoreLineContent('', '*.log'), { content: '*.log\n', added: true, alreadyExists: false });
+  assert.deepEqual(appendIgnoreLineContent('dist/', '*.log'), { content: 'dist/\n*.log\n', added: true, alreadyExists: false });
+  assert.deepEqual(appendIgnoreLineContent('dist/\r\n', '*.log'), { content: 'dist/\r\n*.log\r\n', added: true, alreadyExists: false });
+  assert.deepEqual(appendIgnoreLineContent('dist/\n  *.log  \n', '*.log'), { content: 'dist/\n  *.log  \n', added: false, alreadyExists: true });
+
+  // Remove removes last matching entry preserving EOL and reports isEmpty
+  assert.deepEqual(removeIgnoreLineContent('*.log\n', '*.log'), { content: '', removed: true, isEmpty: true });
+  assert.deepEqual(removeIgnoreLineContent('a\r\n*.log\r\nb\r\n*.log\r\n', '*.log'), { content: 'a\r\n*.log\r\nb\r\n', removed: true, isEmpty: false });
+  assert.deepEqual(removeIgnoreLineContent('dist/\n', '*.log'), { content: 'dist/\n', removed: false, isEmpty: false });
+});
+

@@ -1,5 +1,9 @@
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import {
   createWorktreePathResolver,
+  isPathInside,
   normalizeFsPath,
 } from './discovery.mjs';
 import {
@@ -17,6 +21,7 @@ import {
   runGitNetwork,
   runGitRead,
   runGitWrite,
+  splitNullTokens,
 } from './git-runner.mjs';
 import {
   updateBranchLocked,
@@ -808,3 +813,368 @@ export async function pushBranch(params) {
     remote: targetRemote,
   };
 }
+
+export const ALLOWED_IGNORE_TARGETS = Object.freeze(['.gitignore', '.git/info/exclude']);
+
+const MAX_IGNORE_PATTERN_LENGTH = 512;
+const IGNORE_CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f\r\n]/;
+
+/**
+ * 校验并规范化写入 `.gitignore` 或 `.git/info/exclude` 的规则文本。
+ * 拒绝换行、空字节、控制字符、空白或超长字符串，并统一斜杠与去除前导 `./`。
+ *
+ * @param {unknown} rawPattern 原始规则输入
+ * @returns {string} 规范化规则文本
+ */
+export function normalizeIgnorePattern(rawPattern) {
+  if (typeof rawPattern !== 'string' || IGNORE_CONTROL_CHAR_PATTERN.test(rawPattern)) {
+    throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Ignore pattern must be a single-line string without control characters.');
+  }
+  const trimmed = rawPattern.trim();
+  if (!trimmed) {
+    throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Ignore pattern cannot be empty.');
+  }
+  if (trimmed.length > MAX_IGNORE_PATTERN_LENGTH) {
+    throw new AppError(ERROR_CODES.INVALID_REQUEST, `Ignore pattern exceeds ${MAX_IGNORE_PATTERN_LENGTH} characters.`);
+  }
+  let normalized = trimmed.replaceAll('\\', '/');
+  if (normalized.length > 2 && normalized.startsWith('./')) {
+    normalized = normalized.slice(2);
+  }
+  return normalized;
+}
+
+/**
+ * 纯函数：以幂等且保留原换行风格的方式向 ignore 文件内容末尾追加规则。
+ *
+ * @param {string} existingText 原文件内容
+ * @param {string} pattern 已规范化的规则文本
+ * @returns {{ content: string, added: boolean, alreadyExists: boolean }} 更新后文本与变更标记
+ */
+export function appendIgnoreLineContent(existingText, pattern) {
+  const text = typeof existingText === 'string' ? existingText : '';
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const lines = text.length === 0 ? [] : text.split(/\r?\n/);
+  const alreadyExists = lines.some((line) => line.trim() === pattern);
+  if (alreadyExists) {
+    return { content: text, added: false, alreadyExists: true };
+  }
+  const separator = text.length > 0 && !text.endsWith('\n') && !text.endsWith('\r') ? eol : '';
+  return {
+    content: `${text}${separator}${pattern}${eol}`,
+    added: true,
+    alreadyExists: false,
+  };
+}
+
+/**
+ * 纯函数：从 ignore 文件内容中移除最后一条匹配的规则（按 `trim()` 精确比对）。
+ *
+ * @param {string} existingText 原文件内容
+ * @param {string} pattern 已规范化的规则文本
+ * @returns {{ content: string, removed: boolean, isEmpty: boolean }} 更新后文本与状态标记
+ */
+export function removeIgnoreLineContent(existingText, pattern) {
+  const text = typeof existingText === 'string' ? existingText : '';
+  if (!text) {
+    return { content: '', removed: false, isEmpty: true };
+  }
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const hadTrailingNewline = text.endsWith('\n');
+  const lines = text.split(/\r?\n/);
+  if (hadTrailingNewline && lines.at(-1) === '') {
+    lines.pop();
+  }
+  let matchIndex = -1;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (lines[i].trim() === pattern) {
+      matchIndex = i;
+      break;
+    }
+  }
+  if (matchIndex === -1) {
+    return { content: text, removed: false, isEmpty: text.trim().length === 0 };
+  }
+  lines.splice(matchIndex, 1);
+  const nextContent = lines.length === 0 ? '' : `${lines.join(eol)}${hadTrailingNewline ? eol : ''}`;
+  return {
+    content: nextContent,
+    removed: true,
+    isEmpty: nextContent.trim().length === 0,
+  };
+}
+
+async function assertNotEscapingBySymlink(rootDir, candidatePath, message) {
+  let lstat = null;
+  try {
+    lstat = await fs.lstat(candidatePath);
+  } catch {
+    return;
+  }
+  if (!lstat.isSymbolicLink()) {
+    return;
+  }
+  let targetReal = null;
+  try {
+    targetReal = await fs.realpath(candidatePath);
+  } catch {
+    try {
+      const linkDest = await fs.readlink(candidatePath);
+      targetReal = path.resolve(path.dirname(candidatePath), linkDest);
+    } catch {
+      throw new AppError(ERROR_CODES.OUT_OF_WORKTREE, message);
+    }
+  }
+  if (!isPathInside(rootDir, targetReal, { resolveRealpath: false })) {
+    throw new AppError(ERROR_CODES.OUT_OF_WORKTREE, message);
+  }
+}
+
+async function resolveIgnoreTargetFile({ worktreePath, gitCommonDir, target }) {
+  if (!ALLOWED_IGNORE_TARGETS.includes(target)) {
+    throw new AppError(
+      ERROR_CODES.INVALID_REQUEST,
+      `Invalid ignore target "${String(target)}". Allowed: ${ALLOWED_IGNORE_TARGETS.join(', ')}.`,
+    );
+  }
+
+  if (target === '.gitignore') {
+    const resolvePath = createWorktreePathResolver(worktreePath);
+    return resolvePath('.gitignore').fullPath;
+  }
+
+  // 关联 Worktree 的 .git 是文件而非目录，info/exclude 必须写入共享 gitCommonDir
+  const commonReal = normalizeFsPath(gitCommonDir, { resolveRealpath: true }) ?? gitCommonDir;
+  const infoDir = path.join(commonReal, 'info');
+  const excludePath = path.join(infoDir, 'exclude');
+  if (!isPathInside(commonReal, infoDir, { resolveRealpath: false })
+    || !isPathInside(commonReal, excludePath, { resolveRealpath: false })) {
+    throw new AppError(ERROR_CODES.OUT_OF_WORKTREE, 'Resolved ignore exclude path escapes git common directory.');
+  }
+  await assertNotEscapingBySymlink(commonReal, infoDir, 'git info directory symlink escapes repository boundary.');
+  await assertNotEscapingBySymlink(commonReal, excludePath, 'git exclude file symlink escapes repository boundary.');
+  return excludePath;
+}
+
+async function atomicWriteText(filePath, content) {
+  const dir = path.dirname(filePath);
+  await fs.mkdir(dir, { recursive: true });
+  const tempName = `${path.basename(filePath)}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+  const tempPath = path.join(dir, tempName);
+  try {
+    await fs.writeFile(tempPath, content, 'utf8');
+    await fs.rename(tempPath, filePath);
+  } catch (error) {
+    await fs.rm(tempPath, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+function validateOptionalRelativePaths(worktreePath, rawPaths, fieldName) {
+  if (rawPaths === undefined || rawPaths === null) {
+    return [];
+  }
+  if (!Array.isArray(rawPaths)) {
+    throw new AppError(ERROR_CODES.INVALID_REQUEST, `${fieldName} must be an array of relative paths.`);
+  }
+  if (rawPaths.length === 0) {
+    return [];
+  }
+  return validateAndNormalizePaths(worktreePath, rawPaths);
+}
+
+/**
+ * 向仓库 `.gitignore` 或共享 `.git/info/exclude` 原子追加忽略规则，
+ * 并可按需对已跟踪、无冲突的目标文件执行 `git rm --cached`（保留本地磁盘文件）。
+ *
+ * @param {{
+ *   worktreePath: string,
+ *   gitCommonDir?: string,
+ *   pattern: string,
+ *   target?: '.gitignore' | '.git/info/exclude',
+ *   untrackPaths?: string[],
+ *   runGitRead?: typeof runGitRead,
+ *   runGitWrite?: typeof runGitWrite,
+ *   timeoutMs?: number,
+ *   lockRetryDelaysMs?: number[],
+ *   sleepFn?: (ms: number) => Promise<void>
+ * }} params 忽略操作参数
+ * @returns {Promise<{ pattern: string, target: string, added: boolean, alreadyExists: boolean, createdFile: boolean, untrackedPaths: string[] }>} 执行结果
+ */
+export async function addIgnorePattern(params) {
+  const worktreePath = assertValidWorktreePath(params?.worktreePath);
+  const gitCommonDir = resolveCommonDir(worktreePath, params?.gitCommonDir);
+  const normalizedPattern = normalizeIgnorePattern(params?.pattern);
+  const target = params?.target ?? '.gitignore';
+  const validatedUntrackPaths = validateOptionalRelativePaths(worktreePath, params?.untrackPaths, 'untrackPaths');
+  const targetPath = await resolveIgnoreTargetFile({ worktreePath, gitCommonDir, target });
+
+  const runReadFn = params?.runGitRead ?? runGitRead;
+  const runWriteFn = params?.runGitWrite ?? runGitWrite;
+  const writeOpts = extractWriteRunnerOptions(params ?? {});
+
+  return enqueueRepositoryAndWorktreeWrite(gitCommonDir, worktreePath, async () => {
+    const trackedToRemove = [];
+    if (validatedUntrackPaths.length > 0) {
+      for (const batch of chunkPaths(validatedUntrackPaths)) {
+        const unmergedRes = await runReadFn(
+          buildGitArgs('ls-files', { flags: ['--unmerged', '-z'], paths: batch }),
+          { cwd: worktreePath, timeoutMs: params?.timeoutMs },
+        );
+        if (unmergedRes.stdout.length > 0) {
+          throw new AppError(ERROR_CODES.CONFLICT_BLOCKED, '存在未解决冲突的文件，无法忽略并停止跟踪。');
+        }
+        const trackedRes = await runReadFn(
+          buildGitArgs('ls-files', { flags: ['-z'], paths: batch }),
+          { cwd: worktreePath, timeoutMs: params?.timeoutMs },
+        );
+        for (const token of splitNullTokens(trackedRes.stdout)) {
+          if (token) trackedToRemove.push(token);
+        }
+      }
+    }
+
+    let existingText = '';
+    let createdFile = false;
+    try {
+      existingText = await fs.readFile(targetPath, 'utf8');
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        createdFile = true;
+      } else {
+        throw error;
+      }
+    }
+
+    const { content, added, alreadyExists } = appendIgnoreLineContent(existingText, normalizedPattern);
+    if (!alreadyExists) {
+      await atomicWriteText(targetPath, content);
+    }
+
+    if (trackedToRemove.length > 0) {
+      for (const batch of chunkPaths(trackedToRemove)) {
+        await runWriteFn(
+          buildGitArgs('rm', { flags: ['--cached', '--ignore-unmatch'], paths: batch }),
+          { cwd: worktreePath, lockMode: 'none', ...writeOpts },
+        );
+      }
+    }
+
+    return {
+      pattern: normalizedPattern,
+      target,
+      added,
+      alreadyExists,
+      createdFile: added && createdFile,
+      untrackedPaths: trackedToRemove,
+    };
+  });
+}
+
+/**
+ * 撤销先前写入 `.gitignore` 或共享 `.git/info/exclude` 的规则，
+ * 并可按需恢复先前停止跟踪的文件索引状态（`HEAD` 内文件走 `git restore --staged`，新增文件走 `git add`）。
+ *
+ * @param {{
+ *   worktreePath: string,
+ *   gitCommonDir?: string,
+ *   pattern: string,
+ *   target?: '.gitignore' | '.git/info/exclude',
+ *   removeEmptyFile?: boolean,
+ *   retrackPaths?: string[],
+ *   runGitRead?: typeof runGitRead,
+ *   runGitWrite?: typeof runGitWrite,
+ *   timeoutMs?: number,
+ *   lockRetryDelaysMs?: number[],
+ *   sleepFn?: (ms: number) => Promise<void>
+ * }} params 撤销忽略参数
+ * @returns {Promise<{ pattern: string, target: string, removed: boolean, retrackedPaths: string[] }>} 执行结果
+ */
+export async function removeIgnorePattern(params) {
+  const worktreePath = assertValidWorktreePath(params?.worktreePath);
+  const gitCommonDir = resolveCommonDir(worktreePath, params?.gitCommonDir);
+  const normalizedPattern = normalizeIgnorePattern(params?.pattern);
+  const target = params?.target ?? '.gitignore';
+  const removeEmptyFile = params?.removeEmptyFile ?? false;
+  if (typeof removeEmptyFile !== 'boolean') {
+    throw new AppError(ERROR_CODES.INVALID_REQUEST, 'removeEmptyFile must be a boolean.');
+  }
+  const validatedRetrackPaths = validateOptionalRelativePaths(worktreePath, params?.retrackPaths, 'retrackPaths');
+  const targetPath = await resolveIgnoreTargetFile({ worktreePath, gitCommonDir, target });
+
+  const runReadFn = params?.runGitRead ?? runGitRead;
+  const runWriteFn = params?.runGitWrite ?? runGitWrite;
+  const writeOpts = extractWriteRunnerOptions(params ?? {});
+
+  return enqueueRepositoryAndWorktreeWrite(gitCommonDir, worktreePath, async () => {
+    let removed = false;
+    try {
+      const existingText = await fs.readFile(targetPath, 'utf8');
+      const next = removeIgnoreLineContent(existingText, normalizedPattern);
+      removed = next.removed;
+      if (removed) {
+        if (removeEmptyFile && next.isEmpty) {
+          await fs.rm(targetPath, { force: true });
+        } else {
+          await atomicWriteText(targetPath, next.content);
+        }
+      }
+    } catch (error) {
+      if (error?.code !== 'ENOENT') {
+        throw error;
+      }
+    }
+
+    const retrackedPaths = [];
+    if (validatedRetrackPaths.length > 0) {
+      const inHeadSet = new Set();
+      for (const batch of chunkPaths(validatedRetrackPaths)) {
+        const treeRes = await runReadFn(
+          buildGitArgs('ls-tree', { flags: ['--name-only', '-z'], refs: ['HEAD'], paths: batch }),
+          { cwd: worktreePath, allowNonZero: true, timeoutMs: params?.timeoutMs },
+        );
+        if (treeRes.exitCode === 0) {
+          for (const token of splitNullTokens(treeRes.stdout)) {
+            if (token) inHeadSet.add(token);
+          }
+        }
+      }
+
+      const inHeadPaths = validatedRetrackPaths.filter((item) => inHeadSet.has(item));
+      const notInHeadPaths = validatedRetrackPaths.filter((item) => !inHeadSet.has(item));
+
+      for (const batch of chunkPaths(inHeadPaths)) {
+        await runWriteFn(
+          buildGitArgs('restore', { flags: ['--staged'], paths: batch }),
+          { cwd: worktreePath, lockMode: 'none', ...writeOpts },
+        );
+        retrackedPaths.push(...batch);
+      }
+
+      const existingNotInHead = [];
+      for (const relPath of notInHeadPaths) {
+        try {
+          await fs.lstat(path.join(worktreePath, relPath));
+          existingNotInHead.push(relPath);
+        } catch {
+          // 文件已从磁盘移除时跳过 git add，保持撤销幂等
+        }
+      }
+      for (const batch of chunkPaths(existingNotInHead)) {
+        await runWriteFn(
+          buildGitArgs('add', { paths: batch }),
+          { cwd: worktreePath, lockMode: 'none', ...writeOpts },
+        );
+        retrackedPaths.push(...batch);
+      }
+    }
+
+    return {
+      pattern: normalizedPattern,
+      target,
+      removed,
+      retrackedPaths,
+    };
+  });
+}
+

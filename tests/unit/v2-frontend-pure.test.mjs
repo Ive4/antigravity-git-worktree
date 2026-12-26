@@ -53,6 +53,8 @@ import {
   aggregateBatchBranchOptions,
 } from '../../sidecars/panel/public/modules/branch-picker.js';
 import { describeReposDock } from '../../sidecars/panel/public/modules/repos-dock.js';
+import { buildIgnorePatternOptions } from '../../sidecars/panel/public/modules/ignore-popover.js';
+import { describeComposerContext } from '../../sidecars/panel/public/modules/changes-view.js';
 import { resolveRefsForBadge } from '../../sidecars/panel/public/modules/graph-view.js';
 import { createPeriodicAutoFetchController } from '../../sidecars/panel/public/app.js';
 
@@ -514,7 +516,7 @@ test('header-view: describeHeaderState handles repo modes, role badges, sync chi
   });
   assert.equal(single.repoMode, 'single');
   assert.equal(single.showReturnToConversation, false);
-  assert.equal(single.roleBadge.kind, 'main-conversation');
+  assert.equal(single.roleBadge, null);
   assert.equal(single.behindChip.count, 3);
   assert.equal(single.behindChip.disabled, false);
   assert.equal(single.aheadChip.count, 2);
@@ -555,7 +557,7 @@ test('header-view: describeHeaderState handles repo modes, role badges, sync chi
     nowMs,
     t,
   });
-  assert.equal(convWt.roleBadge.kind, 'conversation');
+  assert.equal(convWt.roleBadge, null);
   assert.equal(convWt.showReturnToConversation, false);
   assert.equal(convWt.lastFetchedLabel, t('header.lastFetchedNever'));
 
@@ -965,6 +967,7 @@ test('app: createPeriodicAutoFetchController handles 180s interval, 0 stop, hidd
 test('public-bundle: registers V2 modules, excludes retired modules, and compiles cleanly', () => {
   for (const mod of [
     'modules/icons.js',
+    'modules/ignore-popover.js',
     'modules/file-icons.js',
     'modules/header-view.js',
     'modules/repos-dock.js',
@@ -1195,4 +1198,90 @@ test('graph-view: resolveRefsForBadge maps single and collapsed badges back to c
   );
   assert.deepEqual(resolveRefsForBadge(null, commitRefs, vmRefs), []);
 });
+
+test('V2.2: buildIgnorePatternOptions, describeReposDock overview/onlyDirty/aggregate, describeComposerContext, and ban/filter icons', () => {
+  const tZh = createTranslator('zh-CN');
+
+  // 1) ban & filter icons exist and render without innerHTML
+  const mockDoc = createMockDocument();
+  assert.ok(ICON_SVG_SPECS.ban);
+  assert.ok(ICON_SVG_SPECS.filter);
+  const banSvg = createIcon(mockDoc, 'ban');
+  const filterSvg = createIcon(mockDoc, 'filter');
+  assert.equal(banSvg.attributes.get('data-icon'), 'ban');
+  assert.equal(filterSvg.attributes.get('data-icon'), 'filter');
+
+  // 2) buildIgnorePatternOptions handles nested file, dotfile, dir, and root file
+  assert.deepEqual(
+    buildIgnorePatternOptions('logs/debug.log', tZh).map((item) => item.pattern),
+    ['logs/debug.log', '*.log', 'logs/'],
+  );
+  assert.deepEqual(
+    buildIgnorePatternOptions('.env', tZh).map((item) => item.pattern),
+    ['.env'],
+  );
+  assert.deepEqual(
+    buildIgnorePatternOptions('dist/', tZh).map((item) => item.pattern),
+    ['dist/'],
+  );
+  assert.deepEqual(
+    buildIgnorePatternOptions('src\\tmp\\cache.json', tZh).map((item) => item.pattern),
+    ['src/tmp/cache.json', '*.json', 'src/tmp/'],
+  );
+
+  // 3) describeReposDock aggregates health map, supports onlyDirty, and keeps active repo live
+  const repoA = { id: 'repo-a', name: 'alpha', worktreePath: '/ws/a', isBare: false, branch: 'main', upstream: 'origin/main', ahead: 2, behind: 0 };
+  const repoB = { id: 'repo-b', name: 'beta', worktreePath: '/ws/b', isBare: false, branch: 'dev' };
+  const repoC = { id: 'repo-c', name: 'gamma', worktreePath: '/ws/c', isBare: false, branch: 'main' };
+  const changesA = { conflicted: [], staged: [{ path: 'a.js' }], unstaged: [{ path: 'a.js' }, { path: 'b.js', untracked: true }] };
+  const healthMap = new Map([
+    ['repo-b', { id: 'repo-b', upstream: 'origin/dev', ahead: 0, behind: 1, conflictedCount: 1, dirtyCount: 3, previewFiles: [{ path: 'c.js', group: 'conflicted', status: '!' }], previewTruncated: false }],
+    ['repo-c', { id: 'repo-c', upstream: 'origin/main', ahead: 0, behind: 0, conflictedCount: 0, dirtyCount: 0, previewFiles: [], previewTruncated: false }],
+  ]);
+
+  const dock = describeReposDock({
+    repositories: [repoA, repoB, repoC],
+    activeRepo: repoA,
+    changes: changesA,
+    repoHealthById: healthMap,
+    onlyDirty: true,
+    t: tZh,
+  });
+  assert.equal(dock.visible, true);
+  assert.equal(dock.rows.length, 3);
+  assert.equal(dock.visibleRows.length, 2, 'onlyDirty hides clean repo-c');
+  assert.deepEqual(dock.visibleRows.map((r) => r.id), ['repo-a', 'repo-b']);
+  assert.equal(dock.rows[0].dirtyCount, 2, 'MM file a.js deduplicated');
+  assert.equal(dock.rows[1].conflictedCount, 1);
+  assert.equal(dock.rows[1].behindCount, 1);
+  assert.equal(dock.rows[1].statusTone, 'conflict');
+  assert.deepEqual(dock.aggregate, {
+    conflictedReposCount: 1,
+    dirtyReposCount: 2,
+    activeReposCount: 2,
+    totalConflicted: 1,
+    totalDirtyFiles: 5,
+    totalBehind: 1,
+    totalAhead: 2,
+  });
+
+  // 4) describeComposerContext reports staged ratio, sync counts, and otherActiveRepos
+  const ctx = describeComposerContext({
+    activeRepo: repoA,
+    changes: changesA,
+    repositories: [repoA, repoB, repoC],
+    repoHealthById: healthMap,
+    t: tZh,
+  });
+  assert.equal(ctx.visible, true);
+  assert.equal(ctx.isMultiRepo, true);
+  assert.equal(ctx.stagedCount, 1);
+  assert.equal(ctx.totalDirtyCount, 2);
+  assert.equal(ctx.ahead, 2);
+  assert.equal(ctx.otherActiveRepos.length, 1);
+  assert.equal(ctx.otherActiveRepos[0].id, 'repo-b');
+  assert.equal(ctx.statusText, tZh('composer.stagedRatio', { staged: 1, total: 2 }));
+  assert.equal(ctx.otherReposLabel, tZh('composer.otherReposActive', { count: 1 }));
+});
+
 

@@ -1,6 +1,6 @@
 /**
  * V2 紧凑双行顶栏视图组件。
- * 第 1 行：Repository 选择器、Worktree 角色徽标与「↩ 回对话」、GitToolBox `↓N / ↑M` 胶囊、分体「更新 ▾」按钮。
+ * 第 1 行：Repository 选择器、跨 Worktree 查看时的「查看中」徽标与「↩ 回对话」、GitToolBox `↓N / ↑M` 胶囊、分体「更新 ▾」按钮。
  * 第 2 行：当前分支速切胶囊、手动/自动 Fetch 状态按钮、无上游发布快捷入口、`⚙` 偏好设置菜单。
  * 严格零 innerHTML，仅允许顶层具名 import/export 以兼容 public-bundle.mjs 经典脚本装配。
  */
@@ -112,7 +112,7 @@ const strategyLabelOf = (strategy, t) => {
  *   repoMode: 'none' | 'single' | 'multi',
  *   repositories: Array<Record<string, any>>,
  *   activeRepoName: string,
- *   roleBadge: { kind: 'main-conversation' | 'main' | 'conversation' | 'inspecting', label: string } | null,
+ *   roleBadge: { kind: 'inspecting', label: string } | null,
  *   showReturnToConversation: boolean,
  *   behindChip: { visible: boolean, count: number, label: string, title: string, disabled: boolean } | null,
  *   aheadChip: { visible: boolean, count: number, label: string, title: string, disabled: boolean } | null,
@@ -203,18 +203,9 @@ export const describeHeaderState = ({
   const convKey = normalizeComparePath(activeRepo.conversationWorktreePath);
   const viewingKey = normalizeComparePath(selectedWorktreePath || activeRepo.worktreePath);
   const isInspecting = Boolean(convKey && viewingKey && convKey !== viewingKey);
-  const isMain = Boolean(activeRepo.isMainWorktree);
-
-  let roleBadge;
-  if (isInspecting) {
-    roleBadge = { kind: 'inspecting', label: t('header.roleViewing') };
-  } else if (isMain && convKey && normalizeComparePath(activeRepo.worktreePath) === convKey) {
-    roleBadge = { kind: 'main-conversation', label: t('header.roleMainConversation') };
-  } else if (isMain) {
-    roleBadge = { kind: 'main', label: t('header.roleMain') };
-  } else {
-    roleBadge = { kind: 'conversation', label: t('header.roleConversation') };
-  }
+  const roleBadge = isInspecting
+    ? { kind: 'inspecting', label: t('header.roleViewing') }
+    : null;
 
   const conflictedCount = Math.max(
     Number(changes?.conflicted?.length ?? 0),
@@ -432,13 +423,81 @@ export const createHeaderView = (elements, deps = {}) => {
     return divider;
   };
 
+  const lookupHealth = (repoHealthById, repoId) => {
+    if (!repoHealthById || !repoId) return null;
+    if (repoHealthById instanceof Map) return repoHealthById.get(repoId) ?? null;
+    return typeof repoHealthById === 'object' && Object.hasOwn(repoHealthById, repoId)
+      ? repoHealthById[repoId] ?? null
+      : null;
+  };
+
+  const countUniqueActiveChanges = (changes) => {
+    const seen = new Set();
+    for (const item of changes?.conflicted ?? []) if (item?.path) seen.add(item.path);
+    for (const item of changes?.staged ?? []) if (item?.path) seen.add(item.path);
+    for (const item of changes?.unstaged ?? []) if (item?.path) seen.add(item.path);
+    return seen.size;
+  };
+
+  const buildRepoMenuMetaEl = (repo, activeRepo, changes, repoHealthById) => {
+    const isActive = Boolean(activeRepo && repo.id === activeRepo.id);
+    const health = lookupHealth(repoHealthById, repo.id);
+    let conflicted = 0;
+    let dirty = 0;
+    let behind = 0;
+    let ahead = 0;
+    if (isActive && !repo.isBare) {
+      if (changes && typeof changes === 'object') {
+        conflicted = Math.max(0, Number(changes.conflicted?.length ?? 0) || 0);
+        dirty = countUniqueActiveChanges(changes);
+      }
+      if (activeRepo.upstream) {
+        behind = Math.max(0, Number(activeRepo.behind ?? 0) || 0);
+        ahead = Math.max(0, Number(activeRepo.ahead ?? 0) || 0);
+      }
+    } else if (health && !repo.isBare) {
+      conflicted = Math.max(0, Number(health.conflictedCount ?? 0) || 0);
+      dirty = Math.max(0, Number(health.dirtyCount ?? 0) || 0);
+      if (health.upstream) {
+        behind = Math.max(0, Number(health.behind ?? 0) || 0);
+        ahead = Math.max(0, Number(health.ahead ?? 0) || 0);
+      }
+    }
+
+    const parts = [];
+    const appendBadge = (className, text) => {
+      const span = doc.createElement('span');
+      span.className = className;
+      span.textContent = text;
+      parts.push(span);
+    };
+    if (conflicted > 0) appendBadge('gw-repo-mini-badge is-conflict', `!${conflicted}`);
+    else if (dirty > 0) appendBadge('gw-repo-mini-badge is-dirty', `●${dirty}`);
+    if (behind > 0) appendBadge('gw-repo-mini-badge is-behind', `↓${behind}`);
+    if (ahead > 0) appendBadge('gw-repo-mini-badge is-ahead', `↑${ahead}`);
+
+    const branchText = (isActive ? activeRepo?.branch : (repo.branch || health?.branch)) || '';
+    if (parts.length === 0 && !branchText) return null;
+
+    const metaEl = doc.createElement('span');
+    metaEl.className = 'gw-menu-item-meta';
+    metaEl.append(...parts);
+    if (branchText) {
+      const branchSpan = doc.createElement('span');
+      branchSpan.className = 'gw-menu-item-branch';
+      branchSpan.textContent = branchText;
+      metaEl.append(branchSpan);
+    }
+    return metaEl;
+  };
+
   const openRepoMenu = (anchorEl) => {
     if (!latestState || !latestDesc) return;
-    const { activeRepo } = latestState;
+    const { activeRepo, changes = null, repoHealthById = null } = latestState;
     const fragment = doc.createDocumentFragment();
     for (const repo of latestDesc.repositories) {
       const selected = repo.id === activeRepo?.id;
-      fragment.append(createMenuItem({
+      const itemEl = createMenuItem({
         label: repo.name || repo.id,
         selected,
         testid: `header-repo-option-${repo.id}`,
@@ -447,7 +506,10 @@ export const createHeaderView = (elements, deps = {}) => {
           closeMenus();
           if (!selected) deps.onSelectRepo?.(repo.id);
         },
-      }));
+      });
+      const metaEl = buildRepoMenuMetaEl(repo, activeRepo, changes, repoHealthById);
+      if (metaEl) itemEl.append(metaEl);
+      fragment.append(itemEl);
     }
     menuEl.replaceChildren(fragment);
     menuEl.classList.remove('hidden');

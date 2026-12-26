@@ -1244,3 +1244,207 @@ test('V2.1 HTTP: batch-checkout 与 batch-update 多仓库隔离执行、远端�
   assert.equal(busyByPath.get(normalizeFsPath(fixtureB)).reason, 'not_found');
   assert.equal(busyByPath.get(normalizeFsPath(fixtureC)).reason, 'not_found');
 });
+
+test('V2.2 HTTP: repos/overview、changes/ignore 与 unignore（含关联 Worktree info/exclude、tracked rm --cached、安全守卫与 mock）', async (t) => {
+  assert.ok(API_ROUTES.includes('/api/repos/overview'));
+  assert.ok(API_ROUTES.includes('/api/changes/ignore'));
+  assert.ok(API_ROUTES.includes('/api/changes/unignore'));
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'v22-overview-ignore-'));
+  const repoA = path.join(root, 'repo-a');
+  const originA = path.join(root, 'origin-a.git');
+  const repoB = path.join(root, 'repo-b');
+  const linkedWtB = path.join(root, 'repo-b-linked');
+  const outsideRepo = path.join(root, 'outside-repo');
+
+  await execGit(['init', '--bare', '-b', 'main', originA], root);
+  await initConfiguredRepo(repoA, 'main');
+  await execGit(['remote', 'add', 'origin', originA], repoA);
+  await commitFile(repoA, 'tracked.txt', 'v1\n', 'feat: tracked v1');
+  await commitFile(repoA, 'added.log', 'initial log\n', 'feat: tracked log');
+  await execGit(['push', '-u', 'origin', 'main'], repoA);
+  fs.writeFileSync(path.join(repoA, 'tracked.txt'), 'v2\n', 'utf8');
+  fs.mkdirSync(path.join(repoA, 'logs'), { recursive: true });
+  fs.writeFileSync(path.join(repoA, 'logs', 'debug.log'), 'debug line\n', 'utf8');
+
+  await initConfiguredRepo(repoB, 'main');
+  await commitFile(repoB, 'b.txt', 'b1\n', 'feat: b init');
+  await execGit(['worktree', 'add', '-b', 'feat/wt', linkedWtB], repoB);
+  fs.writeFileSync(path.join(linkedWtB, 'local-only.tmp'), 'temp\n', 'utf8');
+
+  await initConfiguredRepo(outsideRepo, 'main');
+  await commitFile(outsideRepo, 'out.txt', 'out\n', 'chore: outside');
+
+  const server = await startStandaloneServer({
+    port: 0,
+    preferencesPath: path.join(root, 'prefs.json'),
+  });
+  t.after(async () => {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const workspaceUris = [toFileUri(repoA), toFileUri(repoB)];
+
+  // 1) Snapshot preserves legacy summary contract (no ahead on non-active repo)
+  const snap = await postApi(server.url, '/api/snapshot', { workspaceUris });
+  assert.equal(snap.response.status, 200);
+  const repoBSummary = snap.json.data.repositories.find((r) => normalizeFsPath(r.worktreePath) === normalizeFsPath(repoB));
+  assert.equal('ahead' in repoBSummary, false);
+
+  // 2) /api/repos/overview returns accurate dirty/untracked/preview counts for all repos
+  const overviewRes = await postApi(server.url, '/api/repos/overview', { workspaceUris, maxPreviewFiles: 10 });
+  assert.equal(overviewRes.response.status, 200);
+  const ovByPath = new Map(overviewRes.json.data.repos.map((r) => [normalizeFsPath(r.worktreePath), r]));
+  const ovA = ovByPath.get(normalizeFsPath(repoA));
+  assert.equal(ovA.dirtyCount, 2);
+  assert.equal(ovA.untrackedCount, 1);
+  assert.ok(ovA.previewFiles.some((f) => f.path === 'logs/' && f.untracked === true && f.tracked === false));
+  assert.ok(ovA.previewFiles.some((f) => f.path === 'tracked.txt' && f.tracked === true));
+
+  // 3) Ignore untracked file in .gitignore + idempotency + undo removes created .gitignore
+  const ignUntracked = await postApi(server.url, '/api/changes/ignore', {
+    worktreePath: repoA,
+    pattern: 'logs/debug.log',
+    target: '.gitignore',
+    workspaceUris,
+  });
+  assert.equal(ignUntracked.response.status, 200);
+  assert.equal(ignUntracked.json.data.added, true);
+  assert.equal(ignUntracked.json.data.createdFile, true);
+  assert.match(fs.readFileSync(path.join(repoA, '.gitignore'), 'utf8'), /logs\/debug\.log/);
+
+  const ignDup = await postApi(server.url, '/api/changes/ignore', {
+    worktreePath: repoA,
+    pattern: 'logs/debug.log',
+    target: '.gitignore',
+    workspaceUris,
+  });
+  assert.equal(ignDup.response.status, 200);
+  assert.equal(ignDup.json.data.added, false);
+  assert.equal(ignDup.json.data.alreadyExists, true);
+
+  const unignUntracked = await postApi(server.url, '/api/changes/unignore', {
+    worktreePath: repoA,
+    pattern: 'logs/debug.log',
+    target: '.gitignore',
+    removeEmptyFile: true,
+    workspaceUris,
+  });
+  assert.equal(unignUntracked.response.status, 200);
+  assert.equal(unignUntracked.json.data.removed, true);
+  assert.equal(fs.existsSync(path.join(repoA, '.gitignore')), false);
+
+  // 4) Ignore tracked file with untrackPaths runs git rm --cached preserving disk file, undo restores index
+  const ignTracked = await postApi(server.url, '/api/changes/ignore', {
+    worktreePath: repoA,
+    pattern: 'added.log',
+    target: '.gitignore',
+    untrackPaths: ['added.log'],
+    workspaceUris,
+  });
+  assert.equal(ignTracked.response.status, 200);
+  assert.deepEqual(ignTracked.json.data.untrackedPaths, ['added.log']);
+  assert.equal(fs.existsSync(path.join(repoA, 'added.log')), true, 'Local file must remain on disk');
+  const lsAfterUntrack = await execGit(['ls-files', 'added.log'], repoA);
+  assert.equal(lsAfterUntrack, '', 'Tracked file must be removed from index');
+
+  const unignTracked = await postApi(server.url, '/api/changes/unignore', {
+    worktreePath: repoA,
+    pattern: 'added.log',
+    target: '.gitignore',
+    removeEmptyFile: true,
+    retrackPaths: ['added.log'],
+    workspaceUris,
+  });
+  assert.equal(unignTracked.response.status, 200);
+  assert.deepEqual(unignTracked.json.data.retrackedPaths, ['added.log']);
+  const lsAfterRetrack = await execGit(['ls-files', 'added.log'], repoA);
+  assert.equal(lsAfterRetrack, 'added.log', 'Undo must restore HEAD index entry');
+
+  // 5) Linked worktree target='.git/info/exclude' writes into shared gitCommonDir/info/exclude
+  const ignLinked = await postApi(server.url, '/api/changes/ignore', {
+    worktreePath: linkedWtB,
+    pattern: 'local-only.tmp',
+    target: '.git/info/exclude',
+    workspaceUris,
+  });
+  assert.equal(ignLinked.response.status, 200);
+  assert.match(fs.readFileSync(path.join(repoB, '.git', 'info', 'exclude'), 'utf8'), /local-only\.tmp/);
+  const linkedStatus = await execGit(['status', '--porcelain'], linkedWtB);
+  assert.equal(linkedStatus, '');
+
+  // 6) Security guards: invalid target, newline pattern, unauthorized repo, symlink escape
+  const badTarget = await postApi(server.url, '/api/changes/ignore', {
+    worktreePath: repoA,
+    pattern: '*.tmp',
+    target: '.git/config',
+    workspaceUris,
+  });
+  assert.equal(badTarget.response.status, 400);
+
+  const badPattern = await postApi(server.url, '/api/changes/ignore', {
+    worktreePath: repoA,
+    pattern: '*.tmp\n*.bak',
+    target: '.gitignore',
+    workspaceUris,
+  });
+  assert.equal(badPattern.response.status, 400);
+
+  const unauthRes = await postApi(server.url, '/api/changes/ignore', {
+    worktreePath: outsideRepo,
+    pattern: 'out.txt',
+    target: '.gitignore',
+    workspaceUris,
+  });
+  assert.equal(unauthRes.response.status, 409);
+
+  // Symlink .gitignore pointing outside repoA must be rejected with 403 OUT_OF_WORKTREE
+  const outsideTarget = path.join(root, 'outside-gitignore');
+  fs.writeFileSync(outsideTarget, '', 'utf8');
+  fs.symlinkSync(outsideTarget, path.join(repoA, '.gitignore'));
+  try {
+    const symlinkRes = await postApi(server.url, '/api/changes/ignore', {
+      worktreePath: repoA,
+      pattern: 'evil.log',
+      target: '.gitignore',
+      workspaceUris,
+    });
+    assert.equal(symlinkRes.response.status, 403);
+    assert.equal(symlinkRes.json.error.code, ERROR_CODES.OUT_OF_WORKTREE);
+  } finally {
+    fs.rmSync(path.join(repoA, '.gitignore'), { force: true });
+  }
+
+  // 7) Mock fixture coverage for overview, ignore, and unignore
+  const mockOv = await postApi(server.url, '/api/repos/overview?fixture=mock', {});
+  assert.equal(mockOv.response.status, 200);
+  const mockDocs = mockOv.json.data.repos.find((r) => r.name === 'docs-portal');
+  assert.equal(mockDocs.dirtyCount, 2);
+
+  const mockIgn = await postApi(server.url, '/api/changes/ignore?fixture=mock', {
+    worktreePath: mockDocs.worktreePath,
+    pattern: 'logs/preview.log',
+    target: '.gitignore',
+  });
+  assert.equal(mockIgn.response.status, 200);
+  assert.equal(mockIgn.json.data.added, true);
+
+  const mockOvAfter = await postApi(server.url, '/api/repos/overview?fixture=mock', {});
+  const mockDocsAfter = mockOvAfter.json.data.repos.find((r) => r.name === 'docs-portal');
+  assert.equal(mockDocsAfter.dirtyCount, 1);
+
+  const mockUnign = await postApi(server.url, '/api/changes/unignore?fixture=mock', {
+    worktreePath: mockDocs.worktreePath,
+    pattern: 'logs/preview.log',
+    target: '.gitignore',
+    removeEmptyFile: true,
+  });
+  assert.equal(mockUnign.response.status, 200);
+  assert.equal(mockUnign.json.data.removed, true);
+
+  const mockOvRestored = await postApi(server.url, '/api/repos/overview?fixture=mock', {});
+  const mockDocsRestored = mockOvRestored.json.data.repos.find((r) => r.name === 'docs-portal');
+  assert.equal(mockDocsRestored.dirtyCount, 2);
+});
+

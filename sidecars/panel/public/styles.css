@@ -907,6 +907,10 @@ button:disabled {
   color: var(--gw-fg);
 }
 
+.gw-repos-toggle > * {
+  pointer-events: none;
+}
+
 .gw-repos-title {
   min-width: 0;
   overflow: hidden;
@@ -1486,7 +1490,7 @@ button:disabled {
 }
 
 /* =====================================================================
- * 4. 三标签专注工作区（32px 分段标签栏）
+ * 4. 双标签专注工作区（32px 分段标签栏）
  * ===================================================================== */
 .gw-workbench {
   display: flex;
@@ -1506,7 +1510,7 @@ button:disabled {
 
 .gw-tabs {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 2px;
   height: 32px;
   padding: 3px;
@@ -3437,3 +3441,634 @@ button.gw-ref-badge.is-clickable:focus-visible {
     max-width: 160px;
   }
 }
+
+/* =====================================================================
+ * V2.2 免切仓多仓库变动总览、行内快览、输入框上下文条与 Ignore 浮层
+ * ===================================================================== */
+.gw-repos-collapsed-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: 4px;
+  overflow: hidden;
+}
+
+.gw-repos-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--gw-hairline-strong);
+  border-radius: 5px;
+  background: var(--gw-card);
+  color: var(--gw-fg-muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.gw-repos-filter-btn .gw-icon {
+  width: 11px;
+  height: 11px;
+}
+
+.gw-repos-filter-btn:hover {
+  background: var(--gw-toolbar-hover);
+  color: var(--gw-fg);
+}
+
+.gw-repos-filter-btn.is-active {
+  border-color: color-mix(in srgb, var(--gw-primary) 42%, transparent);
+  background: color-mix(in srgb, var(--gw-primary) 16%, var(--gw-card));
+  color: var(--gw-accent-text);
+}
+
+.gw-repo-mini-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-family: var(--gw-font-mono-resolved);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+  flex: none;
+}
+
+.gw-repo-mini-badge.is-conflict {
+  background: color-mix(in srgb, var(--gw-status-error) 16%, transparent);
+  color: var(--gw-status-error);
+}
+
+.gw-repo-mini-badge.is-dirty {
+  background: color-mix(in srgb, var(--gw-status-warning) 16%, transparent);
+  color: var(--gw-status-warning);
+}
+
+.gw-repo-mini-badge.is-behind {
+  background: color-mix(in srgb, var(--gw-status-info) 16%, transparent);
+  color: var(--gw-status-info);
+}
+
+.gw-repo-mini-badge.is-ahead {
+  background: color-mix(in srgb, var(--gw-status-success) 16%, transparent);
+  color: var(--gw-status-success);
+}
+
+.gw-repo-mini-badge.is-clean {
+  background: color-mix(in srgb, var(--gw-status-success) 12%, transparent);
+  color: var(--gw-status-success);
+}
+
+.gw-repo-dock-dot.is-conflict {
+  background: var(--gw-status-error);
+}
+
+.gw-repo-dock-dot.is-dirty {
+  background: var(--gw-status-warning);
+}
+
+.gw-repo-dock-dot.is-sync {
+  background: var(--gw-status-info);
+}
+
+.gw-repo-dock-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+
+.gw-repo-dock-dirty-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  font-family: var(--gw-font-mono-resolved);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.gw-repo-dock-dirty-btn.is-dirty {
+  border-color: color-mix(in srgb, var(--gw-status-warning) 30%, transparent);
+  background: color-mix(in srgb, var(--gw-status-warning) 14%, transparent);
+  color: var(--gw-status-warning);
+}
+
+.gw-repo-dock-dirty-btn.is-conflict {
+  border-color: color-mix(in srgb, var(--gw-status-error) 34%, transparent);
+  background: color-mix(in srgb, var(--gw-status-error) 16%, transparent);
+  color: var(--gw-status-error);
+}
+
+.gw-repo-dock-dirty-btn.is-open,
+.gw-repo-dock-dirty-btn:hover {
+  filter: brightness(1.08);
+  border-color: color-mix(in srgb, var(--gw-fg) 26%, transparent);
+}
+
+.gw-repos-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  color: var(--gw-fg-muted);
+  font-size: 11.5px;
+}
+
+/* 行内快览抽屉 */
+.gw-repo-peek {
+  margin: 1px 6px 4px 16px;
+  padding: 4px 6px 6px;
+  border: 1px solid var(--gw-hairline);
+  border-radius: 6px;
+  background: var(--gw-card);
+}
+
+.gw-repo-peek-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  height: 22px;
+  margin-bottom: 2px;
+}
+
+.gw-repo-peek-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--gw-fg-muted);
+}
+
+.gw-repo-peek-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.gw-repo-peek-link {
+  height: 20px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--gw-accent-text);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.gw-repo-peek-link:hover {
+  background: var(--gw-toolbar-hover);
+}
+
+.gw-repo-peek-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.gw-repo-peek-file {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  min-width: 0;
+  padding: 0 4px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.gw-repo-peek-file:hover,
+.gw-repo-peek-file:focus-within {
+  background: var(--gw-list-hover);
+}
+
+.gw-repo-peek-ignore-btn {
+  opacity: 0;
+  width: 20px;
+  height: 20px;
+  flex: none;
+}
+
+.gw-repo-peek-file:hover .gw-repo-peek-ignore-btn,
+.gw-repo-peek-file:focus-within .gw-repo-peek-ignore-btn {
+  opacity: 1;
+}
+
+.gw-repo-peek-empty,
+.gw-repo-peek-more {
+  display: block;
+  width: 100%;
+  padding: 3px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--gw-fg-muted);
+  font-size: 11px;
+  text-align: left;
+}
+
+.gw-repo-peek-more {
+  color: var(--gw-accent-text);
+  cursor: pointer;
+}
+
+.gw-repo-peek-more:hover {
+  text-decoration: underline;
+}
+
+/* 顶部仓库下拉菜单中的态势元信息 */
+.gw-menu-item-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+  padding-left: 8px;
+  flex: none;
+}
+
+.gw-menu-item-branch {
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--gw-font-mono-resolved);
+  font-size: 10px;
+  color: var(--gw-fg-muted);
+}
+
+/* 提交输入框上下文条 */
+.gw-composer-context {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 0 2px 1px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--gw-fg-muted);
+}
+
+.gw-composer-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  max-width: 180px;
+  color: var(--gw-fg);
+  font-family: var(--gw-font-mono-resolved);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.gw-composer-identity .gw-icon {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  color: var(--gw-fg-muted);
+}
+
+.gw-composer-identity-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gw-composer-stat {
+  font-family: var(--gw-font-mono-resolved);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.gw-composer-stat.is-conflict {
+  color: var(--gw-status-error);
+  font-weight: 600;
+}
+
+.gw-composer-stat.is-staged {
+  color: var(--gw-status-success);
+}
+
+.gw-composer-stat.is-dirty {
+  color: var(--gw-status-warning);
+}
+
+.gw-composer-sync {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-family: var(--gw-font-mono-resolved);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.gw-composer-other-repos {
+  margin-left: auto;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid color-mix(in srgb, var(--gw-status-warning) 34%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--gw-status-warning) 12%, var(--gw-card));
+  color: var(--gw-status-warning);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.gw-composer-other-repos:hover {
+  background: color-mix(in srgb, var(--gw-status-warning) 20%, var(--gw-card));
+}
+
+/* 图谱展开文件外层容器与行尾 Ignore 按钮（保持 commit-file-row 按钮 26px 高度与穿行竖线连续） */
+.gw-commit-file-item {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+  height: var(--gw-row-h);
+  min-width: 0;
+  border-radius: 5px;
+}
+
+.gw-commit-file-item:hover {
+  background: var(--gw-list-hover);
+}
+
+.gw-commit-file-item > .gw-commit-file-row {
+  flex: 1 1 0;
+  width: auto;
+}
+
+.gw-commit-file-item > .gw-commit-file-row:hover:not(:disabled) {
+  background: transparent;
+}
+
+.gw-commit-file-ignore-btn {
+  display: none;
+  flex: none;
+  align-self: center;
+  width: 22px;
+  height: 22px;
+  margin-right: 2px;
+}
+
+.gw-commit-file-item:hover .gw-commit-file-ignore-btn,
+.gw-commit-file-item:focus-within .gw-commit-file-ignore-btn {
+  display: inline-flex;
+}
+
+/* 统一 Ignore 浮层 */
+.gw-ignore-popover {
+  position: fixed;
+  z-index: 85;
+  width: 280px;
+  max-width: calc(100vw - 16px);
+  padding: 10px;
+  border: 1px solid var(--gw-widget-border);
+  border-radius: 10px;
+  background: var(--gw-widget-bg);
+  color: var(--gw-fg);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.gw-ignore-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.gw-ignore-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-weight: 600;
+}
+
+.gw-ignore-title .gw-icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--gw-status-warning);
+}
+
+.gw-ignore-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gw-ignore-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.gw-ignore-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--gw-fg-muted);
+}
+
+.gw-ignore-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid var(--gw-hairline);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--gw-fg);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.gw-ignore-option:hover {
+  background: var(--gw-list-hover);
+}
+
+.gw-ignore-option.is-selected {
+  border-color: color-mix(in srgb, var(--gw-primary) 42%, transparent);
+  background: color-mix(in srgb, var(--gw-primary) 14%, var(--gw-card));
+  color: var(--gw-accent-text);
+}
+
+.gw-ignore-option-label {
+  flex: none;
+}
+
+.gw-ignore-option-code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--gw-font-mono-resolved);
+  font-size: 11px;
+}
+
+.gw-ignore-input {
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--gw-input-border);
+  border-radius: 6px;
+  background: var(--gw-input-bg);
+  color: var(--gw-fg);
+  font-family: var(--gw-font-mono-resolved);
+  font-size: 11.5px;
+}
+
+.gw-ignore-input:focus {
+  outline: none;
+  border-color: var(--gw-focus-border);
+}
+
+.gw-ignore-target-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.gw-ignore-target-btn {
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid var(--gw-hairline);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--gw-fg);
+  font-family: var(--gw-font-mono-resolved);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.gw-ignore-target-btn:hover:not(:disabled) {
+  background: var(--gw-list-hover);
+}
+
+.gw-ignore-target-btn.is-selected {
+  border-color: color-mix(in srgb, var(--gw-primary) 42%, transparent);
+  background: color-mix(in srgb, var(--gw-primary) 14%, var(--gw-card));
+  color: var(--gw-accent-text);
+  font-weight: 600;
+}
+
+.gw-ignore-untrack {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--gw-status-warning) 34%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--gw-status-warning) 10%, var(--gw-card));
+  color: var(--gw-fg);
+  font-size: 11px;
+  line-height: 1.35;
+  cursor: pointer;
+}
+
+.gw-ignore-untrack input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: var(--gw-primary);
+}
+
+.gw-ignore-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.gw-ignore-btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--gw-hairline-strong);
+  border-radius: 6px;
+  background: var(--gw-button-secondary-bg);
+  color: var(--gw-fg);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.gw-ignore-btn:hover:not(:disabled) {
+  background: var(--gw-button-secondary-hover);
+}
+
+.gw-ignore-btn.is-primary {
+  border-color: color-mix(in srgb, var(--gw-primary) 42%, transparent);
+  background: color-mix(in srgb, var(--gw-primary) 18%, var(--gw-card));
+  color: var(--gw-accent-text);
+}
+
+.gw-ignore-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* Toast 内联撤销按钮 */
+.gw-toast-action-btn {
+  flex: none;
+  align-self: center;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid color-mix(in srgb, var(--gw-primary) 40%, transparent);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--gw-primary) 14%, var(--gw-card));
+  color: var(--gw-accent-text);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.gw-toast-action-btn:hover {
+  background: color-mix(in srgb, var(--gw-primary) 24%, var(--gw-card));
+}
+
+@container ag-git-pane (max-width: 360px) {
+  .gw-repos-filter-btn,
+  .gw-repos-batch-btn {
+    padding: 0 4px;
+    font-size: 10px;
+  }
+  .gw-repos-batch-actions {
+    gap: 2px;
+  }
+  .gw-repo-dock-badges {
+    gap: 2px;
+  }
+  .gw-repo-branch-select {
+    max-width: 96px;
+  }
+}
+

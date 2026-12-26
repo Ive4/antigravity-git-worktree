@@ -17,6 +17,7 @@ export const PANEL_APP_MODULES = Object.freeze([
   'modules/markdown.js',
   'modules/api-client.js',
   'modules/icons.js',
+  'modules/ignore-popover.js',
   'modules/file-icons.js',
   'modules/branches-view.js',
   'modules/branch-picker.js',

@@ -242,6 +242,13 @@ export const ICON_SVG_SPECS = Object.freeze({
     ['path', { d: 'm8 8 4-4 4 4' }],
     ['path', { d: 'M5 20h14' }],
   ),
+  ban: defineSpec(
+    ['circle', { cx: '12', cy: '12', r: '9' }],
+    ['path', { d: 'M4.93 4.93 19.07 19.07' }],
+  ),
+  filter: defineSpec(
+    ['path', { d: 'M3 5h18l-7 8v5l-4 2v-7L3 5z' }],
+  ),
 });
 
 /**

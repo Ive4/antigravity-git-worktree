@@ -1221,8 +1221,15 @@ export const createGraphView = (elements, deps) => {
       return filesWrap;
     }
 
+    const activeRepo = latestRenderState?.activeRepo ?? null;
+    const pendingOp = latestRenderState?.pendingOp ?? null;
+    const canIgnore = Boolean(activeRepo && !activeRepo.isBare && typeof deps.onRequestIgnore === 'function');
+
     for (const file of detail.files) {
       const exists = file.existsInWorktree !== false;
+      const itemWrap = doc.createElement('div');
+      itemWrap.className = exists ? 'gw-commit-file-item' : 'gw-commit-file-item is-missing';
+
       const fileBtn = doc.createElement('button');
       fileBtn.type = 'button';
       fileBtn.className = exists ? 'gw-commit-file-row' : 'gw-commit-file-row is-missing';
@@ -1254,7 +1261,48 @@ export const createGraphView = (elements, deps) => {
         deps.createSplitPath(file.path, file.origPath),
         badge,
       );
-      filesWrap.append(fileBtn);
+      itemWrap.append(fileBtn);
+
+      if (canIgnore) {
+        const ignoreBtn = doc.createElement('button');
+        ignoreBtn.type = 'button';
+        ignoreBtn.className = 'gw-icon-btn gw-commit-file-ignore-btn';
+        ignoreBtn.dataset.testid = 'commit-file-ignore-btn';
+        ignoreBtn.dataset.filePath = file.path;
+        ignoreBtn.title = t('ignore.actionTitle');
+        ignoreBtn.setAttribute('aria-label', t('ignore.actionTitle'));
+        ignoreBtn.disabled = Boolean(pendingOp);
+        ignoreBtn.append(createIcon(doc, 'ban'));
+        ignoreBtn.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (latestRenderState?.pendingOp) return;
+          deps.onRequestIgnore({
+            repo: activeRepo,
+            filePath: file.path,
+            tracked: true,
+            source: 'graph',
+            anchorEl: ignoreBtn,
+          });
+        });
+        itemWrap.append(ignoreBtn);
+
+        itemWrap.addEventListener('contextmenu', (event) => {
+          if (latestRenderState?.pendingOp) return;
+          event.preventDefault();
+          event.stopPropagation();
+          deps.onRequestIgnore({
+            repo: activeRepo,
+            filePath: file.path,
+            tracked: true,
+            source: 'graph',
+            anchorEl: itemWrap,
+            clientX: event.clientX,
+            clientY: event.clientY,
+          });
+        });
+      }
+
+      filesWrap.append(itemWrap);
     }
     return filesWrap;
   };

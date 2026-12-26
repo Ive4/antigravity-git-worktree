@@ -5,11 +5,14 @@ import {
   toPathKey,
 } from './discovery.mjs';
 import {
+  ALLOWED_IGNORE_TARGETS,
+  addIgnorePattern,
   commitChanges,
   discardChanges,
   fetchRepository,
   pullBranch,
   pushBranch,
+  removeIgnorePattern,
   stageChanges,
   syncBranch,
   unstageChanges,
@@ -23,6 +26,7 @@ import {
   queryBranches,
   queryCommitDetail,
   queryCommitStats,
+  queryReposOverview,
   queryWorktreeStatus,
   withHeadInfo,
 } from './git-queries.mjs';
@@ -66,6 +70,8 @@ export const API_ROUTES = Object.freeze([
   '/api/changes/stage',
   '/api/changes/unstage',
   '/api/changes/discard',
+  '/api/changes/ignore',
+  '/api/changes/unignore',
   '/api/commit',
   '/api/remote/fetch',
   '/api/remote/pull',
@@ -85,6 +91,7 @@ export const API_ROUTES = Object.freeze([
   '/api/conflict/dismiss-stash',
   '/api/worktree/remove',
   '/api/worktree/prune',
+  '/api/repos/overview',
   '/api/repos/batch-checkout',
   '/api/repos/batch-update',
   '/api/integrations/powertools',
@@ -1637,6 +1644,100 @@ export function createApiRouter(deps) {
     return safeDetectPowertools({ forceRefresh });
   };
 
+  const assertIgnoreTarget = (rawTarget) => {
+    if (rawTarget === undefined) {
+      return '.gitignore';
+    }
+    if (typeof rawTarget !== 'string' || !ALLOWED_IGNORE_TARGETS.includes(rawTarget)) {
+      throw new AppError(
+        ERROR_CODES.INVALID_REQUEST,
+        `Invalid target "${String(rawTarget)}". Allowed: ${ALLOWED_IGNORE_TARGETS.join(', ')}.`,
+      );
+    }
+    return rawTarget;
+  };
+
+  const handleChangesIgnore = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePath = assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
+    const pattern = assertRequiredNonEmptyString(body.pattern, 'pattern');
+    const target = assertIgnoreTarget(body.target);
+    const untrackPaths = assertOptionalStringArray(body.untrackPaths, 'untrackPaths');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.ignorePattern({
+        worktreePath,
+        pattern,
+        target,
+        untrackPaths,
+      });
+    }
+
+    const repo = await resolveAuthorizedRepo({ worktreePath, workspaceUris });
+    const result = await addIgnorePattern({
+      worktreePath: repo.worktreePath,
+      gitCommonDir: repo.gitCommonDir,
+      pattern,
+      target,
+      untrackPaths,
+    });
+    const { revision } = bumpRepoRevision(repo, { repositoryWide: target === '.git/info/exclude' });
+    return { ...result, revision };
+  };
+
+  const handleChangesUnignore = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePath = assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
+    const pattern = assertRequiredNonEmptyString(body.pattern, 'pattern');
+    const target = assertIgnoreTarget(body.target);
+    const removeEmptyFile = assertOptionalBoolean(body.removeEmptyFile, 'removeEmptyFile') ?? false;
+    const retrackPaths = assertOptionalStringArray(body.retrackPaths, 'retrackPaths');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.unignorePattern({
+        worktreePath,
+        pattern,
+        target,
+        removeEmptyFile,
+        retrackPaths,
+      });
+    }
+
+    const repo = await resolveAuthorizedRepo({ worktreePath, workspaceUris });
+    const result = await removeIgnorePattern({
+      worktreePath: repo.worktreePath,
+      gitCommonDir: repo.gitCommonDir,
+      pattern,
+      target,
+      removeEmptyFile,
+      retrackPaths,
+    });
+    const { revision } = bumpRepoRevision(repo, { repositoryWide: target === '.git/info/exclude' });
+    return { ...result, revision };
+  };
+
+  const handleReposOverview = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePaths = assertOptionalStringArray(body.worktreePaths, 'worktreePaths');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+    let maxPreviewFiles = 20;
+    if (body.maxPreviewFiles !== undefined) {
+      if (typeof body.maxPreviewFiles !== 'number' || !Number.isInteger(body.maxPreviewFiles) || body.maxPreviewFiles < 1) {
+        throw new AppError(ERROR_CODES.INVALID_REQUEST, 'maxPreviewFiles must be a positive integer.');
+      }
+      maxPreviewFiles = Math.min(50, body.maxPreviewFiles);
+    }
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.getReposOverview({ worktreePaths, maxPreviewFiles });
+    }
+
+    const repos = await resolveAuthorizedBatchRepos({ worktreePaths, workspaceUris });
+    return queryReposOverview({ repos, maxPreviewFiles });
+  };
+
   const routeMap = new Map([
     ['/api/snapshot', handleSnapshot],
     ['/api/status', handleStatus],
@@ -1646,6 +1747,8 @@ export function createApiRouter(deps) {
     ['/api/changes/stage', handleStage],
     ['/api/changes/unstage', handleUnstage],
     ['/api/changes/discard', handleDiscard],
+    ['/api/changes/ignore', handleChangesIgnore],
+    ['/api/changes/unignore', handleChangesUnignore],
     ['/api/commit', handleCommit],
     ['/api/remote/fetch', handleRemoteFetch],
     ['/api/remote/pull', handleRemotePull],
@@ -1665,6 +1768,7 @@ export function createApiRouter(deps) {
     ['/api/conflict/dismiss-stash', handleConflictDismissStash],
     ['/api/worktree/remove', handleWorktreeRemove],
     ['/api/worktree/prune', handleWorktreePrune],
+    ['/api/repos/overview', handleReposOverview],
     ['/api/repos/batch-checkout', handleReposBatchCheckout],
     ['/api/repos/batch-update', handleReposBatchUpdate],
     ['/api/integrations/powertools', handlePowertoolsStatus],

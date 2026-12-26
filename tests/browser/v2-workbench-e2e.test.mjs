@@ -588,6 +588,27 @@ test('V2 E2E (mock fixture): responsive dark/light matrix, worktrees dock, branc
   })()`);
   assert.equal(stylesLoaded, true, 'styles.css must load with non-empty CSS rules');
 
+  // 确认顶栏不再重复显示「主·对话」徽标，且双标签各占 ~50% 宽度
+  const layoutCheck = await page.evaluate(`(() => {
+    const tabs = document.getElementById('workbench-tabs');
+    const changes = document.querySelector('[data-testid="tab-changes"]');
+    const graph = document.querySelector('[data-testid="tab-graph"]');
+    const tabsStyle = tabs ? getComputedStyle(tabs) : null;
+    const padX = tabsStyle ? (parseFloat(tabsStyle.paddingLeft) + parseFloat(tabsStyle.paddingRight) + parseFloat(tabsStyle.borderLeftWidth) + parseFloat(tabsStyle.borderRightWidth)) : 0;
+    const innerWidth = tabs ? (tabs.getBoundingClientRect().width - padX) : 0;
+    const w1 = changes ? changes.getBoundingClientRect().width : 0;
+    const w2 = graph ? graph.getBoundingClientRect().width : 0;
+    return {
+      hasHeaderRoleBadge: document.querySelector('[data-testid="header-role-badge"]') !== null,
+      w1,
+      w2,
+      innerWidth,
+    };
+  })()`);
+  assert.equal(layoutCheck.hasHeaderRoleBadge, false, 'Header must not show redundant main-conversation role badge');
+  assert.ok(layoutCheck.innerWidth > 0 && Math.abs(layoutCheck.w1 - layoutCheck.w2) <= 1.5, `Tabs should share equal 50% width: ${JSON.stringify(layoutCheck)}`);
+  assert.ok((layoutCheck.w1 + layoutCheck.w2) / layoutCheck.innerWidth >= 0.96, `Two tabs should fill the tab bar (~100% total): ${JSON.stringify(layoutCheck)}`);
+
   // 1) 320 / 360 / 420 / 560 响应式 × Dark / Light 双主题零横向溢出（覆盖变更、图谱及图谱内分支抽屉）
   for (const theme of ['dark', 'light']) {
     await page.evaluate(`(() => {
@@ -1265,3 +1286,193 @@ test('V2 E2E (mock): Powertools detection card renders cleanly in Settings popov
     await page.close();
   }
 });
+
+test('V2.2 E2E (mock): multi-repo overview badges, inline peek, composer context, ignore/undo in peek & graph at 340px', async (t) => {
+  const prefsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'v22-e2e-prefs-'));
+  const server = await spawnPanelServer({
+    preferencesDir: prefsDir,
+    env: { AG_GIT_FIXTURE: 'mock' },
+  });
+  const browser = await launchHeadlessBrowser({ width: 340, height: 780 });
+  t.after(async () => {
+    await browser.close();
+    await server.close();
+    fs.rmSync(prefsDir, { recursive: true, force: true });
+  });
+
+  const page = await browser.newPage({ width: 340, height: 780 });
+  await page.navigate(`${server.url}/?fixture=mock&theme=dark`);
+  await page.waitFor(
+    '!document.getElementById("workbench")?.classList.contains("hidden")',
+    { description: 'V2.2 mock workbench loaded' },
+  );
+
+  // 1) Non-active docs-portal shows ●2 and ↓1 BEFORE switching active repo
+  const docsRepoId = 'd:/mock-workspace/docs-portal/.git';
+  await page.waitFor(
+    `document.querySelector('[data-testid="repo-dock-peek-btn"][data-repo-id="${docsRepoId}"]')?.textContent?.trim() === "●2"`,
+    { description: 'docs-portal dirty badge ●2 loaded via /api/repos/overview' },
+  );
+  const docsBadges = await page.evaluate(`(() => {
+    const row = document.querySelector('[data-testid="repos-dock-row"][data-repo-id="${docsRepoId}"]');
+    return {
+      dirty: row?.querySelector('[data-testid="repo-dock-peek-btn"]')?.textContent?.trim() ?? '',
+      behind: row?.querySelector('[data-testid="repo-dock-behind"]')?.textContent?.trim() ?? '',
+      docOverflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      reposOverflowX: document.getElementById('section-repos').scrollWidth - document.getElementById('section-repos').clientWidth,
+    };
+  })()`);
+  assert.equal(docsBadges.dirty, '●2');
+  assert.equal(docsBadges.behind, '↓1');
+  assert.ok(docsBadges.docOverflowX <= 1, `Document overflow at 340px: ${docsBadges.docOverflowX}`);
+  assert.ok(docsBadges.reposOverflowX <= 1, `Repos dock overflow at 340px: ${docsBadges.reposOverflowX}`);
+
+  // 2) Collapsed repos dock aggregate summary shows ●2 repos / ↓1 / ↑2
+  await page.clickSelector('[data-testid="repos-toggle-btn"]');
+  await page.waitFor(
+    '!document.getElementById("repos-collapsed-summary").classList.contains("hidden")',
+    { description: 'collapsed summary visible' },
+  );
+  const collapsedSummaryText = await page.evaluate(
+    'document.getElementById("repos-collapsed-summary").textContent || ""',
+  );
+  assert.match(collapsedSummaryText, /●2/);
+  assert.match(collapsedSummaryText, /↓1/);
+  assert.match(collapsedSummaryText, /↑2/);
+
+  // 3) Header repo dropdown shows docs-portal badges while preserving exact label text
+  await page.clickSelector('[data-testid="header-repo-btn"]');
+  await page.waitFor(
+    'document.querySelectorAll("#header-menu [data-testid^=header-repo-option-]").length === 2',
+    { description: 'header repo menu opened with 2 entries' },
+  );
+  const menuMeta = await page.evaluate(`(() => {
+    const docsBtn = document.querySelector('#header-menu [data-testid="header-repo-option-${docsRepoId}"]');
+    return {
+      label: docsBtn?.querySelector('.gw-menu-item-label')?.textContent?.trim() ?? '',
+      meta: docsBtn?.querySelector('.gw-menu-item-meta')?.textContent?.trim() ?? '',
+    };
+  })()`);
+  assert.equal(menuMeta.label, 'docs-portal');
+  assert.match(menuMeta.meta, /●2/);
+  assert.match(menuMeta.meta, /↓1/);
+  await page.evaluate('document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))');
+
+  // 4) Commit composer context strip shows active repo/branch + clickable "other repos active" jump button
+  await page.waitFor(
+    'Boolean(document.querySelector("[data-testid=composer-other-repos-btn]"))',
+    { description: 'composer other-repos jump button visible' },
+  );
+  const composerCtx = await page.evaluate(
+    'document.querySelector("[data-testid=commit-composer-context]")?.textContent || ""',
+  );
+  assert.match(composerCtx, /antigravity-git-worktree/);
+  assert.match(composerCtx, /main/);
+  assert.match(composerCtx, /1/);
+  await page.clickSelector('[data-testid="composer-other-repos-btn"]');
+  await page.waitFor(
+    '!document.getElementById("section-repos").classList.contains("is-collapsed")',
+    { description: 'composer jump expanded repos dock' },
+  );
+
+  // 5) Toggle "only dirty" filter on and off
+  await page.clickSelector('[data-testid="repos-only-dirty-btn"]');
+  await page.waitFor(
+    'document.querySelector("[data-testid=repos-only-dirty-btn]")?.getAttribute("aria-pressed") === "true" && document.querySelectorAll("[data-testid=repos-dock-row]").length === 2',
+    { description: 'only-dirty filter active' },
+  );
+  await page.clickSelector('[data-testid="repos-only-dirty-btn"]');
+  await page.waitFor(
+    'document.querySelector("[data-testid=repos-only-dirty-btn]")?.getAttribute("aria-pressed") === "false"',
+    { description: 'only-dirty filter cleared' },
+  );
+
+  // 6) Inline peek opens on non-active docs-portal without switching active repo; ignore + undo
+  await page.clickSelector(`[data-testid="repo-dock-peek-btn"][data-repo-id="${docsRepoId}"]`);
+  await page.waitFor(
+    `Boolean(document.querySelector('[data-testid="repo-dock-peek"][data-repo-id="${docsRepoId}"]')) && document.querySelectorAll('[data-testid="repo-peek-file"]').length === 2`,
+    { description: 'docs-portal inline peek opened with 2 files' },
+  );
+  const activeRepoStillMain = await page.evaluate(
+    'document.querySelector("[data-testid=header-repo-btn]")?.textContent?.trim() || ""',
+  );
+  assert.match(activeRepoStillMain, /antigravity-git-worktree/);
+
+  // Ignore untracked logs/preview.log from inline peek
+  await page.hoverSelector('[data-testid="repo-peek-file"][data-file-path="logs/preview.log"]');
+  await page.clickSelector('[data-testid="repo-peek-ignore-btn"][data-file-path="logs/preview.log"]');
+  await page.waitFor(
+    '!document.getElementById("ignore-popover").classList.contains("hidden")',
+    { description: 'ignore popover opened from inline peek' },
+  );
+  await page.clickSelector('[data-testid="ignore-confirm-btn"]');
+  await page.waitFor(
+    `document.querySelector('[data-testid="repo-dock-peek-btn"][data-repo-id="${docsRepoId}"]')?.textContent?.trim() === "●1" && Boolean(document.querySelector('[data-testid="toast-undo-ignore-btn"]'))`,
+    { description: 'docs-portal badge updated to ●1 and undo toast shown' },
+  );
+  await page.clickSelector('[data-testid="toast-undo-ignore-btn"]');
+  await page.waitFor(
+    `document.querySelector('[data-testid="repo-dock-peek-btn"][data-repo-id="${docsRepoId}"]')?.textContent?.trim() === "●2"`,
+    { description: 'undo restored docs-portal badge to ●2' },
+  );
+
+  // 7) Graph tab expanded commit file right-click / ban button opens ignore popover with tracked checkbox default checked + info/exclude + undo
+  await page.clickSelector('[data-testid="tab-graph"]');
+  await page.waitFor(
+    'document.querySelectorAll("[data-testid=commit-row]").length > 0',
+    { description: 'graph tab loaded' },
+  );
+  await page.clickSelector('[data-testid="commit-row"]');
+  await page.waitFor(
+    'document.querySelectorAll("[data-testid=commit-file-row]").length >= 1',
+    { description: 'top commit expanded' },
+  );
+  await page.evaluate(`(() => {
+    const item = document.querySelector('.gw-commit-file-item');
+    const rect = item.getBoundingClientRect();
+    item.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: rect.left + 40, clientY: rect.top + 10 }));
+  })()`);
+  await page.waitFor(
+    '!document.getElementById("ignore-popover").classList.contains("hidden")',
+    { description: 'ignore popover opened via right-click in graph commit files' },
+  );
+  const graphPopState = await page.evaluate(`(() => {
+    const cb = document.querySelector('[data-testid="ignore-untrack-checkbox"]');
+    const pop = document.getElementById('ignore-popover');
+    const rect = pop.getBoundingClientRect();
+    return {
+      checkboxChecked: Boolean(cb && cb.checked),
+      inViewport: rect.left >= 0 && rect.right <= window.innerWidth + 1 && rect.top >= 0 && rect.bottom <= window.innerHeight + 1,
+    };
+  })()`);
+  assert.equal(graphPopState.checkboxChecked, true, 'Tracked graph file must default to checking git rm --cached');
+  assert.equal(graphPopState.inViewport, true, 'Ignore popover must stay within 340px viewport');
+
+  await page.clickSelector('[data-testid="ignore-target-exclude"]');
+  await page.clickSelector('[data-testid="ignore-confirm-btn"]');
+  await page.waitFor(
+    'Boolean(document.querySelector("[data-testid=toast-undo-ignore-btn]"))',
+    { description: 'graph ignore toast with undo shown' },
+  );
+  const toastText = await page.evaluate(
+    'document.querySelector("[data-testid=toast-success]")?.textContent || ""',
+  );
+  assert.match(toastText, /info\/exclude/);
+  await page.clickSelector('[data-testid="toast-undo-ignore-btn"]');
+  await page.waitFor(
+    'document.querySelectorAll("[data-testid=toast-info]").length >= 1',
+    { description: 'undo toast confirmed' },
+  );
+
+  const finalOverflow = await page.evaluate(
+    'document.documentElement.scrollWidth - document.documentElement.clientWidth',
+  );
+  assert.ok(finalOverflow <= 1, `Final document overflow at 340px: ${finalOverflow}`);
+
+  const errors = page.getErrors();
+  assert.deepEqual(errors.consoleErrors, [], `V2.2 console errors: ${errors.consoleErrors.join('; ')}`);
+  assert.deepEqual(errors.pageErrors, [], `V2.2 page errors: ${errors.pageErrors.join('; ')}`);
+  assert.deepEqual(errors.failedRequests, [], `V2.2 failed HTTP requests: ${JSON.stringify(errors.failedRequests)}`);
+  await page.close();
+});
+

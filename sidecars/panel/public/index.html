@@ -43,8 +43,16 @@
         >
           <span id="repos-chevron" class="gw-chevron" aria-hidden="true"></span>
           <span id="repos-summary-text" class="gw-repos-title" data-testid="repos-summary-text"></span>
+          <span id="repos-collapsed-summary" class="gw-repos-collapsed-summary hidden" data-testid="repos-collapsed-summary"></span>
         </button>
         <div class="gw-repos-batch-actions">
+          <button
+            id="repos-only-dirty-btn"
+            type="button"
+            class="gw-repos-filter-btn"
+            data-testid="repos-only-dirty-btn"
+            aria-pressed="false"
+          ></button>
           <button
             id="repos-batch-checkout-btn"
             type="button"
@@ -206,6 +214,8 @@
   <div id="header-menu" class="gw-popover-menu hidden" data-testid="header-menu" role="menu"></div>
 
   <div id="branch-picker-menu" class="gw-branch-picker hidden" data-testid="branch-picker-menu" role="dialog"></div>
+
+  <div id="ignore-popover" class="gw-ignore-popover hidden" data-testid="ignore-popover" role="dialog" aria-modal="false"></div>
 
   <div id="graph-ref-menu" class="gw-popover-menu hidden" data-testid="graph-ref-menu" role="menu"></div>
 

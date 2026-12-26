@@ -1760,3 +1760,175 @@ export async function discoverAndBuildSnapshotBase(params = {}) {
     graph: { ...resolvedGraph, mergeBase },
   };
 }
+
+const DEFAULT_PREVIEW_FILES_LIMIT = 20;
+const DEFAULT_OVERVIEW_STATUS_LIMIT = 500;
+
+function normalizePreviewPriority(group) {
+  if (group === 'conflicted') return 0;
+  if (group === 'staged') return 1;
+  return 2;
+}
+
+/**
+ * 纯函数：根据仓库元数据与 `queryWorktreeStatus` 返回值组装免切仓健康摘要与预览文件列表。
+ * 对同路径文件按 `conflicted > staged > unstaged` 去重，确保 `MM` 双态文件不会重复计数。
+ *
+ * @param {Record<string, any>} repo 仓库基础元数据
+ * @param {{ branchInfo?: Record<string, any>, changes?: { conflicted?: any[], staged?: any[], unstaged?: any[], truncated?: boolean } }} statusResult 状态查询结果
+ * @param {{ maxPreviewFiles?: number }} [options={}] 预览文件上限配置
+ * @returns {Record<string, any>} 规范化仓库态势摘要
+ */
+export function buildRepoOverviewFromStatus(repo, statusResult, { maxPreviewFiles = DEFAULT_PREVIEW_FILES_LIMIT } = {}) {
+  const branchInfo = statusResult?.branchInfo ?? {};
+  const changes = statusResult?.changes ?? {};
+  const conflicted = Array.isArray(changes.conflicted) ? changes.conflicted : [];
+  const staged = Array.isArray(changes.staged) ? changes.staged : [];
+  const unstaged = Array.isArray(changes.unstaged) ? changes.unstaged : [];
+  const limit = Number.isInteger(maxPreviewFiles) && maxPreviewFiles > 0
+    ? Math.min(50, maxPreviewFiles)
+    : DEFAULT_PREVIEW_FILES_LIMIT;
+
+  const uniqueByPath = new Map();
+  const pushItem = (item, group) => {
+    const filePath = typeof item?.path === 'string' ? item.path : '';
+    if (!filePath) return;
+    const untracked = group === 'unstaged' && Boolean(item.untracked);
+    const entry = {
+      path: filePath,
+      origPath: item.origPath ?? null,
+      status: group === 'conflicted' ? '!' : (untracked ? 'U' : (item.status || 'M')),
+      group,
+      untracked,
+      tracked: !untracked,
+      fileUri: item.fileUri ?? null,
+    };
+    const existing = uniqueByPath.get(filePath);
+    if (!existing || normalizePreviewPriority(group) < normalizePreviewPriority(existing.group)) {
+      uniqueByPath.set(filePath, entry);
+    }
+  };
+
+  for (const item of conflicted) pushItem(item, 'conflicted');
+  for (const item of staged) pushItem(item, 'staged');
+  for (const item of unstaged) pushItem(item, 'unstaged');
+
+  const uniqueFiles = [...uniqueByPath.values()];
+  const previewFiles = uniqueFiles.slice(0, limit);
+  const untrackedCount = unstaged.filter((item) => Boolean(item?.untracked)).length;
+  const upstream = branchInfo.upstream ?? null;
+  const ahead = upstream ? Math.max(0, Number(branchInfo.ahead ?? 0) || 0) : 0;
+  const behind = upstream ? Math.max(0, Number(branchInfo.behind ?? 0) || 0) : 0;
+
+  return {
+    id: repo.id,
+    name: repo.name || repo.id,
+    worktreePath: repo.worktreePath ?? null,
+    isBare: false,
+    branch: branchInfo.branch ?? repo.branch ?? null,
+    isDetached: Boolean(branchInfo.isDetached ?? repo.isDetached),
+    headOid: branchInfo.headOid ?? repo.headOid ?? null,
+    upstream,
+    ahead,
+    behind,
+    conflictedCount: conflicted.length,
+    stagedCount: staged.length,
+    unstagedCount: unstaged.length,
+    untrackedCount,
+    dirtyCount: uniqueFiles.length,
+    hasConflict: conflicted.length > 0,
+    truncated: Boolean(changes.truncated),
+    previewFiles,
+    previewTruncated: uniqueFiles.length > limit || Boolean(changes.truncated),
+    error: null,
+  };
+}
+
+/**
+ * 并行查询多个仓库的轻量变动与同步态势（并发度受 `runGitRead` 内置只读池限制）。
+ * 裸仓直接返回零值摘要；单仓读取失败时仅在该仓条目记录 `error`，不阻塞其余仓库。
+ *
+ * @param {{
+ *   repos?: Array<Record<string, any>>,
+ *   maxPreviewFiles?: number,
+ *   maxStatusEntries?: number,
+ *   timeoutMs?: number,
+ *   runGitRead?: typeof runGitRead,
+ * }} [params={}] 查询参数
+ * @returns {Promise<{ repos: Array<Record<string, any>>, fetchedAt: number }>} 仓库态势汇总
+ */
+export async function queryReposOverview(params = {}) {
+  const {
+    repos = [],
+    maxPreviewFiles = DEFAULT_PREVIEW_FILES_LIMIT,
+    maxStatusEntries = DEFAULT_OVERVIEW_STATUS_LIMIT,
+    timeoutMs,
+    runGitRead: customRunRead,
+  } = params;
+  const runReadFn = customRunRead ?? runGitRead;
+
+  const items = await Promise.all(repos.map(async (repo) => {
+    if (!repo || repo.isBare || !repo.worktreePath) {
+      return {
+        id: repo?.id ?? '',
+        name: repo?.name || repo?.id || '',
+        worktreePath: repo?.worktreePath ?? null,
+        isBare: Boolean(repo?.isBare),
+        branch: repo?.branch ?? null,
+        isDetached: Boolean(repo?.isDetached),
+        headOid: repo?.headOid ?? null,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        conflictedCount: 0,
+        stagedCount: 0,
+        unstagedCount: 0,
+        untrackedCount: 0,
+        dirtyCount: 0,
+        hasConflict: false,
+        truncated: false,
+        previewFiles: [],
+        previewTruncated: false,
+        error: null,
+      };
+    }
+
+    try {
+      const statusResult = await queryWorktreeStatus(repo.worktreePath, {
+        maxEntries: maxStatusEntries,
+        timeoutMs,
+        runGitRead: runReadFn,
+      });
+      return buildRepoOverviewFromStatus(repo, statusResult, { maxPreviewFiles });
+    } catch (error) {
+      return {
+        id: repo.id,
+        name: repo.name || repo.id,
+        worktreePath: repo.worktreePath,
+        isBare: false,
+        branch: repo.branch ?? null,
+        isDetached: Boolean(repo.isDetached),
+        headOid: repo.headOid ?? null,
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        conflictedCount: 0,
+        stagedCount: 0,
+        unstagedCount: 0,
+        untrackedCount: 0,
+        dirtyCount: 0,
+        hasConflict: false,
+        truncated: false,
+        previewFiles: [],
+        previewTruncated: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }));
+
+  return {
+    repos: items,
+    fetchedAt: Date.now(),
+  };
+}
+
