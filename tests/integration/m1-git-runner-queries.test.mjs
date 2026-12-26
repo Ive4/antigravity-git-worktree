@@ -9,6 +9,7 @@ import {
   discoverRepositories,
   normalizeFsPath,
   toFileUri,
+  toPathKey,
 } from '../../sidecars/panel/backend/discovery.mjs';
 import {
   AUTO_STASH_MESSAGE,
@@ -669,7 +670,7 @@ test('集成测试：V2 linked worktree 冲突探测、Auto-Stash、queryBranche
     workspaceUris: [toFileUri(mainDir)],
     selectedWorktreePath: wtDirty,
     lastFetchedAtByRepo: lastFetchedMap,
-    stashPopWorktreeKeys: new Set([normalizeFsPath(wtDirty)]),
+    stashPopWorktreeKeys: new Set([toPathKey(wtDirty)]),
   });
   assert.equal(snapSelected.activeRepo.worktreePath, normalizeFsPath(wtDirty));
   assert.equal(snapSelected.activeRepo.conversationWorktreePath, normalizeFsPath(mainDir));

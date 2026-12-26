@@ -21,11 +21,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             asset: ag-git-engine-darwin-arm64
             run_tests: true
-          - os: macos-14
+          - os: macos-15
             target: x86_64-apple-darwin
             asset: ag-git-engine-darwin-x64
             run_tests: false
@@ -58,6 +58,8 @@ jobs:
         run: cargo test --manifest-path native/git-read-engine/Cargo.toml
 
       - name: Build release binary
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
         run: cargo build --release --manifest-path native/git-read-engine/Cargo.toml --target ${{ matrix.target }}
 
       - name: Stage binary into sidecars/panel/bin
@@ -77,6 +79,9 @@ jobs:
         env:
           AG_GIT_ENGINE_BIN: ${{ github.workspace }}/sidecars/panel/bin/${{ matrix.asset }}
           AG_SKIP_NATIVE_BUILD: '1'
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          TMPDIR: ${{ runner.temp }}
         run: node --test tests/unit/*.test.mjs tests/integration/*.test.mjs
 
       - name: Upload built binary artifact
