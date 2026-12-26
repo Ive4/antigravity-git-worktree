@@ -569,7 +569,7 @@ const bootstrapPanel = () => {
       : DEFAULT_AUTO_FETCH_INTERVAL_SEC,
     batchCommitPush: Boolean(localPrefs?.batchCommitPush),
     hostOverviewEnabled: localPrefs?.hostOverviewEnabled !== false,
-    hostComposerEnabled: localPrefs?.hostComposerEnabled !== false,
+    hostComposerEnabled: Boolean(localPrefs?.hostComposerEnabled),
     hostQuickActionsEnabled: localPrefs?.hostQuickActionsEnabled !== false,
     snapshot: null,
     powertools: null,

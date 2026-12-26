@@ -136,7 +136,7 @@ test('V2 preferences 常量、白名单校验、非法值拒绝与旧文件默�
     autoStashOnUpdate: true,
     autoFetchIntervalSec: 180,
     hostOverviewEnabled: true,
-    hostComposerEnabled: true,
+    hostComposerEnabled: false,
     hostQuickActionsEnabled: true,
   });
 
@@ -216,7 +216,7 @@ test('V2 preferences 常量、白名单校验、非法值拒绝与旧文件默�
     autoStashOnUpdate: true,
     autoFetchIntervalSec: 180,
     hostOverviewEnabled: true,
-    hostComposerEnabled: true,
+    hostComposerEnabled: false,
     hostQuickActionsEnabled: true,
   });
 

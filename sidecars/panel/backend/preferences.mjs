@@ -24,7 +24,7 @@ export const DEFAULT_PREFERENCES = Object.freeze({
   autoStashOnUpdate: true,
   autoFetchIntervalSec: 180,
   hostOverviewEnabled: true,
-  hostComposerEnabled: true,
+  hostComposerEnabled: false,
   hostQuickActionsEnabled: true,
 });
 

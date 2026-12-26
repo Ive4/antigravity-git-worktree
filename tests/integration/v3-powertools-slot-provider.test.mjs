@@ -124,7 +124,7 @@ test('powertools-slots.json declares valid v1 schema and sidecar git handle', as
   assert.equal(manifest.id, 'git-worktree');
   assert.equal(manifest.runtime, 'node');
   assert.equal(manifest.entry, 'sidecars/panel/powertools-slot-provider.mjs');
-  assert.deepEqual(manifest.slots, ['overview', 'composer']);
+  assert.deepEqual(manifest.slots, ['overview']);
   assert.deepEqual(manifest.permissions, ['workspace-read', 'workspace-write']);
   assert.deepEqual(manifest.sidecar, {
     title: 'Git Graph',
@@ -141,25 +141,33 @@ test('powertools-slot-provider handles render, toggles, picker, open-panel, bran
   const handler = createSlotProviderHandler({ prefsPath: fx.prefsPath, rustEngine: null });
   const workspacePaths = [fx.repoA, fx.repoB];
 
-  // 1. Overview & composer render
+  // 1. Overview render (single-line color-coded rows) & composer hidden
   const ov = await handler({ id: 1, op: 'render', slot: 'overview', workspacePaths, language: 'zh-CN' });
   assert.equal(ov.ok, true);
   assert.equal(ov.hidden, false);
   assert.equal(ov.rows.length, 2);
   assert.equal(ov.rows[0].titleActionId, 'open-panel');
+  assert.deepEqual(ov.rows[0].badges, []);
+  assert.deepEqual(ov.rows[1].badges, []);
+  assert.equal(ov.rows[0].iconTone, 'warn');
+  assert.equal(ov.rows[1].iconTone, 'info');
+  assert.match(ov.rows[0].tooltip, /未提交/);
+  for (const row of ov.rows) {
+    for (const act of row.actions) {
+      assert.equal(act.label, '', 'Row actions must be icon-only in single-line mode');
+      assert.ok(act.icon, 'Row actions must include an icon');
+    }
+  }
   assert.ok(ov.headerActions.some((a) => a.id === 'open-panel' && a.icon === 'panel'));
   assert.ok(ov.headerActions.some((a) => a.id === 'batch-commit'));
   assertNoForbiddenDots(ov, 'overview');
 
   const comp = await handler({ id: 2, op: 'render', slot: 'composer', workspacePaths, language: 'zh-CN' });
   assert.equal(comp.ok, true);
-  assert.equal(comp.hidden, false);
-  assert.equal(comp.items.length, 1);
-  assert.ok(comp.items[0].popover.headerActions.some((a) => a.id === 'open-panel'));
-  assert.equal(comp.items[0].popover.rows[0].titleActionId, 'open-panel');
+  assert.equal(comp.hidden, true);
   assertNoForbiddenDots(comp, 'composer');
 
-  // 2. Host display preferences hide slots / quick actions
+  // 2. Host display preferences hide overview slot / quick actions
   await fs.writeFile(fx.prefsPath, JSON.stringify({
     hostOverviewEnabled: false,
     hostComposerEnabled: true,
@@ -167,12 +175,19 @@ test('powertools-slot-provider handles render, toggles, picker, open-panel, bran
   }), 'utf8');
   const ovHidden = await handler({ id: 3, op: 'render', slot: 'overview', workspacePaths, language: 'zh-CN' });
   assert.equal(ovHidden.hidden, true);
-  const compNoActions = await handler({ id: 4, op: 'render', slot: 'composer', workspacePaths, language: 'zh-CN' });
-  assert.equal(compNoActions.hidden, false);
-  assert.equal(compNoActions.items[0].popover.rows[0].actions.length, 0);
+  const compStillHidden = await handler({ id: 4, op: 'render', slot: 'composer', workspacePaths, language: 'zh-CN' });
+  assert.equal(compStillHidden.hidden, true);
   await fs.writeFile(fx.prefsPath, JSON.stringify({
     hostOverviewEnabled: true,
-    hostComposerEnabled: true,
+    hostComposerEnabled: false,
+    hostQuickActionsEnabled: false,
+  }), 'utf8');
+  const ovNoActions = await handler({ id: 41, op: 'render', slot: 'overview', workspacePaths, language: 'zh-CN' });
+  assert.equal(ovNoActions.hidden, false);
+  assert.equal(ovNoActions.rows[0].actions.length, 0);
+  await fs.writeFile(fx.prefsPath, JSON.stringify({
+    hostOverviewEnabled: true,
+    hostComposerEnabled: false,
     hostQuickActionsEnabled: true,
   }), 'utf8');
 
@@ -293,6 +308,14 @@ test('powertools-slot-provider handles render, toggles, picker, open-panel, bran
     language: 'en',
   });
   assert.equal(refreshed.ok, true);
+
+  // 10. Clean synced repo shows green iconTone='ok' and zero redundant action icons
+  await handler({ id: 14, op: 'action', slot: 'overview', actionId: 'push', rowId: fx.repoB, workspacePaths, language: 'en' });
+  const syncedOv = await handler({ id: 15, op: 'render', slot: 'overview', workspacePaths: [fx.repoB], language: 'zh-CN' });
+  assert.equal(syncedOv.rows[0].iconTone, 'ok');
+  assert.deepEqual(syncedOv.rows[0].badges, []);
+  assert.deepEqual(syncedOv.rows[0].actions, []);
+  assert.match(syncedOv.rows[0].tooltip, /已同步/);
 });
 
 test('powertools-slot-provider NDJSON stdio subprocess round-trip works end-to-end', async (t) => {

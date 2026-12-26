@@ -183,7 +183,7 @@ test('sdk.mjs 动态导入与 createRequire 回退，以及 preferences.mjs 原�
     autoStashOnUpdate: true,
     autoFetchIntervalSec: 180,
     hostOverviewEnabled: true,
-    hostComposerEnabled: true,
+    hostComposerEnabled: false,
     hostQuickActionsEnabled: true,
   });
 
@@ -200,7 +200,7 @@ test('sdk.mjs 动态导入与 createRequire 回退，以及 preferences.mjs 原�
     autoStashOnUpdate: true,
     autoFetchIntervalSec: 180,
     hostOverviewEnabled: true,
-    hostComposerEnabled: true,
+    hostComposerEnabled: false,
     hostQuickActionsEnabled: true,
   });
 
@@ -217,7 +217,7 @@ test('sdk.mjs 动态导入与 createRequire 回退，以及 preferences.mjs 原�
     autoStashOnUpdate: true,
     autoFetchIntervalSec: 180,
     hostOverviewEnabled: true,
-    hostComposerEnabled: true,
+    hostComposerEnabled: false,
     hostQuickActionsEnabled: true,
   });
 
@@ -568,7 +568,7 @@ test('集成测试：全套 POST /api/* 写操作、unborn rm --cached、MM 保�
     autoStashOnUpdate: true,
     autoFetchIntervalSec: 180,
     hostOverviewEnabled: true,
-    hostComposerEnabled: true,
+    hostComposerEnabled: false,
     hostQuickActionsEnabled: true,
   });
 
@@ -589,7 +589,7 @@ test('集成测试：全套 POST /api/* 写操作、unborn rm --cached、MM 保�
     autoStashOnUpdate: true,
     autoFetchIntervalSec: 180,
     hostOverviewEnabled: true,
-    hostComposerEnabled: true,
+    hostComposerEnabled: false,
     hostQuickActionsEnabled: true,
   });
   assert.equal(switchedSnap.json.data.graph.scope, 'all');

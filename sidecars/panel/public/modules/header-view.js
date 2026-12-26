@@ -63,7 +63,6 @@ const buildPowertoolsCardDesc = (powertools, powertoolsChecking, t) => {
   const slotsHintText = uiSlotsTrusted
     ? t('powertools.slotsHintActive', {
       overview: uiOverviewEnabled ? t('powertools.slotsStateOn') : t('powertools.slotsStateOff'),
-      composer: uiComposerEnabled ? t('powertools.slotsStateOn') : t('powertools.slotsStateOff'),
     })
     : (supportsUiSlots ? t('powertools.slotsHintReady') : '');
 
@@ -808,17 +807,6 @@ export const createHeaderView = (elements, deps = {}) => {
       onSelect: () => {
         closeMenus();
         deps.onChangePreferences?.({ hostOverviewEnabled: !hostDisplay.overview });
-      },
-    }));
-    fragment.append(createMenuItem({
-      label: t('powertools.hostComposerToggle'),
-      selected: hostDisplay.composer,
-      role: 'menuitemcheckbox',
-      testid: 'header-host-composer-toggle',
-      description: t('powertools.hostComposerDesc'),
-      onSelect: () => {
-        closeMenus();
-        deps.onChangePreferences?.({ hostComposerEnabled: !hostDisplay.composer });
       },
     }));
     fragment.append(createMenuItem({

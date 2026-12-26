@@ -155,14 +155,14 @@ function buildHeaderSummaryBadge(summary, isZh) {
   };
 }
 
-function buildRowBadges(ov, isWorktree, isZh) {
-  const badges = [];
+function computeRowStatus(ov, isWorktree, isZh) {
+  const parts = [];
   if (isWorktree) {
-    badges.push({ text: isZh ? '工作树' : 'Worktree', tone: 'neutral' });
+    parts.push(isZh ? '工作树' : 'Worktree');
   }
   if (ov.error) {
-    badges.push({ text: isZh ? '读取失败' : 'Error', tone: 'error', tooltip: String(ov.error) });
-    return badges;
+    parts.push(isZh ? `读取失败: ${String(ov.error)}` : `Error: ${String(ov.error)}`);
+    return { iconTone: 'error', statusText: parts.join(' / ') };
   }
   const conflicted = Math.max(0, Number(ov.conflictedCount) || 0);
   const dirty = Math.max(0, Number(ov.dirtyCount) || 0);
@@ -174,27 +174,39 @@ function buildRowBadges(ov, isWorktree, isZh) {
   const behind = hasUpstream ? Math.max(0, Number(ov.behind) || 0) : 0;
 
   if (conflicted > 0) {
-    badges.push({ text: isZh ? `冲突 ${conflicted}` : `${conflicted} conflict`, tone: 'error' });
+    parts.push(isZh ? `冲突 ${conflicted}` : `${conflicted} conflict`);
   }
   if (dirty > 0) {
-    const tooltip = isZh
+    const detail = isZh
       ? `已暂存 ${staged} / 未暂存 ${unstaged} / 未跟踪 ${untracked}`
       : `Staged ${staged} / Unstaged ${unstaged} / Untracked ${untracked}`;
-    badges.push({ text: isZh ? `未提交 ${dirty}` : `${dirty} dirty`, tone: 'warn', tooltip });
+    parts.push(isZh ? `未提交 ${dirty} (${detail})` : `${dirty} dirty (${detail})`);
   }
   if (ahead > 0) {
-    badges.push({ text: isZh ? `未推 ↑${ahead}` : `↑${ahead}`, tone: 'info' });
+    parts.push(isZh ? `未推 ↑${ahead}` : `↑${ahead}`);
   }
   if (behind > 0) {
-    badges.push({ text: isZh ? `待同步 ↓${behind}` : `↓${behind}`, tone: 'info' });
+    parts.push(isZh ? `待同步 ↓${behind}` : `↓${behind}`);
   }
   if (!ov.isDetached && !hasUpstream) {
-    badges.push({ text: isZh ? '未发布' : 'Unpublished', tone: 'neutral' });
+    parts.push(isZh ? '未发布' : 'Unpublished');
   }
   if (conflicted === 0 && dirty === 0 && hasUpstream && ahead === 0 && behind === 0) {
-    badges.push({ text: isZh ? '已同步' : 'Synced', tone: 'ok' });
+    parts.push(isZh ? '已同步' : 'Synced');
   }
-  return badges;
+
+  let iconTone = 'neutral';
+  if (conflicted > 0) {
+    iconTone = 'error';
+  } else if (dirty > 0) {
+    iconTone = 'warn';
+  } else if (ahead > 0 || behind > 0) {
+    iconTone = 'info';
+  } else if (hasUpstream) {
+    iconTone = 'ok';
+  }
+
+  return { iconTone, statusText: parts.join(' / ') };
 }
 
 function buildRowActions(ov, prefs, isZh) {
@@ -204,31 +216,34 @@ function buildRowActions(ov, prefs, isZh) {
   const dirty = Math.max(0, Number(ov.dirtyCount) || 0);
   const hasUpstream = Boolean(ov.upstream);
   const ahead = hasUpstream ? Math.max(0, Number(ov.ahead) || 0) : 0;
+  const behind = hasUpstream ? Math.max(0, Number(ov.behind) || 0) : 0;
 
   if (dirty > 0 && conflicted === 0) {
     actions.push({
       id: 'commit',
-      label: isZh ? '一键提交' : 'Commit',
+      label: '',
       icon: 'commit',
       tone: 'active',
-      tooltip: isZh ? '暂存全部改动并自动生成说明后提交' : 'Stage all changes and commit with auto-generated message',
+      tooltip: isZh ? '一键提交（暂存全部改动并自动生成说明）' : 'Stage all & commit with auto-generated message',
     });
   }
-  if (hasUpstream && conflicted === 0) {
+  if (hasUpstream && behind > 0 && conflicted === 0) {
     actions.push({
       id: 'pull',
-      label: isZh ? '拉取' : 'Pull',
+      label: '',
       icon: 'pull',
-      tooltip: isZh ? `从 ${ov.upstream} 拉取更新` : `Pull updates from ${ov.upstream}`,
+      tone: 'info',
+      tooltip: isZh ? `拉取 ${behind} 个远端更新 (${ov.upstream})` : `Pull ${behind} updates from ${ov.upstream}`,
     });
   }
   if (!ov.isDetached && conflicted === 0 && (ahead > 0 || !hasUpstream)) {
     actions.push({
       id: 'push',
-      label: isZh ? '推送' : 'Push',
+      label: '',
       icon: 'push',
+      tone: ahead > 0 ? 'info' : 'neutral',
       tooltip: hasUpstream
-        ? (isZh ? `推送到 ${ov.upstream}` : `Push to ${ov.upstream}`)
+        ? (isZh ? `推送 ${ahead} 个提交到 ${ov.upstream}` : `Push ${ahead} commits to ${ov.upstream}`)
         : (isZh ? '发布分支并推送到远端' : 'Publish branch and push to remote'),
     });
   }
@@ -381,13 +396,15 @@ export function createSlotProviderHandler(deps = {}) {
       overviews.push(ov);
       const isWorktree = Boolean(repo.isWorktree || (repo.gitDir && repo.gitCommonDir && toPathKey(repo.gitDir) !== toPathKey(repo.gitCommonDir)));
       const branchLabel = formatBranchDisplay(ov);
+      const status = computeRowStatus(ov, isWorktree, isZh);
       rows.push({
         id: repo.worktreePath,
         title: repoDisplayName(repo, ov),
         icon: isWorktree ? 'worktree' : 'folder',
+        ...(status.iconTone !== 'neutral' ? { iconTone: status.iconTone } : {}),
         titleActionId: 'open-panel',
-        tooltip: `${repo.worktreePath}\n${isZh ? '点击打开 Git Graph 侧边栏' : 'Click to open Git Graph sidebar'}`,
-        badges: buildRowBadges(ov, isWorktree, isZh),
+        tooltip: `${status.statusText}\n${repo.worktreePath}\n${isZh ? '点击打开 Git Graph 侧边栏' : 'Click to open Git Graph sidebar'}`,
+        badges: [],
         picker: branchLabel
           ? {
               id: 'branch',
@@ -414,10 +431,7 @@ export function createSlotProviderHandler(deps = {}) {
 
     try {
       if (op === 'render') {
-        if (slot === 'overview' && !prefs.hostOverviewEnabled) {
-          return { id, ok: true, hidden: true };
-        }
-        if (slot === 'composer' && !prefs.hostComposerEnabled) {
+        if (slot !== 'overview' || !prefs.hostOverviewEnabled) {
           return { id, ok: true, hidden: true };
         }
 
@@ -426,71 +440,21 @@ export function createSlotProviderHandler(deps = {}) {
           return { id, ok: true, hidden: true };
         }
 
-        const { rows, overviews, summary } = await buildRowsAndSummary(repos, prefs, isZh);
+        const { rows, summary } = await buildRowsAndSummary(repos, prefs, isZh);
         const { badge, badgeTone } = buildHeaderSummaryBadge(summary, isZh);
         const headerActions = buildHeaderActions(summary, prefs, isZh, { includeRefresh: true });
-
-        if (slot === 'overview') {
-          return {
-            id,
-            ok: true,
-            hidden: false,
-            title: isZh ? '仓库与分支' : 'Repositories',
-            badge,
-            badgeTone,
-            defaultOpen: true,
-            headerActions,
-            rows,
-            emptyText: isZh ? '未检测到 Git 仓库' : 'No Git repositories detected',
-          };
-        }
-
-        const primaryRepo = repos[0];
-        const primaryOv = overviews[0];
-        const primaryBranch = formatBranchDisplay(primaryOv) || '-';
-        const summaryTags = [];
-        if (summary.conflictedFiles > 0) {
-          summaryTags.push({ text: isZh ? `冲突 ${summary.conflictedFiles}` : `${summary.conflictedFiles} conflict`, tone: 'error' });
-        }
-        if (summary.dirtyFiles > 0) {
-          summaryTags.push({
-            text: isZh
-              ? (summary.dirtyRepos > 1 ? `未提交 ${summary.dirtyFiles} (${summary.dirtyRepos}仓)` : `未提交 ${summary.dirtyFiles}`)
-              : `${summary.dirtyFiles} dirty`,
-            tone: 'warn',
-          });
-        }
-        if (summary.ahead > 0) summaryTags.push({ text: isZh ? `未推 ↑${summary.ahead}` : `↑${summary.ahead}`, tone: 'info' });
-        if (summary.behind > 0) summaryTags.push({ text: isZh ? `待同步 ↓${summary.behind}` : `↓${summary.behind}`, tone: 'info' });
-        if (summary.unpublishedRepos > 0 && summary.ahead === 0 && summary.behind === 0 && summary.dirtyFiles === 0 && summary.conflictedFiles === 0) {
-          summaryTags.push({ text: isZh ? '未发布' : 'Unpublished', tone: 'neutral' });
-        }
-        if (summaryTags.length === 0) {
-          summaryTags.push({ text: isZh ? '已同步' : 'Synced', tone: 'ok' });
-        }
 
         return {
           id,
           ok: true,
           hidden: false,
-          items: [
-            {
-              id: 'git-summary',
-              icon: primaryRepo.isWorktree ? 'worktree' : 'branch',
-              label: repos.length > 1
-                ? `${repoDisplayName(primaryRepo, primaryOv)} +${repos.length - 1}`
-                : repoDisplayName(primaryRepo, primaryOv),
-              sublabel: primaryBranch,
-              tone: summary.conflictedFiles > 0 ? 'error' : (summary.dirtyFiles > 0 ? 'warn' : 'neutral'),
-              tooltip: isZh ? '点击查看全部仓库状态并执行快捷提交/拉取/推送' : 'Click to inspect all repos and commit/pull/push',
-              tags: summaryTags,
-              popover: {
-                title: isZh ? '仓库与分支' : 'Repositories',
-                headerActions,
-                rows,
-              },
-            },
-          ],
+          title: isZh ? '仓库与分支' : 'Repositories',
+          badge,
+          badgeTone,
+          defaultOpen: true,
+          headerActions,
+          rows,
+          emptyText: isZh ? '未检测到 Git 仓库' : 'No Git repositories detected',
         };
       }
 
