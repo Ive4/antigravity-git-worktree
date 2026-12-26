@@ -568,6 +568,9 @@ const bootstrapPanel = () => {
       ? localPrefs.autoFetchIntervalSec
       : DEFAULT_AUTO_FETCH_INTERVAL_SEC,
     batchCommitPush: Boolean(localPrefs?.batchCommitPush),
+    hostOverviewEnabled: localPrefs?.hostOverviewEnabled !== false,
+    hostComposerEnabled: localPrefs?.hostComposerEnabled !== false,
+    hostQuickActionsEnabled: localPrefs?.hostQuickActionsEnabled !== false,
     snapshot: null,
     powertools: null,
     powertoolsChecking: false,
@@ -599,6 +602,9 @@ const bootstrapPanel = () => {
     userOverrodeStrategy: false,
     userOverrodeAutoStash: false,
     userOverrodeAutoFetch: false,
+    userOverrodeHostOverview: false,
+    userOverrodeHostComposer: false,
+    userOverrodeHostQuickActions: false,
   };
 
   document.documentElement.lang = state.effectiveLocale;
@@ -620,6 +626,9 @@ const bootstrapPanel = () => {
     autoStashOnUpdate: state.autoStashOnUpdate,
     autoFetchIntervalSec: state.autoFetchIntervalSec,
     batchCommitPush: state.batchCommitPush,
+    hostOverviewEnabled: state.hostOverviewEnabled,
+    hostComposerEnabled: state.hostComposerEnabled,
+    hostQuickActionsEnabled: state.hostQuickActionsEnabled,
   });
 
   // --- Toast 轻提示 ---
@@ -1023,6 +1032,21 @@ const bootstrapPanel = () => {
       state.autoFetchIntervalSec = patch.autoFetchIntervalSec;
       toSave.autoFetchIntervalSec = patch.autoFetchIntervalSec;
       shouldRescheduleFetch = true;
+    }
+    if (typeof patch.hostOverviewEnabled === 'boolean') {
+      state.userOverrodeHostOverview = true;
+      state.hostOverviewEnabled = patch.hostOverviewEnabled;
+      toSave.hostOverviewEnabled = patch.hostOverviewEnabled;
+    }
+    if (typeof patch.hostComposerEnabled === 'boolean') {
+      state.userOverrodeHostComposer = true;
+      state.hostComposerEnabled = patch.hostComposerEnabled;
+      toSave.hostComposerEnabled = patch.hostComposerEnabled;
+    }
+    if (typeof patch.hostQuickActionsEnabled === 'boolean') {
+      state.userOverrodeHostQuickActions = true;
+      state.hostQuickActionsEnabled = patch.hostQuickActionsEnabled;
+      toSave.hostQuickActionsEnabled = patch.hostQuickActionsEnabled;
     }
 
     if (Object.keys(toSave).length > 0) {
@@ -3574,6 +3598,15 @@ const bootstrapPanel = () => {
       }
       if (!state.userOverrodeAutoFetch && VALID_INTERVALS.has(prefs?.autoFetchIntervalSec)) {
         state.autoFetchIntervalSec = prefs.autoFetchIntervalSec;
+      }
+      if (!state.userOverrodeHostOverview && typeof prefs?.hostOverviewEnabled === 'boolean') {
+        state.hostOverviewEnabled = prefs.hostOverviewEnabled;
+      }
+      if (!state.userOverrodeHostComposer && typeof prefs?.hostComposerEnabled === 'boolean') {
+        state.hostComposerEnabled = prefs.hostComposerEnabled;
+      }
+      if (!state.userOverrodeHostQuickActions && typeof prefs?.hostQuickActionsEnabled === 'boolean') {
+        state.hostQuickActionsEnabled = prefs.hostQuickActionsEnabled;
       }
       if (!state.userOverrodeScope) {
         const persistedScope = prefs?.graphScope;

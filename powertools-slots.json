@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "git-worktree",
+  "displayName": {
+    "zh-CN": "Git 仓库与工作树",
+    "en": "Git Repositories & Worktrees"
+  },
+  "description": {
+    "zh-CN": "在概览与输入框展示多仓库与工作树状态，支持切分支、拉取、推送与一键提交。",
+    "en": "Show multi-repo & worktree status in Overview and Composer with branch switching, pull, push, and one-click commit."
+  },
+  "runtime": "node",
+  "entry": "sidecars/panel/powertools-slot-provider.mjs",
+  "slots": ["overview", "composer"],
+  "permissions": ["workspace-read", "workspace-write"],
+  "sidecar": {
+    "title": "Git Graph",
+    "id": "panel",
+    "handles": ["git"]
+  }
+}

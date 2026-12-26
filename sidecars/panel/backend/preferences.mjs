@@ -23,10 +23,38 @@ export const DEFAULT_PREFERENCES = Object.freeze({
   defaultUpdateStrategy: 'merge',
   autoStashOnUpdate: true,
   autoFetchIntervalSec: 180,
+  hostOverviewEnabled: true,
+  hostComposerEnabled: true,
+  hostQuickActionsEnabled: true,
 });
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * 解析供宿主（如 Agy Powertools UI Slots worker）只读读取的跨进程共享偏好镜像路径。
+ * 宿主 worker 运行环境会剥离 `ANTIGRAVITY_*` 变量，因此 Sidecar 写入偏好时会同步镜像至此固定用户目录路径。
+ *
+ * @param {{ homeDir?: string }} [options={}] 可选用户主目录覆盖（供测试注入）
+ * @returns {string} 共享偏好镜像文件路径，无法解析主目录时返回空字符串
+ */
+export function resolveSharedHostPrefsPath({ homeDir } = {}) {
+  let home = '';
+  if (typeof homeDir === 'string' && homeDir.trim().length > 0) {
+    home = homeDir.trim();
+  } else {
+    try {
+      const detected = os.homedir();
+      home = typeof detected === 'string' ? detected.trim() : '';
+    } catch {
+      home = '';
+    }
+  }
+  if (!home) {
+    return '';
+  }
+  return path.join(home, '.gemini', 'antigravity', 'plugin_data', 'antigravity-git-worktree', 'prefs.json');
 }
 
 /**
@@ -167,6 +195,15 @@ export function validatePreferencesPatch(rawPatch) {
     patch.autoFetchIntervalSec = rawPatch.autoFetchIntervalSec;
   }
 
+  for (const key of ['hostOverviewEnabled', 'hostComposerEnabled', 'hostQuickActionsEnabled']) {
+    if (rawPatch[key] !== undefined) {
+      if (typeof rawPatch[key] !== 'boolean') {
+        throw new AppError(ERROR_CODES.INVALID_REQUEST, `${key} must be a boolean.`);
+      }
+      patch[key] = rawPatch[key];
+    }
+  }
+
   return patch;
 }
 
@@ -214,6 +251,11 @@ function sanitizeStoredPreferences(rawStored) {
   ) {
     result.autoFetchIntervalSec = rawStored.autoFetchIntervalSec;
   }
+  for (const key of ['hostOverviewEnabled', 'hostComposerEnabled', 'hostQuickActionsEnabled']) {
+    if (typeof rawStored[key] === 'boolean') {
+      result[key] = rawStored[key];
+    }
+  }
   return result;
 }
 
@@ -244,7 +286,9 @@ async function atomicWriteJson(filePath, payload) {
  * }} 偏好读写控制器
  */
 export function createPreferencesStore(options = {}) {
+  const hasCustomFilePath = typeof options.filePath === 'string' && options.filePath.trim().length > 0;
   const filePath = resolvePreferencesPath(options.filePath);
+  const sharedHostPrefsPath = hasCustomFilePath ? '' : resolveSharedHostPrefsPath();
   let writeChain = Promise.resolve();
 
   const readFromDisk = async () => {
@@ -268,6 +312,12 @@ export function createPreferencesStore(options = {}) {
         ...patch,
       };
       await atomicWriteJson(filePath, next);
+      if (
+        sharedHostPrefsPath
+        && path.resolve(filePath) !== path.resolve(sharedHostPrefsPath)
+      ) {
+        await atomicWriteJson(sharedHostPrefsPath, next).catch(() => {});
+      }
       return next;
     });
     // 单次更新失败不能阻断后续偏好读写链路

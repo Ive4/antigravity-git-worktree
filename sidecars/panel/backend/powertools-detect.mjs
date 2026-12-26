@@ -19,6 +19,8 @@ export const MAX_SOURCE_SCAN_BYTES = 1024 * 1024;
 const SEMVER_PATTERN = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 const NUMERIC_IDENT_PATTERN = /^\d+$/;
 const COMPOSER_GIT_BAR_PATTERN = /\bcomposerGitBar\b/;
+const TRUSTED_COMPANION_SLOTS_PATTERN = /\btrustedCompanionSlots\b/;
+const UI_SLOTS_PLUGIN_ID = 'antigravity-git-worktree';
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -209,6 +211,10 @@ export function createUnavailablePowertoolsState(checkedAt, partial = {}) {
     installed: false,
     version: null,
     supportsComposerGitBar: false,
+    supportsUiSlots: false,
+    uiSlotsTrusted: false,
+    uiOverviewEnabled: false,
+    uiComposerEnabled: false,
     pluginEnabled: null,
     composerGitBarEnabled: false,
     settingsReadable: false,
@@ -294,12 +300,28 @@ async function checkComposerGitBarSupport(pluginDir, version) {
   return cmp !== null && cmp >= 0;
 }
 
+async function checkUiSlotsSupport(pluginDir) {
+  const bridgeKind = await statKind(path.join(pluginDir, 'lib', 'companion-slots-bridge.mjs'));
+  if (bridgeKind === 'file') {
+    return true;
+  }
+  const settingsSource = await readBoundedTextFile(path.join(pluginDir, 'lib', 'settings.mjs'), MAX_SOURCE_SCAN_BYTES);
+  if (settingsSource.kind === 'ok') {
+    return TRUSTED_COMPANION_SLOTS_PATTERN.test(settingsSource.content);
+  }
+  return false;
+}
+
 function makeNotInstalledState(checkedAt) {
   return {
     status: 'not_installed',
     installed: false,
     version: null,
     supportsComposerGitBar: false,
+    supportsUiSlots: false,
+    uiSlotsTrusted: false,
+    uiOverviewEnabled: false,
+    uiComposerEnabled: false,
     pluginEnabled: null,
     composerGitBarEnabled: false,
     settingsReadable: false,
@@ -308,7 +330,7 @@ function makeNotInstalledState(checkedAt) {
 }
 
 /**
- * 纯只读探测本机 Agy Powertools 插件安装、版本能力（`composerGitBar`）与启用状态。
+ * 纯只读探测本机 Agy Powertools 插件安装、版本能力（`composerGitBar` / 通用 UI Slots）与启用状态。
  * 任何文件系统错误、权限不足或 JSON 损坏均被安全吞并并降级为结构化状态，绝不抛错。
  *
  * @param {{
@@ -324,6 +346,10 @@ function makeNotInstalledState(checkedAt) {
  *   installed: boolean,
  *   version: string | null,
  *   supportsComposerGitBar: boolean,
+ *   supportsUiSlots: boolean,
+ *   uiSlotsTrusted: boolean,
+ *   uiOverviewEnabled: boolean,
+ *   uiComposerEnabled: boolean,
  *   pluginEnabled: boolean | null,
  *   composerGitBarEnabled: boolean,
  *   settingsReadable: boolean,
@@ -379,13 +405,20 @@ export async function detectPowertoolsIntegration(options = {}) {
       ? manifest.version.trim()
       : null;
 
-    const supportsComposerGitBar = await checkComposerGitBarSupport(resolvedPluginDir, version);
+    const [supportsComposerGitBar, supportsUiSlots] = await Promise.all([
+      checkComposerGitBarSupport(resolvedPluginDir, version),
+      checkUiSlotsSupport(resolvedPluginDir),
+    ]);
     if (!supportsComposerGitBar) {
       return {
         status: 'unsupported_version',
         installed: true,
         version,
         supportsComposerGitBar: false,
+        supportsUiSlots,
+        uiSlotsTrusted: false,
+        uiOverviewEnabled: false,
+        uiComposerEnabled: false,
         pluginEnabled: null,
         composerGitBarEnabled: false,
         settingsReadable: false,
@@ -399,6 +432,10 @@ export async function detectPowertoolsIntegration(options = {}) {
         installed: true,
         version,
         supportsComposerGitBar: true,
+        supportsUiSlots,
+        uiSlotsTrusted: false,
+        uiOverviewEnabled: false,
+        uiComposerEnabled: false,
         pluginEnabled: true,
         composerGitBarEnabled: false,
         settingsReadable: false,
@@ -417,6 +454,10 @@ export async function detectPowertoolsIntegration(options = {}) {
         installed: true,
         version,
         supportsComposerGitBar: true,
+        supportsUiSlots,
+        uiSlotsTrusted: false,
+        uiOverviewEnabled: false,
+        uiComposerEnabled: false,
         pluginEnabled: true,
         composerGitBarEnabled: false,
         settingsReadable: false,
@@ -428,12 +469,30 @@ export async function detectPowertoolsIntegration(options = {}) {
         installed: true,
         version,
         supportsComposerGitBar: true,
+        supportsUiSlots,
       });
     }
 
     const settings = settingsResult.data;
     const pluginEnabled = settings.enabled !== false;
     const composerGitBarFlag = settings.composerGitBar === true;
+    const trustedList = Array.isArray(settings.trustedCompanionSlots)
+      ? settings.trustedCompanionSlots
+      : [];
+    const disabledList = Array.isArray(settings.disabledCompanionSlots)
+      ? settings.disabledCompanionSlots
+      : [];
+    const uiSlotsTrusted = supportsUiSlots && trustedList.includes(UI_SLOTS_PLUGIN_ID);
+    const uiOverviewEnabled = Boolean(
+      pluginEnabled
+      && uiSlotsTrusted
+      && !disabledList.includes(`${UI_SLOTS_PLUGIN_ID}:overview`),
+    );
+    const uiComposerEnabled = Boolean(
+      pluginEnabled
+      && uiSlotsTrusted
+      && !disabledList.includes(`${UI_SLOTS_PLUGIN_ID}:composer`),
+    );
 
     let status;
     let composerGitBarEnabled = false;
@@ -451,6 +510,10 @@ export async function detectPowertoolsIntegration(options = {}) {
       installed: true,
       version,
       supportsComposerGitBar: true,
+      supportsUiSlots,
+      uiSlotsTrusted,
+      uiOverviewEnabled,
+      uiComposerEnabled,
       pluginEnabled,
       composerGitBarEnabled,
       settingsReadable: true,

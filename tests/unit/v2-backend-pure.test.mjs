@@ -16,6 +16,7 @@ import {
   ALLOWED_UPDATE_STRATEGIES,
   DEFAULT_PREFERENCES,
   createPreferencesStore,
+  resolveSharedHostPrefsPath,
   validatePreferencesPatch,
 } from '../../sidecars/panel/backend/preferences.mjs';
 import {
@@ -134,6 +135,9 @@ test('V2 preferences 常量、白名单校验、非法值拒绝与旧文件默�
     defaultUpdateStrategy: 'merge',
     autoStashOnUpdate: true,
     autoFetchIntervalSec: 180,
+    hostOverviewEnabled: true,
+    hostComposerEnabled: true,
+    hostQuickActionsEnabled: true,
   });
 
   const patch = validatePreferencesPatch({
@@ -144,6 +148,9 @@ test('V2 preferences 常量、白名单校验、非法值拒绝与旧文件默�
     defaultUpdateStrategy: 'rebase',
     autoStashOnUpdate: false,
     autoFetchIntervalSec: 300,
+    hostOverviewEnabled: false,
+    hostComposerEnabled: true,
+    hostQuickActionsEnabled: false,
   });
   assert.deepEqual(patch, {
     activeTab: 'graph',
@@ -153,9 +160,24 @@ test('V2 preferences 常量、白名单校验、非法值拒绝与旧文件默�
     defaultUpdateStrategy: 'rebase',
     autoStashOnUpdate: false,
     autoFetchIntervalSec: 300,
+    hostOverviewEnabled: false,
+    hostComposerEnabled: true,
+    hostQuickActionsEnabled: false,
   });
 
+  assert.throws(() => validatePreferencesPatch({ hostOverviewEnabled: 'yes' }));
+  assert.throws(() => validatePreferencesPatch({ hostComposerEnabled: 1 }));
+  assert.throws(() => validatePreferencesPatch({ hostQuickActionsEnabled: null }));
+
   assert.equal(validatePreferencesPatch({ autoFetchIntervalSec: 0 }).autoFetchIntervalSec, 0);
+  assert.equal(
+    resolveSharedHostPrefsPath({ homeDir: '/home/demo' }),
+    path.join('/home/demo', '.gemini', 'antigravity', 'plugin_data', 'antigravity-git-worktree', 'prefs.json'),
+  );
+  assert.equal(
+    resolveSharedHostPrefsPath({ homeDir: '   ' }),
+    path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'antigravity-git-worktree', 'prefs.json'),
+  );
 
   for (const invalidPatch of [
     { activeTab: 'branches' },
@@ -193,6 +215,9 @@ test('V2 preferences 常量、白名单校验、非法值拒绝与旧文件默�
     defaultUpdateStrategy: 'merge',
     autoStashOnUpdate: true,
     autoFetchIntervalSec: 180,
+    hostOverviewEnabled: true,
+    hostComposerEnabled: true,
+    hostQuickActionsEnabled: true,
   });
 
   // 旧版 activeTab: 'branches' 自动迁移为 'graph'
@@ -397,6 +422,10 @@ test('powertools-detect: 覆盖全部 6 种只读检测状态、损坏配置与 
     installed: false,
     version: null,
     supportsComposerGitBar: false,
+    supportsUiSlots: false,
+    uiSlotsTrusted: false,
+    uiOverviewEnabled: false,
+    uiComposerEnabled: false,
     pluginEnabled: null,
     composerGitBarEnabled: false,
     settingsReadable: false,
@@ -463,7 +492,26 @@ test('powertools-detect: 覆盖全部 6 种只读检测状态、损坏配置与 
   assert.equal(activeRes.pluginEnabled, true);
   assert.equal(activeRes.composerGitBarEnabled, true);
   assert.equal(activeRes.supportsComposerGitBar, true);
+  assert.equal(activeRes.supportsUiSlots, false);
+  assert.equal(activeRes.uiSlotsTrusted, false);
   assert.equal(activeRes.settingsReadable, true);
+
+  // 8b) Companion UI Slots detected with per-slot disable respected
+  const withSlots = makeDirs('with-slots');
+  write(path.join(withSlots.pluginDir, 'plugin.json'), JSON.stringify({ name: 'agy-powertools', version: '2.21.0' }));
+  write(path.join(withSlots.pluginDir, 'lib', 'settings.mjs'), 'export const DEFAULT_SETTINGS = { composerGitBar: false, trustedCompanionSlots: [] };\n');
+  write(path.join(withSlots.pluginDir, 'lib', 'companion-slots-bridge.mjs'), 'export {};\n');
+  write(path.join(withSlots.dataDir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    composerGitBar: true,
+    trustedCompanionSlots: ['antigravity-git-worktree'],
+    disabledCompanionSlots: ['antigravity-git-worktree:composer'],
+  }));
+  const withSlotsRes = await detectPowertoolsIntegration({ pluginDir: withSlots.pluginDir, dataDir: withSlots.dataDir });
+  assert.equal(withSlotsRes.supportsUiSlots, true);
+  assert.equal(withSlotsRes.uiSlotsTrusted, true);
+  assert.equal(withSlotsRes.uiOverviewEnabled, true);
+  assert.equal(withSlotsRes.uiComposerEnabled, false);
 
   // 9) Corrupt plugin.json -> unavailable
   const badManifest = makeDirs('bad-manifest');

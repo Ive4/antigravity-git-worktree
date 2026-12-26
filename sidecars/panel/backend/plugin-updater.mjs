@@ -292,7 +292,7 @@ export function assertSafeBundleRelativePath(relPath) {
   if (segments.some((seg) => !seg || seg === '.' || seg === '..' || isExcludedFileName(seg))) {
     throw new AppError(ERROR_CODES.INVALID_REQUEST, `Disallowed segment in update bundle path: ${relPath}`);
   }
-  if (normalized === 'plugin.json') {
+  if (normalized === 'plugin.json' || normalized === 'powertools-slots.json') {
     return normalized;
   }
   if (normalized.startsWith('assets/')) {
@@ -372,6 +372,15 @@ export function collectRuntimeBundleFiles(sourceRootDir, { versionOverride } = {
   };
 
   pushFile(path.join(rootDir, 'plugin.json'), 'plugin.json');
+  const slotsPath = path.join(rootDir, 'powertools-slots.json');
+  try {
+    const slotsStat = fs.lstatSync(slotsPath);
+    if (slotsStat.isFile() && !slotsStat.isSymbolicLink()) {
+      pushFile(slotsPath, 'powertools-slots.json');
+    }
+  } catch {
+    // Optional manifest absent
+  }
   walkDir(path.join(rootDir, 'assets'), 'assets');
   walkDir(path.join(rootDir, 'sidecars', 'panel'), 'sidecars/panel');
 
@@ -685,6 +694,7 @@ async function pruneUnexpectedEntries(rootDir, expectedSet, relPrefix, { preserv
 
 async function restoreRuntimeBackup(backupDir, targetRootDir, platform) {
   const backupPluginJson = path.join(backupDir, 'plugin.json');
+  const backupSlotsJson = path.join(backupDir, 'powertools-slots.json');
   const backupAssets = path.join(backupDir, 'assets');
   const backupPanel = path.join(backupDir, 'sidecars', 'panel');
 
@@ -730,6 +740,14 @@ async function restoreRuntimeBackup(backupDir, targetRootDir, platform) {
 
   await copyBack(backupAssets, path.join(targetRootDir, 'assets'));
   await copyBack(backupPanel, path.join(targetRootDir, 'sidecars', 'panel'));
+  try {
+    const slotsBuf = await fsp.readFile(backupSlotsJson);
+    await writeFileWithRetry(path.join(targetRootDir, 'powertools-slots.json'), slotsBuf, 0o644, platform);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      await fsp.rm(path.join(targetRootDir, 'powertools-slots.json'), { force: true }).catch(() => {});
+    }
+  }
   try {
     const manifestBuf = await fsp.readFile(backupPluginJson);
     await writeFileWithRetry(path.join(targetRootDir, 'plugin.json'), manifestBuf, 0o644, platform);
@@ -1233,6 +1251,14 @@ export function createPluginUpdater({
         // 允许旧目录缺少 plugin.json
       }
       try {
+        await fsp.copyFile(
+          path.join(pluginRootDir, 'powertools-slots.json'),
+          path.join(backupDir, 'powertools-slots.json'),
+        );
+      } catch {
+        // 允许旧目录缺少 powertools-slots.json
+      }
+      try {
         await copyTreeCopy(path.join(pluginRootDir, 'assets'), path.join(backupDir, 'assets'));
       } catch {
         // 允许缺少 assets/
@@ -1256,6 +1282,9 @@ export function createPluginUpdater({
       for (const file of nonManifestFiles) {
         const destPath = path.join(pluginRootDir, ...file.path.split('/'));
         await writeFileWithRetry(destPath, file.buffer, file.mode, platform);
+      }
+      if (!expectedPaths.has('powertools-slots.json')) {
+        await fsp.rm(path.join(pluginRootDir, 'powertools-slots.json'), { force: true }).catch(() => {});
       }
       await pruneUnexpectedEntries(path.join(pluginRootDir, 'assets'), expectedPaths, 'assets');
       await pruneUnexpectedEntries(

@@ -113,6 +113,7 @@ test('plugin-updater: collect, encode, decode round-trip with version override a
   const files = collectRuntimeBundleFiles(REPO_ROOT, { versionOverride: '0.2.0' });
   const paths = new Set(files.map((f) => f.path));
   assert.ok(paths.has('plugin.json'));
+  assert.ok(paths.has('powertools-slots.json'));
   assert.ok(paths.has('assets/logo.svg'));
   assert.ok(paths.has('sidecars/panel/main.mjs'));
   assert.ok(paths.has('sidecars/panel/backend/plugin-updater.mjs'));

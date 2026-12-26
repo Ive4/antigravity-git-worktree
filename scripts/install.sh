@@ -390,6 +390,9 @@ fi
 
 mkdir -p "$NORMALIZED_TARGET"
 cp -p "${REPO_ROOT}/plugin.json" "${NORMALIZED_TARGET}/plugin.json"
+if [ -f "${REPO_ROOT}/powertools-slots.json" ]; then
+  cp -p "${REPO_ROOT}/powertools-slots.json" "${NORMALIZED_TARGET}/powertools-slots.json"
+fi
 copy_filtered_dir "${REPO_ROOT}/assets" "${NORMALIZED_TARGET}/assets"
 copy_filtered_dir "${REPO_ROOT}/sidecars/panel" "${NORMALIZED_TARGET}/sidecars/panel"
 provision_native_engine "$NORMALIZED_TARGET"

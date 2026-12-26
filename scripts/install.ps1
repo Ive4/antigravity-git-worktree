@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     安装、更新或卸载 Antigravity 2.0 "Git Graph" 插件。
     Install, update, or uninstall the Antigravity 2.0 "Git Graph" plugin.
@@ -668,10 +668,16 @@ Sync-FilteredTree `
 Copy-FileSafely `
     -SourceFile (Join-Path $repoRoot 'plugin.json') `
     -DestFile (Join-Path $normalizedTarget 'plugin.json')
+$slotsManifestPath = Join-Path $repoRoot 'powertools-slots.json'
+if (Test-Path -LiteralPath $slotsManifestPath -PathType Leaf) {
+    Copy-FileSafely `
+        -SourceFile $slotsManifestPath `
+        -DestFile (Join-Path $normalizedTarget 'powertools-slots.json')
+}
 $nativeStatus = Install-NativeEngine -BaseDir $normalizedTarget -RepoRoot $repoRoot -SkipNative:$NoNative
 
 Remove-UnexpectedChildren -Directory $destSidecarsDir -AllowedNames @('panel')
-Remove-UnexpectedChildren -Directory $normalizedTarget -AllowedNames @('plugin.json', 'assets', 'sidecars')
+Remove-UnexpectedChildren -Directory $normalizedTarget -AllowedNames @('plugin.json', 'powertools-slots.json', 'assets', 'sidecars')
 
 # 等所有新文件落盘完成后再重启旧 Sidecar，确保宿主自动拉起的新进程读到完整新版
 $restartedPid = Stop-SidecarFromRecord -Record $runningSidecar

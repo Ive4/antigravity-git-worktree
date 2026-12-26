@@ -56,12 +56,28 @@ const buildPowertoolsCardDesc = (powertools, powertoolsChecking, t) => {
     ? t('powertools.settingsTitleActive')
     : (status === 'feature_disabled' ? t('powertools.settingsTitleAvailable') : t('header.settings'));
 
+  const supportsUiSlots = Boolean(powertools?.supportsUiSlots);
+  const uiSlotsTrusted = Boolean(supportsUiSlots && powertools?.uiSlotsTrusted);
+  const uiOverviewEnabled = Boolean(uiSlotsTrusted && powertools?.uiOverviewEnabled);
+  const uiComposerEnabled = Boolean(uiSlotsTrusted && powertools?.uiComposerEnabled);
+  const slotsHintText = uiSlotsTrusted
+    ? t('powertools.slotsHintActive', {
+      overview: uiOverviewEnabled ? t('powertools.slotsStateOn') : t('powertools.slotsStateOff'),
+      composer: uiComposerEnabled ? t('powertools.slotsStateOn') : t('powertools.slotsStateOff'),
+    })
+    : (supportsUiSlots ? t('powertools.slotsHintReady') : '');
+
   return {
     status,
     tone,
     versionLabel,
     statusLabel: t(`powertools.status.${status}`),
     hintText: t(`powertools.hint.${status}`),
+    slotsHintText,
+    supportsUiSlots,
+    uiSlotsTrusted,
+    uiOverviewEnabled,
+    uiComposerEnabled,
     checking: Boolean(powertoolsChecking),
     settingsBadgeTone,
     settingsTitle,
@@ -288,6 +304,11 @@ export const describeHeaderState = ({
       publishDisabled: true,
       autoFetchIntervalSec,
       locale: prefLocale,
+      hostDisplay: {
+        overview: preferences?.hostOverviewEnabled !== false,
+        composer: preferences?.hostComposerEnabled !== false,
+        quickActions: preferences?.hostQuickActionsEnabled !== false,
+      },
       powertoolsCard,
       pluginUpdateCard,
     };
@@ -396,6 +417,11 @@ export const describeHeaderState = ({
     publishDisabled: busy || hasConflict,
     autoFetchIntervalSec,
     locale: prefLocale,
+    hostDisplay: {
+      overview: preferences?.hostOverviewEnabled !== false,
+      composer: preferences?.hostComposerEnabled !== false,
+      quickActions: preferences?.hostQuickActionsEnabled !== false,
+    },
     powertoolsCard,
     pluginUpdateCard,
   };
@@ -760,8 +786,52 @@ export const createHeaderView = (elements, deps = {}) => {
     });
     actionsEl.append(recheckBtn);
 
-    cardEl.append(cardHead, hintEl, actionsEl);
+    cardEl.append(cardHead, hintEl);
+    if (card.slotsHintText) {
+      const slotsHintEl = doc.createElement('p');
+      slotsHintEl.className = 'gw-menu-integration-hint';
+      slotsHintEl.dataset.testid = 'header-powertools-slots-hint';
+      slotsHintEl.textContent = card.slotsHintText;
+      cardEl.append(slotsHintEl);
+    }
+    cardEl.append(actionsEl);
     fragment.append(cardEl);
+
+    fragment.append(createMenuSectionLabel(t('powertools.hostDisplayLabel')));
+    const hostDisplay = latestDesc.hostDisplay ?? { overview: true, composer: true, quickActions: true };
+    fragment.append(createMenuItem({
+      label: t('powertools.hostOverviewToggle'),
+      selected: hostDisplay.overview,
+      role: 'menuitemcheckbox',
+      testid: 'header-host-overview-toggle',
+      description: t('powertools.hostOverviewDesc'),
+      onSelect: () => {
+        closeMenus();
+        deps.onChangePreferences?.({ hostOverviewEnabled: !hostDisplay.overview });
+      },
+    }));
+    fragment.append(createMenuItem({
+      label: t('powertools.hostComposerToggle'),
+      selected: hostDisplay.composer,
+      role: 'menuitemcheckbox',
+      testid: 'header-host-composer-toggle',
+      description: t('powertools.hostComposerDesc'),
+      onSelect: () => {
+        closeMenus();
+        deps.onChangePreferences?.({ hostComposerEnabled: !hostDisplay.composer });
+      },
+    }));
+    fragment.append(createMenuItem({
+      label: t('powertools.hostQuickActionsToggle'),
+      selected: hostDisplay.quickActions,
+      role: 'menuitemcheckbox',
+      testid: 'header-host-quick-actions-toggle',
+      description: t('powertools.hostQuickActionsDesc'),
+      onSelect: () => {
+        closeMenus();
+        deps.onChangePreferences?.({ hostQuickActionsEnabled: !hostDisplay.quickActions });
+      },
+    }));
 
     fragment.append(createMenuDivider());
     fragment.append(createMenuSectionLabel(t('pluginUpdate.sectionLabel')));

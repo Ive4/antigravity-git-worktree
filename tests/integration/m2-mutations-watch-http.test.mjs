@@ -182,6 +182,9 @@ test('sdk.mjs 动态导入与 createRequire 回退，以及 preferences.mjs 原�
     defaultUpdateStrategy: 'merge',
     autoStashOnUpdate: true,
     autoFetchIntervalSec: 180,
+    hostOverviewEnabled: true,
+    hostComposerEnabled: true,
+    hostQuickActionsEnabled: true,
   });
 
   const updated = await prefsStore.update({ locale: 'zh-CN', splitRatio: 0.99 });
@@ -196,6 +199,9 @@ test('sdk.mjs 动态导入与 createRequire 回退，以及 preferences.mjs 原�
     defaultUpdateStrategy: 'merge',
     autoStashOnUpdate: true,
     autoFetchIntervalSec: 180,
+    hostOverviewEnabled: true,
+    hostComposerEnabled: true,
+    hostQuickActionsEnabled: true,
   });
 
   const partialUpdate = await prefsStore.update({ graphScope: 'all', splitRatio: 0.05 });
@@ -210,6 +216,9 @@ test('sdk.mjs 动态导入与 createRequire 回退，以及 preferences.mjs 原�
     defaultUpdateStrategy: 'merge',
     autoStashOnUpdate: true,
     autoFetchIntervalSec: 180,
+    hostOverviewEnabled: true,
+    hostComposerEnabled: true,
+    hostQuickActionsEnabled: true,
   });
 
   const remainingFiles = fs.readdirSync(path.dirname(prefsPath));
@@ -558,6 +567,9 @@ test('集成测试：全套 POST /api/* 写操作、unborn rm --cached、MM 保�
     defaultUpdateStrategy: 'merge',
     autoStashOnUpdate: true,
     autoFetchIntervalSec: 180,
+    hostOverviewEnabled: true,
+    hostComposerEnabled: true,
+    hostQuickActionsEnabled: true,
   });
 
   const switchedSnap = await postApi(server.url, '/api/snapshot', {
@@ -576,6 +588,9 @@ test('集成测试：全套 POST /api/* 写操作、unborn rm --cached、MM 保�
     defaultUpdateStrategy: 'merge',
     autoStashOnUpdate: true,
     autoFetchIntervalSec: 180,
+    hostOverviewEnabled: true,
+    hostComposerEnabled: true,
+    hostQuickActionsEnabled: true,
   });
   assert.equal(switchedSnap.json.data.graph.scope, 'all');
 });
