@@ -360,6 +360,21 @@ test("assets/logo.svg is valid standalone vector SVG with zero external referenc
   assert.doesNotMatch(svgText, /url\(/i);
 });
 
+test("scripts/install.ps1 keeps a single UTF-8 BOM on all platforms for Windows PowerShell 5.1 safety", () => {
+  const ps1Path = path.join(REPO_ROOT, "scripts", "install.ps1");
+  const ps1Bytes = fs.readFileSync(ps1Path);
+  assert.equal(
+    hasUtf8Bom(ps1Bytes),
+    true,
+    "install.ps1 must have a single UTF-8 BOM for PS 5.1 safety",
+  );
+  assert.equal(
+    ps1Bytes.subarray(3, 6).equals(Buffer.from([0xef, 0xbb, 0xbf])),
+    false,
+    "install.ps1 must not have duplicate BOM",
+  );
+});
+
 test(
   "scripts/install.ps1 works end-to-end on Windows (copy, overwrite, Junction -Link, safe overwrite, -Uninstall)",
   { skip: process.platform !== "win32" },

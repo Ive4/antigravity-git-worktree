@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     安装、更新或卸载 Antigravity 2.0 "Git Graph" 插件。
     Install, update, or uninstall the Antigravity 2.0 "Git Graph" plugin.
