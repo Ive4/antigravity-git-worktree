@@ -373,6 +373,22 @@ test("scripts/install.ps1 keeps a single UTF-8 BOM on all platforms for Windows 
     false,
     "install.ps1 must not have duplicate BOM",
   );
+  const ps1Text = ps1Bytes.subarray(3).toString("utf8");
+  assert.equal(
+    ps1Text.includes("System.IO.UnauthorizedAccessException"),
+    false,
+    "install.ps1 must not reference non-existent System.IO.UnauthorizedAccessException",
+  );
+  assert.equal(
+    ps1Text.includes("[System.UnauthorizedAccessException]"),
+    true,
+    "install.ps1 must use [System.UnauthorizedAccessException]",
+  );
+  assert.equal(
+    ps1Text.includes("-PreserveNames @('bin')"),
+    true,
+    "install.ps1 must preserve sidecars/panel/bin during in-place sync",
+  );
 });
 
 test(

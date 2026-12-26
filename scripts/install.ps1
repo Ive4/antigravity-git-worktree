@@ -112,7 +112,7 @@ function Invoke-WithLockRetry {
                 throw
             }
 
-            $isLockError = ($inner -is [System.IO.IOException]) -or ($inner -is [System.IO.UnauthorizedAccessException])
+            $isLockError = ($inner -is [System.IO.IOException]) -or ($inner -is [System.UnauthorizedAccessException])
             if (-not $isLockError) {
                 throw
             }
@@ -309,7 +309,9 @@ function Sync-FilteredTree {
         [Parameter(Mandatory = $true)]
         [string]$SourceDir,
         [Parameter(Mandatory = $true)]
-        [string]$DestDir
+        [string]$DestDir,
+        [AllowEmptyCollection()]
+        [string[]]$PreserveNames = @()
     )
 
     Ensure-RealDirectory -Path $DestDir
@@ -333,6 +335,12 @@ function Sync-FilteredTree {
         }
         else {
             Copy-FileSafely -SourceFile $entryPath -DestFile $destEntryPath
+        }
+    }
+
+    foreach ($preservedName in $PreserveNames) {
+        if (-not [string]::IsNullOrWhiteSpace($preservedName)) {
+            $expectedNames.Add($preservedName)
         }
     }
 
@@ -664,7 +672,8 @@ Ensure-RealDirectory -Path $destSidecarsDir
 Sync-FilteredTree -SourceDir (Join-Path $repoRoot 'assets') -DestDir (Join-Path $normalizedTarget 'assets')
 Sync-FilteredTree `
     -SourceDir (Join-Path (Join-Path $repoRoot 'sidecars') 'panel') `
-    -DestDir (Join-Path $destSidecarsDir 'panel')
+    -DestDir (Join-Path $destSidecarsDir 'panel') `
+    -PreserveNames @('bin')
 Copy-FileSafely `
     -SourceFile (Join-Path $repoRoot 'plugin.json') `
     -DestFile (Join-Path $normalizedTarget 'plugin.json')
