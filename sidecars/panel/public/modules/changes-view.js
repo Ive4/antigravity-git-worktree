@@ -340,12 +340,27 @@ export const createChangesView = (elements, deps) => {
   composerContextEl.className = 'gw-composer-context hidden';
   composerContextEl.dataset.testid = 'commit-composer-context';
 
+  let generatingMessage = false;
+
+  const composerInputWrapEl = doc.createElement('div');
+  composerInputWrapEl.className = 'gw-composer-input-wrap';
+
   const textareaEl = doc.createElement('textarea');
   textareaEl.id = 'commit-message-input';
   textareaEl.className = 'gw-commit-input';
   textareaEl.rows = 1;
   textareaEl.dataset.testid = 'commit-message-input';
   textareaEl.dataset.focusId = 'commit-message';
+
+  const generateBtnEl = doc.createElement('button');
+  generateBtnEl.id = 'commit-generate-msg-btn';
+  generateBtnEl.type = 'button';
+  generateBtnEl.className = 'gw-composer-generate-btn';
+  generateBtnEl.dataset.testid = 'commit-generate-msg-btn';
+  generateBtnEl.dataset.focusId = 'commit-generate-msg';
+  generateBtnEl.append(createIcon(doc, 'sparkles'));
+
+  composerInputWrapEl.append(textareaEl, generateBtnEl);
 
   const validationEl = doc.createElement('div');
   validationEl.className = 'gw-validation-msg hidden';
@@ -361,7 +376,7 @@ export const createChangesView = (elements, deps) => {
   const primaryLabelEl = doc.createElement('span');
   primaryLabelEl.className = 'gw-primary-btn-label';
 
-  composerEl.append(composerContextEl, textareaEl, validationEl, primaryBtnEl);
+  composerEl.append(composerContextEl, composerInputWrapEl, validationEl, primaryBtnEl);
 
   const groupsEl = doc.createElement('div');
   groupsEl.className = 'gw-changes-groups';
@@ -375,6 +390,60 @@ export const createChangesView = (elements, deps) => {
     validationEl.textContent = showValidationError ? t('commit.emptyMessageError') : '';
   };
 
+  const syncGenerateBtnUi = () => {
+    if (!latestRenderState) return;
+    const { activeRepo, changes, pendingOp, t } = latestRenderState;
+    const conflicted = changes?.conflicted ?? [];
+    const staged = changes?.staged ?? [];
+    const unstaged = changes?.unstaged ?? [];
+    const canGenerate = Boolean(
+      activeRepo
+      && !activeRepo.isBare
+      && !pendingOp
+      && !generatingMessage
+      && conflicted.length === 0
+      && (staged.length > 0 || unstaged.length > 0)
+      && typeof deps.onGenerateCommitMessage === 'function',
+    );
+    generateBtnEl.disabled = !canGenerate;
+    const label = generatingMessage ? t('commit.generating') : t('commit.generateTitle');
+    generateBtnEl.title = label;
+    generateBtnEl.setAttribute('aria-label', label);
+    generateBtnEl.replaceChildren(createIcon(doc, 'sparkles', generatingMessage ? 'is-spinning' : ''));
+  };
+
+  const handleGenerateMessage = async () => {
+    if (!latestRenderState || generatingMessage || typeof deps.onGenerateCommitMessage !== 'function') return;
+    const { activeRepo, changes, pendingOp } = latestRenderState;
+    if (!activeRepo || activeRepo.isBare || pendingOp) return;
+    const conflicted = changes?.conflicted ?? [];
+    const staged = changes?.staged ?? [];
+    const unstaged = changes?.unstaged ?? [];
+    if (conflicted.length > 0 || (staged.length === 0 && unstaged.length === 0)) return;
+
+    generatingMessage = true;
+    syncGenerateBtnUi();
+    try {
+      const res = await deps.onGenerateCommitMessage({
+        worktreePath: activeRepo.worktreePath,
+        autoStageAll: staged.length === 0,
+      });
+      if (res?.message && latestRenderState?.activeRepo?.worktreePath === activeRepo.worktreePath) {
+        textareaEl.value = res.message;
+        showValidationError = false;
+        syncValidationUi(latestRenderState.t);
+        textareaEl.focus();
+      }
+    } finally {
+      generatingMessage = false;
+      syncGenerateBtnUi();
+    }
+  };
+
+  generateBtnEl.addEventListener('click', () => {
+    void handleGenerateMessage();
+  });
+
   const triggerCommitFlow = () => {
     if (!latestRenderState) return;
     const { activeRepo, changes, pendingOp, t } = latestRenderState;
@@ -387,36 +456,34 @@ export const createChangesView = (elements, deps) => {
     if (staged.length === 0 && unstaged.length === 0) return;
 
     const message = textareaEl.value;
-    if (!message.trim()) {
-      showValidationError = true;
-      syncValidationUi(t);
-      textareaEl.focus();
-      return;
-    }
-
+    const autoGenerateMessage = message.trim().length === 0;
     showValidationError = false;
     syncValidationUi(t);
 
     if (staged.length > 0) {
       void deps.onCommit({
         worktreePath: activeRepo.worktreePath,
-        message,
+        message: autoGenerateMessage ? '' : message,
         autoStageAll: false,
+        autoGenerateMessage,
       });
       return;
     }
 
     deps.openModal({
       title: t('modal.autoStageCommit.title'),
-      body: t('modal.autoStageCommit.body', { count: unstaged.length }),
+      body: autoGenerateMessage
+        ? t('modal.autoStageAutoMsg.body', { count: unstaged.length })
+        : t('modal.autoStageCommit.body', { count: unstaged.length }),
       confirmLabel: t('modal.autoStageCommit.confirm'),
       cancelLabel: t('modal.cancel'),
       variant: 'default',
       onConfirm: () => {
         void deps.onCommit({
           worktreePath: activeRepo.worktreePath,
-          message,
+          message: autoGenerateMessage ? '' : message,
           autoStageAll: true,
+          autoGenerateMessage,
         });
       },
     });
@@ -1037,6 +1104,7 @@ export const createChangesView = (elements, deps) => {
     textareaEl.setAttribute('aria-label', t('commit.inputAria'));
     textareaEl.disabled = pendingOp === 'commit';
     syncValidationUi(t);
+    syncGenerateBtnUi();
 
     const btnState = computePrimaryButtonState({ activeRepo, changes, pendingOp, t });
     const primaryIcon = PRIMARY_ICON_BY_ACTION[btnState.action];

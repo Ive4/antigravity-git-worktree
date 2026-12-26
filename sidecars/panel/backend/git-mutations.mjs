@@ -7,6 +7,9 @@ import {
   normalizeFsPath,
 } from './discovery.mjs';
 import {
+  synthesizeCommitMessage,
+} from './commit-message.mjs';
+import {
   queryRemotes,
   queryWorktreeStatus,
 } from './git-queries.mjs';
@@ -423,6 +426,7 @@ export async function discardChanges(params) {
  *   gitCommonDir?: string,
  *   message: string,
  *   autoStageAll?: boolean,
+ *   autoGenerateMessage?: boolean,
  *   statusResult?: { branchInfo?: object, changes?: { conflicted?: Array<object>, staged?: Array<object>, unstaged?: Array<object> } },
  *   runGitWrite?: typeof runGitWrite,
  *   runGitRead?: typeof runGitRead,
@@ -431,22 +435,26 @@ export async function discardChanges(params) {
  *   lockRetryDelaysMs?: number[],
  *   sleepFn?: (ms: number) => Promise<void>
  * }} params 提交操作参数
- * @returns {Promise<{ sha: string | null }>} 最新提交的完整 SHA（若无法读取则为 null）
+ * @returns {Promise<{ sha: string | null, message: string, generatedMessage: boolean }>} 最新提交 SHA 与实际提交说明
  */
 export async function commitChanges(params) {
   const worktreePath = assertValidWorktreePath(params?.worktreePath);
   const gitCommonDir = resolveCommonDir(worktreePath, params?.gitCommonDir);
   const message = params?.message;
   const autoStageAll = params?.autoStageAll ?? false;
+  const autoGenerateMessage = params?.autoGenerateMessage ?? false;
 
   if (typeof message !== 'string') {
     throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Commit message must be a string.');
   }
-  if (message.trim().length === 0) {
-    throw new AppError(ERROR_CODES.EMPTY_COMMIT_MESSAGE, '提交说明不能为空。');
-  }
   if (typeof autoStageAll !== 'boolean') {
     throw new AppError(ERROR_CODES.INVALID_REQUEST, 'autoStageAll must be a boolean.');
+  }
+  if (typeof autoGenerateMessage !== 'boolean') {
+    throw new AppError(ERROR_CODES.INVALID_REQUEST, 'autoGenerateMessage must be a boolean.');
+  }
+  if (message.trim().length === 0 && !autoGenerateMessage) {
+    throw new AppError(ERROR_CODES.EMPTY_COMMIT_MESSAGE, '提交说明不能为空。');
   }
 
   const runWriteFn = params?.runGitWrite ?? runGitWrite;
@@ -461,6 +469,8 @@ export async function commitChanges(params) {
   );
 
   let createdSha = null;
+  let finalMessage = message;
+  let generatedMessage = false;
 
   await runWithAppropriateLock(async () => {
     const latestStatus = params?.statusResult
@@ -481,19 +491,35 @@ export async function commitChanges(params) {
       if (stagedCount === 0 && unstagedCount === 0) {
         throw new AppError(ERROR_CODES.NOTHING_TO_COMMIT, '工作区与暂存区均无待提交更改。');
       }
+    } else if (stagedCount === 0) {
+      throw new AppError(ERROR_CODES.NOTHING_TO_COMMIT, '暂存区为空，没有可提交的更改。');
+    }
+
+    if (message.trim().length === 0 && autoGenerateMessage) {
+      finalMessage = synthesizeCommitMessage({
+        staged: latestStatus?.changes?.staged ?? [],
+        unstaged: latestStatus?.changes?.unstaged ?? [],
+        branch: latestStatus?.branchInfo?.branch ?? null,
+        useAll: autoStageAll,
+      });
+      if (!finalMessage) {
+        throw new AppError(ERROR_CODES.EMPTY_COMMIT_MESSAGE, '提交说明不能为空。');
+      }
+      generatedMessage = true;
+    }
+
+    if (autoStageAll) {
       await runWriteFn(buildGitArgs('add', { flags: ['-A'] }), {
         cwd: worktreePath,
         lockMode: 'none',
         ...writeOpts,
       });
-    } else if (stagedCount === 0) {
-      throw new AppError(ERROR_CODES.NOTHING_TO_COMMIT, '暂存区为空，没有可提交的更改。');
     }
 
     await runWriteFn(buildGitArgs('commit', { flags: ['-F', '-'] }), {
       cwd: worktreePath,
       lockMode: 'none',
-      input: message,
+      input: finalMessage,
       ...writeOpts,
     });
 
@@ -511,7 +537,11 @@ export async function commitChanges(params) {
     }
   });
 
-  return { sha: createdSha };
+  return {
+    sha: createdSha,
+    message: finalMessage,
+    generatedMessage,
+  };
 }
 
 async function snapshotRemoteRefs(cwd, runReadFn, timeoutMs) {

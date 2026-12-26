@@ -6,6 +6,13 @@ import {
   toPathKey,
 } from './discovery.mjs';
 import {
+  synthesizeCommitMessage,
+} from './commit-message.mjs';
+import {
+  commitChanges,
+  pushBranch,
+} from './git-mutations.mjs';
+import {
   AUTO_STASH_MESSAGE,
   detectBaseBranch,
   detectInProgressOp,
@@ -1486,6 +1493,210 @@ export async function batchUpdateRepos(params) {
         outcome: 'failed',
         code: appErr.code,
         message: appErr.message,
+      });
+      summary.failed += 1;
+    }
+  }
+
+  return { results, summary };
+}
+
+/**
+ * 批量暂存并提交多个 Repository 或 Worktree 的本地变动（自动跳过 bare/prunable/conflict/detached/clean）。
+ * 当 `message` 为空且 `autoGenerateMessage: true` 时，逐目标独立分析变更生成 Conventional Commit 说明；
+ * 若开启 `push: true`，提交成功后继续推送（无上游且仅单远端时自动 `-u` 发布）。
+ *
+ * @param {{
+ *   targets?: Array<{ id?: string, repoId?: string, name?: string, worktreePath?: string | null, gitCommonDir?: string | null, gitDir?: string | null, isBare?: boolean, prunable?: boolean }>,
+ *   message?: string,
+ *   autoGenerateMessage?: boolean,
+ *   push?: boolean,
+ *   rustEngine?: object | null,
+ *   timeoutMs?: number,
+ *   runGitRead?: typeof runGitRead,
+ *   runGitWrite?: typeof runGitWrite,
+ *   runGitNetwork?: typeof runGitNetwork,
+ *   lockRetryDelaysMs?: number[],
+ *   sleepFn?: (ms: number) => Promise<void>,
+ * }} params 批量提交参数
+ * @returns {Promise<{
+ *   results: Array<object>,
+ *   summary: { committed: number, pushed: number, pushFailed: number, pushSkipped: number, clean: number, skipped: number, failed: number },
+ * }>} 逐目标明细与汇总统计
+ */
+export async function batchCommitWorktrees(params = {}) {
+  const targets = Array.isArray(params?.targets) ? params.targets : [];
+  const message = params?.message ?? '';
+  const autoGenerateMessage = params?.autoGenerateMessage ?? true;
+  const push = params?.push ?? false;
+
+  if (typeof message !== 'string') {
+    throw new AppError(ERROR_CODES.INVALID_REQUEST, 'message must be a string.');
+  }
+  if (typeof autoGenerateMessage !== 'boolean') {
+    throw new AppError(ERROR_CODES.INVALID_REQUEST, 'autoGenerateMessage must be a boolean.');
+  }
+  if (typeof push !== 'boolean') {
+    throw new AppError(ERROR_CODES.INVALID_REQUEST, 'push must be a boolean.');
+  }
+  if (message.trim().length === 0 && !autoGenerateMessage) {
+    throw new AppError(ERROR_CODES.EMPTY_COMMIT_MESSAGE, '提交说明不能为空。');
+  }
+
+  const runReadFn = params?.runGitRead ?? runGitRead;
+  const runWriteFn = params?.runGitWrite ?? runGitWrite;
+  const runNetworkFn = params?.runGitNetwork ?? runGitNetwork;
+  const rustEngine = params?.rustEngine ?? null;
+
+  const results = [];
+  const summary = {
+    committed: 0,
+    pushed: 0,
+    pushFailed: 0,
+    pushSkipped: 0,
+    clean: 0,
+    skipped: 0,
+    failed: 0,
+  };
+
+  for (const target of targets) {
+    const repoId = target?.repoId ?? target?.id ?? '';
+    const name = target?.name ?? repoId;
+    const wtPath = target?.worktreePath ?? null;
+
+    if (!target || target.isBare) {
+      results.push({ id: repoId, repoId, name, worktreePath: wtPath, outcome: 'skipped', reason: 'bare' });
+      summary.skipped += 1;
+      continue;
+    }
+    if (!wtPath || target.prunable) {
+      results.push({ id: repoId, repoId, name, worktreePath: wtPath, outcome: 'skipped', reason: 'prunable' });
+      summary.skipped += 1;
+      continue;
+    }
+
+    try {
+      const commonDir = resolveCommonDir(wtPath, target.gitCommonDir);
+      const gitDir = resolveWorktreeGitDir(wtPath, target.gitDir, commonDir);
+      const [statusRes, op] = await Promise.all([
+        queryWorktreeStatus(wtPath, { timeoutMs: params?.timeoutMs, runGitRead: runReadFn, rustEngine }),
+        detectInProgressOp(gitDir),
+      ]);
+
+      if ((statusRes.changes?.conflicted?.length ?? 0) > 0 || op !== null) {
+        results.push({ id: repoId, repoId, name, worktreePath: wtPath, outcome: 'skipped', reason: 'conflict' });
+        summary.skipped += 1;
+        continue;
+      }
+
+      if (statusRes.branchInfo?.isDetached) {
+        results.push({ id: repoId, repoId, name, worktreePath: wtPath, outcome: 'skipped', reason: 'detached' });
+        summary.skipped += 1;
+        continue;
+      }
+
+      const staged = statusRes.changes?.staged ?? [];
+      const unstaged = statusRes.changes?.unstaged ?? [];
+      if (staged.length === 0 && unstaged.length === 0) {
+        results.push({ id: repoId, repoId, name, worktreePath: wtPath, outcome: 'skipped', reason: 'clean' });
+        summary.clean += 1;
+        summary.skipped += 1;
+        continue;
+      }
+
+      const branch = statusRes.branchInfo?.branch ?? null;
+      const customMsg = message.trim();
+      const targetMessage = customMsg || synthesizeCommitMessage({
+        staged,
+        unstaged,
+        branch,
+        useAll: true,
+      });
+
+      const commitRes = await commitChanges({
+        worktreePath: wtPath,
+        gitCommonDir: commonDir,
+        message: targetMessage,
+        autoStageAll: true,
+        autoGenerateMessage: false,
+        statusResult: statusRes,
+        runGitWrite: runWriteFn,
+        runGitRead: runReadFn,
+        timeoutMs: params?.timeoutMs,
+        lockRetryDelaysMs: params?.lockRetryDelaysMs,
+        sleepFn: params?.sleepFn,
+      });
+
+      summary.committed += 1;
+      const entry = {
+        id: repoId,
+        repoId,
+        name,
+        branch,
+        worktreePath: wtPath,
+        outcome: 'committed',
+        sha: commitRes.sha,
+        message: commitRes.message,
+        generatedMessage: !customMsg,
+      };
+
+      if (push) {
+        try {
+          if (statusRes.branchInfo?.upstream) {
+            await pushBranch({
+              worktreePath: wtPath,
+              gitCommonDir: commonDir,
+              runGitNetwork: runNetworkFn,
+              runGitRead: runReadFn,
+              timeoutMs: params?.timeoutMs,
+              lockRetryDelaysMs: params?.lockRetryDelaysMs,
+              sleepFn: params?.sleepFn,
+            });
+            entry.pushed = true;
+            entry.published = false;
+            summary.pushed += 1;
+          } else {
+            const remotes = await queryRemotes(wtPath, { timeoutMs: params?.timeoutMs, runGitRead: runReadFn });
+            if (remotes.length === 1) {
+              await pushBranch({
+                worktreePath: wtPath,
+                gitCommonDir: commonDir,
+                remote: remotes[0],
+                runGitNetwork: runNetworkFn,
+                runGitRead: runReadFn,
+                timeoutMs: params?.timeoutMs,
+                lockRetryDelaysMs: params?.lockRetryDelaysMs,
+                sleepFn: params?.sleepFn,
+              });
+              entry.pushed = true;
+              entry.published = true;
+              entry.remote = remotes[0];
+              summary.pushed += 1;
+            } else {
+              entry.pushed = false;
+              entry.pushSkippedReason = remotes.length === 0 ? 'no_remote' : 'multiple_remotes';
+              summary.pushSkipped += 1;
+            }
+          }
+        } catch (pushErr) {
+          const appErr = toAppError(pushErr);
+          entry.pushed = false;
+          entry.pushError = { code: appErr.code, message: appErr.message };
+          summary.pushFailed += 1;
+        }
+      }
+
+      results.push(entry);
+    } catch (error) {
+      const appErr = toAppError(error);
+      results.push({
+        id: repoId,
+        repoId,
+        name,
+        worktreePath: wtPath,
+        outcome: 'failed',
+        code: appErr.code,
+        errorMessage: appErr.message,
       });
       summary.failed += 1;
     }

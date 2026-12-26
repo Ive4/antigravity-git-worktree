@@ -1153,22 +1153,33 @@ test('M5 端到端浏览器回归（场景 A：真实多仓/Merge/Bare 推拉/�
     description: 'staged group emptied',
   });
 
-  // 空说明点击主按钮：触发校验提示并自动聚焦 textarea
+  // V3.1: 空说明点击主按钮在无暂存时弹出「自动暂存并自动生成说明」确认框（不报空说明校验错误）
   await page.clickSelector('[data-testid="commit-primary-btn"]');
-  const emptyValidation = await page.evaluate(`(() => {
+  await page.waitFor(
+    '!document.querySelector("[data-testid=modal-overlay]").classList.contains("hidden") && !document.querySelector("[data-testid=modal-dialog]").classList.contains("is-danger")',
+    { description: 'autoStageAll with auto-generated message modal opened' },
+  );
+  const emptyAutoModal = await page.evaluate(`(() => {
     const input = document.querySelector('[data-testid="commit-message-input"]');
     const msg = document.querySelector('[data-testid="commit-validation-msg"]');
+    const body = document.querySelector('.gw-modal-body')?.textContent || '';
     return {
       hasErrorClass: input.classList.contains('has-error'),
       msgVisible: !msg.classList.contains('hidden'),
-      focused: document.activeElement === input,
+      mentionsAutoGenerate: body.includes('自动生成'),
     };
   })()`);
-  assert.deepEqual(emptyValidation, { hasErrorClass: true, msgVisible: true, focused: true });
+  assert.deepEqual(emptyAutoModal, { hasErrorClass: false, msgVisible: false, mentionsAutoGenerate: true });
+  await page.clickSelector('[data-testid="modal-cancel-btn"]');
+  await page.waitFor(
+    'document.querySelector("[data-testid=modal-overlay]").classList.contains("hidden")',
+    { description: 'autoStageAll auto-message modal cancelled' },
+  );
 
   const successToastCount = 'document.querySelectorAll("[data-testid=toast-success]").length';
 
   // 填写说明后点击提交 -> 弹「自动暂存全部」模态框 -> 确认写入 Git 提交 -> 主按钮切换为「同步更改 1↑」
+  await page.clickSelector('[data-testid="commit-message-input"]');
   await page.insertText('feat: 浏览器端到端自动暂存提交');
   await page.clickSelector('[data-testid="commit-primary-btn"]');
   await page.waitFor(

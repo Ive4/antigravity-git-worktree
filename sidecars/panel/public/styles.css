@@ -221,7 +221,10 @@ button:disabled {
 .gw-split-btn-main:focus-visible,
 .gw-split-btn-caret:focus-visible,
 .gw-worktrees-toggle:focus-visible,
+.gw-worktrees-action-btn:focus-visible,
 .gw-worktrees-prune-btn:focus-visible,
+.gw-repos-batch-btn:focus-visible,
+.gw-composer-generate-btn:focus-visible,
 .gw-wt-row:focus-visible,
 .gw-wt-action-btn:focus-visible,
 .gw-tab:focus-visible,
@@ -876,11 +879,14 @@ button:disabled {
 
 .gw-repos-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  height: 28px;
-  padding: 0 8px 0 6px;
+  row-gap: 3px;
+  min-height: 28px;
+  height: auto;
+  padding: 3px 8px 3px 6px;
   user-select: none;
 }
 
@@ -920,9 +926,11 @@ button:disabled {
 
 .gw-repos-batch-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  max-width: 100%;
 }
 
 .gw-repos-batch-btn {
@@ -953,6 +961,20 @@ button:disabled {
 
 .gw-repos-batch-btn:hover:not(:disabled) {
   background: var(--gw-toolbar-hover);
+}
+
+.gw-repos-batch-btn.is-accent {
+  border-color: color-mix(in srgb, var(--gw-primary) 42%, transparent);
+  background: color-mix(in srgb, var(--gw-primary) 14%, var(--gw-card));
+  color: var(--gw-accent-text);
+}
+
+.gw-repos-batch-btn.is-accent .gw-icon {
+  color: var(--gw-accent-text);
+}
+
+.gw-repos-batch-btn.is-accent:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--gw-primary) 22%, var(--gw-card));
 }
 
 .gw-repos-batch-btn:disabled {
@@ -1108,11 +1130,14 @@ button:disabled {
 
 .gw-worktrees-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  height: 28px;
-  padding: 0 8px 0 6px;
+  row-gap: 3px;
+  min-height: 28px;
+  height: auto;
+  padding: 3px 8px 3px 6px;
   user-select: none;
 }
 
@@ -1144,6 +1169,60 @@ button:disabled {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.gw-worktrees-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+
+.gw-worktrees-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--gw-hairline-strong);
+  border-radius: 5px;
+  background: var(--gw-card);
+  color: var(--gw-fg);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.gw-worktrees-action-btn .gw-icon {
+  width: 11px;
+  height: 11px;
+  color: var(--gw-fg-muted);
+}
+
+.gw-worktrees-action-btn:hover:not(:disabled) {
+  background: var(--gw-toolbar-hover);
+}
+
+.gw-worktrees-action-btn.is-accent {
+  border-color: color-mix(in srgb, var(--gw-primary) 42%, transparent);
+  background: color-mix(in srgb, var(--gw-primary) 14%, var(--gw-card));
+  color: var(--gw-accent-text);
+}
+
+.gw-worktrees-action-btn.is-accent .gw-icon {
+  color: var(--gw-accent-text);
+}
+
+.gw-worktrees-action-btn.is-accent:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--gw-primary) 22%, var(--gw-card));
+}
+
+.gw-worktrees-action-btn:disabled {
+  opacity: 0.45;
 }
 
 .gw-worktrees-prune-btn {
@@ -1637,6 +1716,12 @@ button:disabled {
   background: var(--gw-bg);
 }
 
+.gw-composer-input-wrap {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+
 .gw-commit-input {
   display: block;
   width: 100%;
@@ -1644,7 +1729,7 @@ button:disabled {
   min-height: 36px;
   max-height: 160px;
   field-sizing: content;
-  padding: 7px 9px;
+  padding: 7px 34px 7px 9px;
   border: 1px solid var(--gw-input-border);
   border-radius: 7px;
   background: var(--gw-input-bg);
@@ -1653,6 +1738,43 @@ button:disabled {
   line-height: 18px;
   resize: none;
   transition: border-color 120ms ease;
+}
+
+.gw-composer-generate-btn {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--gw-fg-muted);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+}
+
+.gw-composer-generate-btn .gw-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.gw-composer-generate-btn .gw-icon.is-spinning {
+  animation: gw-spin 1s linear infinite;
+}
+
+.gw-composer-generate-btn:hover:not(:disabled) {
+  background: var(--gw-toolbar-hover);
+  color: var(--gw-accent-text);
+}
+
+.gw-composer-generate-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
 }
 
 .gw-commit-input::placeholder {
@@ -3256,6 +3378,87 @@ button.gw-ref-badge.is-clickable:focus-visible {
   color: var(--gw-fg);
 }
 
+.gw-modal-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--gw-hairline);
+  border-radius: 6px;
+  background: var(--gw-card);
+}
+
+.gw-modal-list-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 3px 4px;
+  border-radius: 4px;
+  font-size: 11.5px;
+}
+
+.gw-modal-list-item.is-skipped {
+  opacity: 0.72;
+}
+
+.gw-modal-list-main {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.gw-modal-list-primary {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--gw-fg);
+}
+
+.gw-modal-list-secondary {
+  flex: 0 2 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--gw-fg-muted);
+}
+
+.gw-modal-list-badge {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  background: color-mix(in srgb, var(--gw-primary) 14%, transparent);
+  color: var(--gw-accent-text);
+}
+
+.gw-modal-list-badge.is-conflict {
+  background: color-mix(in srgb, var(--gw-status-error) 14%, transparent);
+  color: var(--gw-status-error);
+}
+
+.gw-modal-list-badge.is-skipped {
+  background: color-mix(in srgb, var(--gw-fg-muted) 14%, transparent);
+  color: var(--gw-fg-muted);
+}
+
 .gw-modal-checkbox {
   display: flex;
   align-items: flex-start;
@@ -3425,7 +3628,7 @@ button.gw-ref-badge.is-clickable:focus-visible {
   }
   .gw-repos-header {
     gap: 4px;
-    padding: 0 6px 0 4px;
+    padding: 3px 6px 3px 4px;
   }
   .gw-repos-batch-btn {
     padding: 0 5px;

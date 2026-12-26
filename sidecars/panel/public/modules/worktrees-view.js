@@ -34,6 +34,15 @@ export const describeWorktreeSummaryBar = (worktrees, t) => {
   const unmergedCount = list.filter((wt) => Number(wt?.unmergedCommits ?? 0) > 0).length;
   const cleanableCount = list.filter((wt) => wt?.status === 'safe_to_clean').length;
   const prunableCount = list.filter((wt) => Boolean(wt?.prunable || wt?.status === 'prunable')).length;
+  const committableDirtyCount = list.filter((wt) => (
+    !wt?.prunable
+    && wt?.status !== 'prunable'
+    && wt?.status !== 'conflicted'
+    && !wt?.isDetached
+    && !wt?.inProgressOp
+    && Number(wt?.conflictedCount ?? 0) === 0
+    && Number(wt?.dirtyCount ?? 0) > 0
+  )).length;
 
   const parts = [t('worktrees.summary', { count: total })];
   if (unmergedCount > 0) parts.push(t('worktrees.unmergedSummary', { count: unmergedCount }));
@@ -46,6 +55,7 @@ export const describeWorktreeSummaryBar = (worktrees, t) => {
     unmergedCount,
     cleanableCount,
     prunableCount,
+    committableDirtyCount,
     summaryText: parts.join(' · '),
   };
 };
@@ -186,6 +196,7 @@ export const describeWorktreeRow = (wt, t) => {
  *   collapseBtnEl?: HTMLButtonElement,
  *   chevronEl?: HTMLElement,
  *   titleEl?: HTMLElement,
+ *   batchCommitBtnEl?: HTMLButtonElement | null,
  *   pruneBtnEl?: HTMLButtonElement
  * }} elements 区域外壳、标题栏元素与列表容器
  * @param {{
@@ -193,6 +204,7 @@ export const describeWorktreeRow = (wt, t) => {
  *   onMerge?: (wt: Record<string, any>) => void,
  *   onRemove?: (wt: Record<string, any>) => void,
  *   onPrune?: () => void,
+ *   onBatchCommit?: (anchorEl: HTMLElement) => void,
  *   onToggleCollapse?: (collapsed: boolean) => void
  * }} [deps={}] 交互回调
  * @returns {{ render: (state: Record<string, any>) => void }} 视图控制接口
@@ -206,6 +218,7 @@ export const createWorktreesView = (elements, deps = {}) => {
   let collapseBtnEl = elements.collapseBtnEl ?? null;
   let chevronEl = elements.chevronEl ?? null;
   let titleEl = elements.titleEl ?? null;
+  let batchCommitBtnEl = elements.batchCommitBtnEl ?? null;
   let pruneBtnEl = elements.pruneBtnEl ?? null;
 
   if (!collapseBtnEl || !titleEl || !chevronEl || !pruneBtnEl) {
@@ -227,12 +240,21 @@ export const createWorktreesView = (elements, deps = {}) => {
 
     collapseBtnEl.append(chevronEl, titleEl);
 
+    const actionsWrap = doc.createElement('div');
+    actionsWrap.className = 'gw-worktrees-actions';
+
+    batchCommitBtnEl = doc.createElement('button');
+    batchCommitBtnEl.type = 'button';
+    batchCommitBtnEl.className = 'gw-worktrees-action-btn hidden';
+    batchCommitBtnEl.dataset.testid = 'worktrees-batch-commit-btn';
+
     pruneBtnEl = doc.createElement('button');
     pruneBtnEl.type = 'button';
     pruneBtnEl.className = 'gw-worktrees-prune-btn hidden';
     pruneBtnEl.dataset.testid = 'worktrees-prune-btn';
 
-    headerEl.append(collapseBtnEl, pruneBtnEl);
+    actionsWrap.append(batchCommitBtnEl, pruneBtnEl);
+    headerEl.append(collapseBtnEl, actionsWrap);
     bodyEl.before(headerEl);
   }
 
@@ -242,6 +264,13 @@ export const createWorktreesView = (elements, deps = {}) => {
     deps.onToggleCollapse?.(nextCollapsed);
     if (latestState) render({ ...latestState, collapsed: nextCollapsed });
   });
+
+  if (batchCommitBtnEl) {
+    batchCommitBtnEl.addEventListener('click', (event) => {
+      event.stopPropagation();
+      deps.onBatchCommit?.(batchCommitBtnEl);
+    });
+  }
 
   pruneBtnEl.addEventListener('click', (event) => {
     event.stopPropagation();
@@ -414,6 +443,9 @@ export const createWorktreesView = (elements, deps = {}) => {
     const summary = describeWorktreeSummaryBar(worktrees, t);
     if (!summary.visible) {
       sectionEl.classList.add('hidden');
+      if (batchCommitBtnEl) {
+        batchCommitBtnEl.classList.add('hidden');
+      }
       bodyEl.replaceChildren();
       return;
     }
@@ -424,6 +456,19 @@ export const createWorktreesView = (elements, deps = {}) => {
     collapseBtnEl.setAttribute('aria-expanded', String(!collapsedState));
     collapseBtnEl.setAttribute('aria-label', t(collapsedState ? 'worktrees.expand' : 'worktrees.collapse'));
     chevronEl.replaceChildren(createIcon(doc, collapsedState ? 'chevronRight' : 'chevronDown'));
+
+    if (batchCommitBtnEl) {
+      const dirtyCount = summary.committableDirtyCount;
+      batchCommitBtnEl.classList.remove('hidden');
+      batchCommitBtnEl.classList.toggle('is-accent', dirtyCount > 0);
+      batchCommitBtnEl.disabled = Boolean(pendingOp) || dirtyCount === 0;
+      batchCommitBtnEl.title = t('worktrees.batchCommitTitle');
+      const commitLabel = doc.createElement('span');
+      commitLabel.textContent = dirtyCount > 0
+        ? t('worktrees.batchCommitWithCount', { count: dirtyCount })
+        : t('worktrees.batchCommit');
+      batchCommitBtnEl.replaceChildren(createIcon(doc, 'gitCommit'), commitLabel);
+    }
 
     const showPrune = summary.prunableCount > 0;
     pruneBtnEl.classList.toggle('hidden', !showPrune);

@@ -61,6 +61,12 @@
             aria-haspopup="listbox"
           ></button>
           <button
+            id="repos-batch-commit-btn"
+            type="button"
+            class="gw-repos-batch-btn"
+            data-testid="repos-batch-commit-btn"
+          ></button>
+          <button
             id="repos-batch-update-btn"
             type="button"
             class="gw-repos-batch-btn"
@@ -95,12 +101,20 @@
           <span id="worktrees-chevron" class="gw-chevron" aria-hidden="true"></span>
           <span id="worktrees-summary-text" class="gw-worktrees-title" data-testid="worktrees-summary-text"></span>
         </button>
-        <button
-          id="worktrees-prune-btn"
-          type="button"
-          class="gw-worktrees-prune-btn hidden"
-          data-testid="worktrees-prune-btn"
-        ></button>
+        <div class="gw-worktrees-actions">
+          <button
+            id="worktrees-batch-commit-btn"
+            type="button"
+            class="gw-worktrees-action-btn hidden"
+            data-testid="worktrees-batch-commit-btn"
+          ></button>
+          <button
+            id="worktrees-prune-btn"
+            type="button"
+            class="gw-worktrees-prune-btn hidden"
+            data-testid="worktrees-prune-btn"
+          ></button>
+        </div>
       </div>
       <div
         id="section-worktrees-body"

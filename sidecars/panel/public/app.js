@@ -484,12 +484,14 @@ const bootstrapPanel = () => {
   const reposCollapsedSummaryEl = document.getElementById('repos-collapsed-summary');
   const reposOnlyDirtyBtnEl = document.getElementById('repos-only-dirty-btn');
   const reposBatchCheckoutBtnEl = document.getElementById('repos-batch-checkout-btn');
+  const reposBatchCommitBtnEl = document.getElementById('repos-batch-commit-btn');
   const reposBatchUpdateBtnEl = document.getElementById('repos-batch-update-btn');
   const reposBodyEl = document.getElementById('section-repos-body');
   const worktreesSectionEl = document.getElementById('section-worktrees');
   const worktreesToggleBtnEl = document.getElementById('worktrees-toggle-btn');
   const worktreesChevronEl = document.getElementById('worktrees-chevron');
   const worktreesTitleEl = document.getElementById('worktrees-summary-text');
+  const worktreesBatchCommitBtnEl = document.getElementById('worktrees-batch-commit-btn');
   const worktreesPruneBtnEl = document.getElementById('worktrees-prune-btn');
   const worktreesBodyEl = document.getElementById('section-worktrees-body');
 
@@ -565,6 +567,7 @@ const bootstrapPanel = () => {
     autoFetchIntervalSec: VALID_INTERVALS.has(localPrefs?.autoFetchIntervalSec)
       ? localPrefs.autoFetchIntervalSec
       : DEFAULT_AUTO_FETCH_INTERVAL_SEC,
+    batchCommitPush: Boolean(localPrefs?.batchCommitPush),
     snapshot: null,
     powertools: null,
     powertoolsChecking: false,
@@ -611,6 +614,7 @@ const bootstrapPanel = () => {
     defaultUpdateStrategy: state.defaultUpdateStrategy,
     autoStashOnUpdate: state.autoStashOnUpdate,
     autoFetchIntervalSec: state.autoFetchIntervalSec,
+    batchCommitPush: state.batchCommitPush,
   });
 
   // --- Toast 轻提示 ---
@@ -633,6 +637,7 @@ const bootstrapPanel = () => {
   const openModal = ({
     title,
     body,
+    listItems = null,
     warningText = '',
     confirmLabel,
     cancelLabel,
@@ -668,6 +673,53 @@ const bootstrapPanel = () => {
       bodyEl.className = 'gw-modal-body';
       bodyEl.textContent = body;
       children.push(bodyEl);
+    }
+
+    if (Array.isArray(listItems) && listItems.length > 0) {
+      const listEl = document.createElement('ul');
+      listEl.className = 'gw-modal-list';
+      listEl.dataset.testid = 'modal-target-list';
+      for (const item of listItems) {
+        if (!item) continue;
+        const liEl = document.createElement('li');
+        liEl.className = item.tone === 'skipped'
+          ? 'gw-modal-list-item is-skipped'
+          : 'gw-modal-list-item';
+
+        const mainEl = document.createElement('div');
+        mainEl.className = 'gw-modal-list-main';
+
+        const primaryEl = document.createElement('span');
+        primaryEl.className = 'gw-modal-list-primary';
+        primaryEl.textContent = String(item.primary ?? '');
+        if (item.primary) {
+          primaryEl.title = String(item.primary);
+        }
+        mainEl.append(primaryEl);
+
+        if (item.secondary) {
+          const secondaryEl = document.createElement('span');
+          secondaryEl.className = 'gw-modal-list-secondary';
+          secondaryEl.textContent = String(item.secondary);
+          secondaryEl.title = String(item.secondary);
+          mainEl.append(secondaryEl);
+        }
+
+        liEl.append(mainEl);
+
+        if (item.badge) {
+          const badgeEl = document.createElement('span');
+          const toneClass = item.tone === 'conflict'
+            ? ' is-conflict'
+            : (item.tone === 'skipped' ? ' is-skipped' : ' is-dirty');
+          badgeEl.className = `gw-modal-list-badge${toneClass}`;
+          badgeEl.textContent = String(item.badge);
+          liEl.append(badgeEl);
+        }
+
+        listEl.append(liEl);
+      }
+      children.push(listEl);
     }
 
     if (warningText) {
@@ -2154,6 +2206,234 @@ const bootstrapPanel = () => {
     );
   };
 
+  const formatBatchCommitToast = (summary, t) => {
+    let msg = t('batchCommit.toastSummary', { committed: summary?.committed ?? 0 });
+    if ((summary?.pushed ?? 0) > 0) {
+      msg += t('batchCommit.toastPushedSuffix', { pushed: summary.pushed });
+    }
+    if ((summary?.pushFailed ?? 0) > 0) {
+      msg += t('batchCommit.toastPushFailedSuffix', { pushFailed: summary.pushFailed });
+    }
+    if ((summary?.skipped ?? 0) > 0) {
+      msg += t('batchCommit.toastSkippedSuffix', { skipped: summary.skipped });
+    }
+    if ((summary?.failed ?? 0) > 0) {
+      msg += t('batchCommit.toastFailedSuffix', { failed: summary.failed });
+    }
+    return msg;
+  };
+
+  const resolveBatchSkipBadge = (reason, t) => {
+    switch (reason) {
+      case 'conflict': return t('modal.batchCommit.skipConflict');
+      case 'detached': return t('modal.batchCommit.skipDetached');
+      case 'bare': return t('modal.batchCommit.skipBare');
+      case 'prunable': return t('modal.batchCommit.skipPrunable');
+      default: return t('modal.batchCommit.skipClean');
+    }
+  };
+
+  const openBatchCommitModal = ({ title, targets, skippedItems, anchor, onExecute }) => {
+    const t = getT();
+    const listItems = [
+      ...targets.map((item) => ({
+        primary: item.primary,
+        secondary: item.secondary,
+        badge: t('modal.batchCommit.filesCount', { count: item.dirtyCount }),
+        tone: 'dirty',
+      })),
+      ...skippedItems.map((item) => ({
+        primary: item.primary,
+        secondary: item.secondary,
+        badge: resolveBatchSkipBadge(item.reason, t),
+        tone: item.reason === 'conflict' ? 'conflict' : 'skipped',
+      })),
+    ];
+
+    openModal({
+      title,
+      body: t('modal.batchCommit.body'),
+      listItems,
+      confirmLabel: t('modal.batchCommit.confirm'),
+      cancelLabel: t('modal.cancel'),
+      textInput: {
+        label: t('modal.batchCommit.messageLabel'),
+        placeholder: t('modal.batchCommit.messagePlaceholder'),
+      },
+      checkbox: {
+        label: t('modal.batchCommit.pushCheckbox'),
+        checked: state.batchCommitPush,
+      },
+      onConfirm: ({ value, checked }) => {
+        const nextPush = Boolean(checked);
+        state.batchCommitPush = nextPush;
+        safeWriteLocalPrefs(getPreferencesObj());
+        onExecute({
+          message: typeof value === 'string' ? value.trim() : '',
+          push: nextPush,
+          anchor,
+        });
+      },
+    });
+  };
+
+  const handleBatchCommitRepos = async (anchor = reposSectionEl) => {
+    if (state.pendingOp) return;
+    const t = getT();
+    const repositories = Array.isArray(state.snapshot?.repositories) ? state.snapshot.repositories : [];
+    if (repositories.length === 0) return;
+
+    if (repositories.length > 1 && state.repoHealthById.size === 0) {
+      await refreshReposOverview();
+    }
+
+    const activeRepo = state.snapshot?.activeRepo ?? null;
+    const activeChanges = state.snapshot?.changes ?? null;
+    const targets = [];
+    const skippedItems = [];
+
+    for (const repo of repositories) {
+      const label = repo.name || repo.id;
+      if (repo.isBare || !repo.worktreePath) {
+        skippedItems.push({ primary: label, secondary: '', reason: 'bare' });
+        continue;
+      }
+
+      const isActive = Boolean(activeRepo && activeRepo.id === repo.id);
+      const health = state.repoHealthById.get(repo.id) ?? null;
+      const branch = (isActive ? activeRepo.branch : null) ?? health?.branch ?? repo.branch ?? '';
+      const isDetached = Boolean(isActive ? activeRepo.isDetached : (health?.isDetached ?? repo.isDetached));
+      const conflictedCount = isActive && activeChanges
+        ? (activeChanges.conflicted?.length ?? 0)
+        : Number(health?.conflictedCount ?? 0);
+      const hasOp = Boolean(isActive ? activeRepo.inProgressOp : health?.inProgressOp);
+      const dirtyCount = isActive && activeChanges
+        ? new Set([
+          ...(activeChanges.staged ?? []).map((file) => file?.path),
+          ...(activeChanges.unstaged ?? []).map((file) => file?.path),
+        ].filter(Boolean)).size
+        : Number(health?.dirtyCount ?? 0);
+
+      if (conflictedCount > 0 || hasOp) {
+        skippedItems.push({ primary: label, secondary: branch, reason: 'conflict' });
+      } else if (isDetached) {
+        skippedItems.push({ primary: label, secondary: branch, reason: 'detached' });
+      } else if (dirtyCount === 0) {
+        skippedItems.push({ primary: label, secondary: branch, reason: 'clean' });
+      } else {
+        targets.push({
+          worktreePath: repo.worktreePath,
+          primary: label,
+          secondary: branch,
+          dirtyCount,
+        });
+      }
+    }
+
+    if (targets.length === 0) {
+      showToast(t('repos.batchCommitEmpty'), 'info', { anchor });
+      return;
+    }
+
+    openBatchCommitModal({
+      title: t('modal.batchCommitRepos.title', { count: targets.length }),
+      targets,
+      skippedItems,
+      anchor,
+      onExecute: ({ message, push }) => {
+        void runMutation(
+          'batch-commit',
+          () => apiClient.batchCommitRepos({
+            worktreePaths: targets.map((item) => item.worktreePath),
+            message,
+            autoGenerateMessage: message.length === 0,
+            push,
+          }),
+          anchor,
+          {
+            onSuccess: (res) => {
+              const summary = res?.summary ?? {};
+              const tone = ((summary.pushFailed ?? 0) > 0 || (summary.failed ?? 0) > 0) ? 'warning' : 'success';
+              showToast(formatBatchCommitToast(summary, t), tone, { anchor });
+              if ((state.snapshot?.repositories?.length ?? 0) > 1) {
+                scheduleReposOverviewRefresh(80);
+              }
+            },
+          },
+        );
+      },
+    });
+  };
+
+  const handleBatchCommitWorktrees = (anchor = worktreesSectionEl) => {
+    if (state.pendingOp) return;
+    const t = getT();
+    const activeRepo = state.snapshot?.activeRepo ?? null;
+    const worktrees = Array.isArray(state.snapshot?.worktrees) ? state.snapshot.worktrees : [];
+    if (!activeRepo?.worktreePath || worktrees.length === 0) return;
+
+    const targets = [];
+    const skippedItems = [];
+
+    for (const wt of worktrees) {
+      const primary = wt.branch || wt.name || wt.path;
+      const secondary = wt.name && wt.name !== primary ? wt.name : '';
+      if (wt.isBare) {
+        skippedItems.push({ primary, secondary, reason: 'bare' });
+      } else if (wt.prunable || wt.status === 'prunable' || !wt.path) {
+        skippedItems.push({ primary, secondary, reason: 'prunable' });
+      } else if (wt.status === 'conflicted' || Boolean(wt.inProgressOp) || Number(wt.conflictedCount ?? 0) > 0) {
+        skippedItems.push({ primary, secondary, reason: 'conflict' });
+      } else if (wt.isDetached) {
+        skippedItems.push({ primary, secondary, reason: 'detached' });
+      } else if (Number(wt.dirtyCount ?? 0) === 0) {
+        skippedItems.push({ primary, secondary, reason: 'clean' });
+      } else {
+        targets.push({
+          worktreePath: wt.path,
+          primary,
+          secondary,
+          dirtyCount: Number(wt.dirtyCount ?? 0),
+        });
+      }
+    }
+
+    if (targets.length === 0) {
+      showToast(t('worktrees.batchCommitEmpty'), 'info', { anchor });
+      return;
+    }
+
+    openBatchCommitModal({
+      title: t('modal.batchCommitWorktrees.title', { count: targets.length }),
+      targets,
+      skippedItems,
+      anchor,
+      onExecute: ({ message, push }) => {
+        void runMutation(
+          'batch-commit-worktrees',
+          () => apiClient.batchCommitWorktrees({
+            worktreePath: activeRepo.worktreePath,
+            worktreePaths: targets.map((item) => item.worktreePath),
+            message,
+            autoGenerateMessage: message.length === 0,
+            push,
+          }),
+          anchor,
+          {
+            onSuccess: (res) => {
+              const summary = res?.summary ?? {};
+              const tone = ((summary.pushFailed ?? 0) > 0 || (summary.failed ?? 0) > 0) ? 'warning' : 'success';
+              showToast(formatBatchCommitToast(summary, t), tone, { anchor });
+              if ((state.snapshot?.repositories?.length ?? 0) > 1) {
+                scheduleReposOverviewRefresh(80);
+              }
+            },
+          },
+        );
+      },
+    });
+  };
+
   // --- 可选伴生插件（Agy Powertools）只读复检 ---
   const handleRecheckPowertools = async () => {
     if (state.powertoolsChecking) return;
@@ -2326,6 +2606,7 @@ const bootstrapPanel = () => {
       collapsedSummaryEl: reposCollapsedSummaryEl,
       onlyDirtyBtnEl: reposOnlyDirtyBtnEl,
       batchCheckoutBtnEl: reposBatchCheckoutBtnEl,
+      batchCommitBtnEl: reposBatchCommitBtnEl,
       batchUpdateBtnEl: reposBatchUpdateBtnEl,
       bodyEl: reposBodyEl,
     },
@@ -2334,6 +2615,9 @@ const bootstrapPanel = () => {
       onSelectRepo: switchRepo,
       onOpenRepoBranchPicker: openRepoBranchPicker,
       onOpenBatchCheckout: openBatchBranchPicker,
+      onBatchCommit: (anchorEl) => {
+        void handleBatchCommitRepos(anchorEl || reposSectionEl);
+      },
       onBatchUpdate: handleBatchUpdate,
       onToggleCollapse: (collapsed) => {
         state.reposCollapsed = collapsed;
@@ -2387,11 +2671,15 @@ const bootstrapPanel = () => {
       collapseBtnEl: worktreesToggleBtnEl,
       chevronEl: worktreesChevronEl,
       titleEl: worktreesTitleEl,
+      batchCommitBtnEl: worktreesBatchCommitBtnEl,
       pruneBtnEl: worktreesPruneBtnEl,
       bodyEl: worktreesBodyEl,
     },
     {
       onSelect: switchWorktree,
+      onBatchCommit: (anchorEl) => {
+        handleBatchCommitWorktrees(anchorEl || worktreesSectionEl);
+      },
       onMerge: (wt) => {
         if (!wt?.branch) return;
         openMergeConfirmModal(wt.branch, {
@@ -2484,12 +2772,36 @@ const bootstrapPanel = () => {
           return apiClient.discardChanges(payload);
         }, commitButtonEl);
       },
-      onCommit: async ({ worktreePath, message, autoStageAll }) => {
+      onGenerateCommitMessage: async ({ worktreePath, autoStageAll }) => {
+        try {
+          return await apiClient.generateCommitMessage({ worktreePath, autoStageAll });
+        } catch (err) {
+          handleApiError(err, commitButtonEl);
+          return null;
+        }
+      },
+      onCommit: async ({ worktreePath, message, autoStageAll, autoGenerateMessage }) => {
+        const t = getT();
         const res = await runMutation('commit', async () => {
-          const committed = await apiClient.commitChanges({ worktreePath, message, autoStageAll });
+          const committed = await apiClient.commitChanges({
+            worktreePath,
+            message,
+            autoStageAll,
+            autoGenerateMessage: Boolean(autoGenerateMessage),
+          });
           changesView.clearDraft();
           return committed;
-        }, commitButtonEl);
+        }, commitButtonEl, {
+          onSuccess: (committed) => {
+            if (committed?.generatedMessage && committed?.message) {
+              showToast(
+                t('commit.autoCommittedToast', { message: committed.message }),
+                'info',
+                { anchor: commitButtonEl },
+              );
+            }
+          },
+        });
         return Boolean(res);
       },
       onPublish: (repo) => runPushOrPublish(repo, commitButtonEl),

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { AppError, ERROR_CODES } from './git-runner.mjs';
+import { synthesizeCommitMessage } from './commit-message.mjs';
 import { buildConflictResolvePrompt } from './git-workbench-mutations.mjs';
 
 const SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
@@ -1018,19 +1019,57 @@ export function createMockFixtureStore(options = {}) {
     return { revision: bump() };
   };
 
+  const generateCommitMessage = (params = {}) => {
+    const { wt } = findRepoAndWorktree(params.worktreePath);
+    const autoStageAll = Boolean(params.autoStageAll);
+    if (wt.changes.conflicted.length > 0) {
+      throw new AppError(ERROR_CODES.CONFLICT_BLOCKED, '存在未解决冲突，无法生成提交说明。');
+    }
+    const staged = wt.changes.staged ?? [];
+    const unstaged = wt.changes.unstaged ?? [];
+    const usedStagedOnly = !autoStageAll && staged.length > 0;
+    const count = usedStagedOnly ? staged.length : (staged.length + unstaged.length);
+    if (count === 0) {
+      throw new AppError(ERROR_CODES.NOTHING_TO_COMMIT, '没有可提交的更改。');
+    }
+    const message = synthesizeCommitMessage({
+      staged,
+      unstaged,
+      branch: wt.branch ?? null,
+      useAll: !usedStagedOnly,
+    });
+    return { message, fileCount: count, usedStagedOnly };
+  };
+
   const commit = (params = {}) => {
     const { repo, wt } = findRepoAndWorktree(params.worktreePath);
-    const message = params.message;
+    const rawMessage = params.message;
     const autoStageAll = Boolean(params.autoStageAll);
+    const autoGenerateMessage = Boolean(params.autoGenerateMessage);
 
-    if (typeof message !== 'string') {
+    if (typeof rawMessage !== 'string') {
       throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Commit message must be a string.');
     }
-    if (message.trim().length === 0) {
+    if (rawMessage.trim().length === 0 && !autoGenerateMessage) {
       throw new AppError(ERROR_CODES.EMPTY_COMMIT_MESSAGE, '提交说明不能为空。');
     }
     if (wt.changes.conflicted.length > 0) {
       throw new AppError(ERROR_CODES.CONFLICT_BLOCKED, '存在未解决冲突，无法提交。');
+    }
+
+    let message = rawMessage;
+    let generatedMessage = false;
+    if (rawMessage.trim().length === 0 && autoGenerateMessage) {
+      message = synthesizeCommitMessage({
+        staged: wt.changes.staged,
+        unstaged: wt.changes.unstaged,
+        branch: wt.branch ?? null,
+        useAll: autoStageAll,
+      });
+      if (!message) {
+        throw new AppError(ERROR_CODES.NOTHING_TO_COMMIT, '没有可提交的更改。');
+      }
+      generatedMessage = true;
     }
 
     if (autoStageAll) {
@@ -1088,6 +1127,8 @@ export function createMockFixtureStore(options = {}) {
     return {
       revision: bump(),
       sha: newSha,
+      message,
+      generatedMessage,
     };
   };
 
@@ -1907,6 +1948,138 @@ export function createMockFixtureStore(options = {}) {
     };
   };
 
+  const runMockBatchCommit = ({ targets, message = '', autoGenerateMessage = true, push = false }) => {
+    if (typeof message !== 'string') {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, 'message must be a string.');
+    }
+    if (!message.trim() && !autoGenerateMessage) {
+      throw new AppError(ERROR_CODES.EMPTY_COMMIT_MESSAGE, '提交说明不能为空。');
+    }
+
+    const results = [];
+    const summary = {
+      committed: 0,
+      pushed: 0,
+      pushFailed: 0,
+      pushSkipped: 0,
+      clean: 0,
+      skipped: 0,
+      failed: 0,
+    };
+
+    for (const target of targets) {
+      const { repo, wt, id, name } = target;
+      if (!repo || repo.isBare) {
+        results.push({ id, repoId: repo?.id ?? id, name, worktreePath: null, outcome: 'skipped', reason: 'bare' });
+        summary.skipped += 1;
+        continue;
+      }
+      if (!wt || wt.prunable) {
+        results.push({ id, repoId: repo.id, name, worktreePath: wt?.path ?? null, outcome: 'skipped', reason: 'prunable' });
+        summary.skipped += 1;
+        continue;
+      }
+      if ((wt.changes?.conflicted?.length ?? 0) > 0 || wt.inProgressOp !== null) {
+        results.push({ id, repoId: repo.id, name, worktreePath: wt.path, outcome: 'skipped', reason: 'conflict' });
+        summary.skipped += 1;
+        continue;
+      }
+      if (wt.isDetached) {
+        results.push({ id, repoId: repo.id, name, worktreePath: wt.path, outcome: 'skipped', reason: 'detached' });
+        summary.skipped += 1;
+        continue;
+      }
+      if ((wt.changes?.staged?.length ?? 0) === 0 && (wt.changes?.unstaged?.length ?? 0) === 0) {
+        results.push({ id, repoId: repo.id, name, worktreePath: wt.path, outcome: 'skipped', reason: 'clean' });
+        summary.clean += 1;
+        summary.skipped += 1;
+        continue;
+      }
+
+      const customMsg = message.trim();
+      const res = commit({
+        worktreePath: wt.path,
+        message: customMsg,
+        autoStageAll: true,
+        autoGenerateMessage: !customMsg,
+      });
+      summary.committed += 1;
+      const entry = {
+        id,
+        repoId: repo.id,
+        name,
+        branch: wt.branch ?? null,
+        worktreePath: wt.path,
+        outcome: 'committed',
+        sha: res.sha,
+        message: res.message,
+        generatedMessage: Boolean(res.generatedMessage),
+      };
+      if (push) {
+        if (wt.upstream || repo.remotes.length === 1) {
+          if (!wt.upstream && repo.remotes.length === 1) {
+            wt.upstream = `${repo.remotes[0]}/${wt.branch}`;
+            entry.published = true;
+          } else {
+            entry.published = false;
+          }
+          wt.ahead = 0;
+          syncMainRepoMirror(repo, wt);
+          entry.pushed = true;
+          summary.pushed += 1;
+        } else {
+          entry.pushed = false;
+          entry.pushSkippedReason = repo.remotes.length === 0 ? 'no_remote' : 'multiple_remotes';
+          summary.pushSkipped += 1;
+        }
+      }
+      results.push(entry);
+    }
+
+    return { results, summary, revision: currentRevision() };
+  };
+
+  const batchCommitRepos = (params = {}) => {
+    const requestedPaths = Array.isArray(params.worktreePaths) && params.worktreePaths.length > 0
+      ? new Set(params.worktreePaths.map(normalizeMockKey))
+      : null;
+    const targets = state.repositories
+      .filter((repo) => !requestedPaths || (repo.worktreePath && requestedPaths.has(normalizeMockKey(repo.worktreePath))))
+      .map((repo) => ({
+        repo,
+        wt: repo.worktrees?.find((item) => item.isConversation) ?? repo.worktrees?.[0] ?? null,
+        id: repo.id,
+        name: repo.name || repo.id,
+      }));
+    return runMockBatchCommit({
+      targets,
+      message: params.message ?? '',
+      autoGenerateMessage: params.autoGenerateMessage ?? true,
+      push: Boolean(params.push),
+    });
+  };
+
+  const batchCommitWorktrees = (params = {}) => {
+    const { repo } = findRepoAndWorktree(params.worktreePath);
+    const requestedPaths = Array.isArray(params.worktreePaths) && params.worktreePaths.length > 0
+      ? new Set(params.worktreePaths.map(normalizeMockKey))
+      : null;
+    const targets = (repo.worktrees ?? [])
+      .filter((wt) => !requestedPaths || (wt.path && requestedPaths.has(normalizeMockKey(wt.path))))
+      .map((wt) => ({
+        repo,
+        wt,
+        id: wt.path,
+        name: wt.branch || path.basename(wt.path),
+      }));
+    return runMockBatchCommit({
+      targets,
+      message: params.message ?? '',
+      autoGenerateMessage: params.autoGenerateMessage ?? true,
+      push: Boolean(params.push),
+    });
+  };
+
   const optimizeGitRepo = (params = {}) => {
     const { repo } = findRepoAndWorktree(params.worktreePath, params.repoId);
     mockFsmonitorByRepo.set(repo.id, true);
@@ -1925,6 +2098,7 @@ export function createMockFixtureStore(options = {}) {
     stage,
     unstage,
     discard,
+    generateCommitMessage,
     commit,
     fetch,
     pull,
@@ -1947,6 +2121,8 @@ export function createMockFixtureStore(options = {}) {
     ignorePattern,
     unignorePattern,
     batchCheckout,
+    batchCommitRepos,
+    batchCommitWorktrees,
     batchUpdate,
     getPowertoolsStatus,
     optimizeGitRepo,

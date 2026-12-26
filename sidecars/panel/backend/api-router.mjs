@@ -7,6 +7,9 @@ import {
   toPathKey,
 } from './discovery.mjs';
 import {
+  generateCommitMessageForWorktree,
+} from './commit-message.mjs';
+import {
   ALLOWED_IGNORE_TARGETS,
   addIgnorePattern,
   commitChanges,
@@ -45,6 +48,7 @@ import {
 import {
   abortConflict,
   batchCheckoutRepos,
+  batchCommitWorktrees,
   batchUpdateRepos,
   checkoutBranch,
   cherryPickCommit,
@@ -78,6 +82,7 @@ export const API_ROUTES = Object.freeze([
   '/api/changes/ignore',
   '/api/changes/unignore',
   '/api/commit',
+  '/api/commit/generate-message',
   '/api/remote/fetch',
   '/api/remote/pull',
   '/api/remote/push',
@@ -96,8 +101,10 @@ export const API_ROUTES = Object.freeze([
   '/api/conflict/dismiss-stash',
   '/api/worktree/remove',
   '/api/worktree/prune',
+  '/api/worktrees/batch-commit',
   '/api/repos/overview',
   '/api/repos/batch-checkout',
+  '/api/repos/batch-commit',
   '/api/repos/batch-update',
   '/api/repo/optimize-git',
   '/api/integrations/powertools',
@@ -1183,16 +1190,18 @@ export function createApiRouter(deps) {
       throw new AppError(ERROR_CODES.INVALID_REQUEST, 'message must be a string.');
     }
     const autoStageAll = assertOptionalBoolean(body.autoStageAll, 'autoStageAll') ?? false;
+    const autoGenerateMessage = assertOptionalBoolean(body.autoGenerateMessage, 'autoGenerateMessage') ?? false;
 
     if (context?.fixture === 'mock') {
       return mockFixture.commit({
         worktreePath,
         message: body.message,
         autoStageAll,
+        autoGenerateMessage,
       });
     }
 
-    if (body.message.trim().length === 0) {
+    if (body.message.trim().length === 0 && !autoGenerateMessage) {
       throw new AppError(ERROR_CODES.EMPTY_COMMIT_MESSAGE, '提交说明不能为空。');
     }
 
@@ -1202,12 +1211,15 @@ export function createApiRouter(deps) {
       gitCommonDir: repo.gitCommonDir,
       message: body.message,
       autoStageAll,
+      autoGenerateMessage,
     });
     clearStashPopForWorktree(repo.worktreePath);
     const { revision } = bumpRepoRevision(repo, { repositoryWide: true });
     return {
       revision,
       sha: result.sha,
+      message: result.message,
+      generatedMessage: Boolean(result.generatedMessage),
     };
   };
 
@@ -2017,6 +2029,159 @@ export function createApiRouter(deps) {
     return { ...result, revision };
   };
 
+  const handleGenerateCommitMessage = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePath = assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
+    const autoStageAll = assertOptionalBoolean(body.autoStageAll, 'autoStageAll') ?? false;
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.generateCommitMessage({ worktreePath, autoStageAll });
+    }
+
+    const repo = await resolveAuthorizedRepo({ worktreePath, workspaceUris });
+    return generateCommitMessageForWorktree({
+      worktreePath: repo.worktreePath,
+      autoStageAll,
+      rustEngine,
+    });
+  };
+
+  const assertOptionalCommitMessage = (rawMessage) => {
+    if (rawMessage === undefined) return '';
+    if (typeof rawMessage !== 'string') {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, 'message must be a string.');
+    }
+    return rawMessage;
+  };
+
+  const handleReposBatchCommit = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePaths = assertOptionalStringArray(body.worktreePaths, 'worktreePaths');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+    const message = assertOptionalCommitMessage(body.message);
+    const autoGenerateMessage = assertOptionalBoolean(body.autoGenerateMessage, 'autoGenerateMessage') ?? true;
+    const push = assertOptionalBoolean(body.push, 'push') ?? false;
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.batchCommitRepos({
+        worktreePaths,
+        message,
+        autoGenerateMessage,
+        push,
+      });
+    }
+
+    const repos = await resolveAuthorizedBatchRepos({
+      worktreePaths,
+      workspaceUris,
+      allowCachedDiscovery: true,
+    });
+    const result = await batchCommitWorktrees({
+      targets: repos.map((repo) => ({
+        id: repo.id,
+        repoId: repo.id,
+        name: repo.name || repo.id,
+        worktreePath: repo.worktreePath,
+        gitCommonDir: repo.gitCommonDir,
+        gitDir: repo.gitDir,
+        isBare: Boolean(repo.isBare),
+      })),
+      message,
+      autoGenerateMessage,
+      push,
+      rustEngine,
+    });
+
+    let lastRevision = eventBus.revision;
+    let mutated = false;
+    for (const item of result.results) {
+      if (item.outcome === 'committed') {
+        clearStashPopForWorktree(item.worktreePath);
+        const matched = repos.find((r) => r.id === item.repoId);
+        if (matched) {
+          mutated = true;
+          lastRevision = bumpRepoRevision(matched, { repositoryWide: true }).revision;
+        }
+      }
+    }
+    if (mutated) {
+      snapshotCache.clear();
+    }
+    return { ...result, revision: lastRevision };
+  };
+
+  const handleWorktreesBatchCommit = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const worktreePath = assertRequiredNonEmptyString(body.worktreePath, 'worktreePath');
+    const worktreePaths = assertOptionalStringArray(body.worktreePaths, 'worktreePaths');
+    const workspaceUris = assertWorkspaceUris(body.workspaceUris);
+    const message = assertOptionalCommitMessage(body.message);
+    const autoGenerateMessage = assertOptionalBoolean(body.autoGenerateMessage, 'autoGenerateMessage') ?? true;
+    const push = assertOptionalBoolean(body.push, 'push') ?? false;
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.batchCommitWorktrees({
+        worktreePath,
+        worktreePaths,
+        message,
+        autoGenerateMessage,
+        push,
+      });
+    }
+
+    const repo = await resolveAuthorizedRepo({ worktreePath, workspaceUris });
+    const discoveredWorktrees = await listDiscoveredWorktrees(repo.worktreePath, repo.gitCommonDir);
+    let selectedWorktrees = discoveredWorktrees;
+    if (Array.isArray(worktreePaths) && worktreePaths.length > 0) {
+      const byKey = new Map();
+      for (const wt of discoveredWorktrees) {
+        if (wt?.path) byKey.set(toPathKey(wt.path), wt);
+      }
+      selectedWorktrees = [];
+      const seenKeys = new Set();
+      for (const rawWt of worktreePaths) {
+        const key = toPathKey(rawWt);
+        const matched = key ? byKey.get(key) : null;
+        if (!matched) {
+          throw new AppError(ERROR_CODES.NO_REPOSITORY, `Worktree not found in repository: ${rawWt}`);
+        }
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        selectedWorktrees.push(matched);
+      }
+    }
+
+    const result = await batchCommitWorktrees({
+      targets: selectedWorktrees.map((wt) => ({
+        id: wt.path,
+        repoId: repo.id,
+        name: wt.branch || path.basename(wt.path),
+        worktreePath: wt.path,
+        gitCommonDir: repo.gitCommonDir,
+        gitDir: wt.gitDir ?? null,
+        isBare: Boolean(wt.isBare),
+        prunable: Boolean(wt.prunable),
+      })),
+      message,
+      autoGenerateMessage,
+      push,
+      rustEngine,
+    });
+
+    let lastRevision = eventBus.revision;
+    if (result.summary.committed > 0) {
+      for (const item of result.results) {
+        if (item.outcome === 'committed') {
+          clearStashPopForWorktree(item.worktreePath);
+        }
+      }
+      lastRevision = bumpRepoRevision(repo, { repositoryWide: true }).revision;
+      snapshotCache.clear();
+    }
+    return { ...result, revision: lastRevision };
+  };
+
   const routeMap = new Map([
     ['/api/snapshot', handleSnapshot],
     ['/api/status', handleStatus],
@@ -2029,6 +2194,7 @@ export function createApiRouter(deps) {
     ['/api/changes/ignore', handleChangesIgnore],
     ['/api/changes/unignore', handleChangesUnignore],
     ['/api/commit', handleCommit],
+    ['/api/commit/generate-message', handleGenerateCommitMessage],
     ['/api/remote/fetch', handleRemoteFetch],
     ['/api/remote/pull', handleRemotePull],
     ['/api/remote/push', handleRemotePush],
@@ -2047,8 +2213,10 @@ export function createApiRouter(deps) {
     ['/api/conflict/dismiss-stash', handleConflictDismissStash],
     ['/api/worktree/remove', handleWorktreeRemove],
     ['/api/worktree/prune', handleWorktreePrune],
+    ['/api/worktrees/batch-commit', handleWorktreesBatchCommit],
     ['/api/repos/overview', handleReposOverview],
     ['/api/repos/batch-checkout', handleReposBatchCheckout],
+    ['/api/repos/batch-commit', handleReposBatchCommit],
     ['/api/repos/batch-update', handleReposBatchUpdate],
     ['/api/repo/optimize-git', handleRepoOptimizeGit],
     ['/api/integrations/powertools', handlePowertoolsStatus],

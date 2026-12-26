@@ -1690,3 +1690,170 @@ test('浏览器端到端（长分支名布局）：多仓列表自适应换行�
   await page.close();
 });
 
+test('浏览器端到端（V3.1 提交自动化）：✨ 预览、空说明直接提交、多仓与多 Worktree 一键批量提交推送及窄栏零溢出', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-v31-browser-e2e-'));
+  const originA = path.join(tempRoot, 'origin-a.git');
+  const originB = path.join(tempRoot, 'origin-b.git');
+  const repoA = path.join(tempRoot, 'repo-a');
+  const repoB = path.join(tempRoot, 'repo-b');
+  const repoC = path.join(tempRoot, 'repo-c');
+  const wtFeat = path.join(tempRoot, 'wt-feat');
+  const wtDetached = path.join(tempRoot, 'wt-detached');
+
+  await execGit(['init', '--bare', '-b', 'main', originA], tempRoot);
+  await initConfiguredRepo(repoA, 'main');
+  await execGit(['remote', 'add', 'origin', originA], repoA);
+  writeRepoFile(repoA, 'docs/readme.md', '# v1\n');
+  writeRepoFile(repoA, 'src/app/init.js', 'export const init = true;\n');
+  await execGit(['add', 'docs/readme.md', 'src/app/init.js'], repoA);
+  await execGit(['commit', '-m', 'chore: init a'], repoA);
+  await execGit(['push', '-u', 'origin', 'main'], repoA);
+
+  await execGit(['init', '--bare', '-b', 'main', originB], tempRoot);
+  await initConfiguredRepo(repoB, 'main');
+  await execGit(['remote', 'add', 'origin', originB], repoB);
+  writeRepoFile(repoB, 'b.txt', 'init\n');
+  writeRepoFile(repoB, 'src/b/init.js', 'export const initB = true;\n');
+  await execGit(['add', 'b.txt', 'src/b/init.js'], repoB);
+  await execGit(['commit', '-m', 'chore: init b'], repoB);
+  await execGit(['push', '-u', 'origin', 'main'], repoB);
+
+  await initConfiguredRepo(repoC, 'main');
+  writeRepoFile(repoC, 'c.txt', 'clean\n');
+  await execGit(['add', 'c.txt'], repoC);
+  await execGit(['commit', '-m', 'chore: init c'], repoC);
+
+  // repoA: 1 staged doc change + 1 unstaged code file
+  writeRepoFile(repoA, 'docs/readme.md', '# v2\n');
+  await execGit(['add', 'docs/readme.md'], repoA);
+  writeRepoFile(repoA, 'src/app/hello.js', 'export const hello = 1;\n');
+  // repoB: 1 unstaged file
+  writeRepoFile(repoB, 'src/b/index.js', 'export const b = 1;\n');
+
+  const server = await spawnPanelServer({
+    workspacePaths: [repoA, repoB, repoC],
+    preferencesDir: path.join(tempRoot, 'prefs'),
+  });
+  const browser = await launchHeadlessBrowser({ width: 360, height: 780 });
+  t.after(async () => {
+    await browser.close();
+    await server.close();
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  const page = await browser.newPage({ width: 360, height: 780 });
+  await page.navigate(`${server.url}/?theme=dark`);
+  await page.waitFor(
+    'document.querySelectorAll("[data-testid=repos-dock-row]").length === 3 && Boolean(document.querySelector("[data-testid=commit-generate-msg-btn]"))',
+    { description: 'V3.1 multi-repo workbench loaded' },
+  );
+
+  // 1) ✨ preview fills staged-only conventional commit message into textarea
+  await page.clickSelector('[data-testid="commit-generate-msg-btn"]');
+  await page.waitFor(
+    'document.querySelector("[data-testid=commit-message-input]")?.value === "docs: update readme.md"',
+    { description: 'sparkles button generated staged commit message' },
+  );
+
+  // 2) Clear textarea and commit directly with blank message -> auto-generated toast + real git commit
+  await page.evaluate(`(() => {
+    const input = document.querySelector('[data-testid="commit-message-input"]');
+    input.value = '';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await page.clickSelector('[data-testid="commit-primary-btn"]');
+  await page.waitFor(
+    '(document.querySelector("[data-testid=toast-info]")?.textContent || "").includes("docs: update readme.md")',
+    { description: 'blank commit auto-generated message toast shown' },
+  );
+  assert.equal(await execGit(['log', '-1', '--format=%s'], repoA), 'docs: update readme.md');
+
+  // 3) Multi-repo batch commit button shows count 2 (repoA + repoB), opens modal, pushes both, skips repoC
+  await page.waitFor(
+    '(document.querySelector("[data-testid=repos-batch-commit-btn]")?.textContent || "").includes("2")',
+    { description: 'repos batch commit button displays dirty count 2' },
+  );
+  await page.clickSelector('[data-testid="repos-batch-commit-btn"]');
+  await page.waitFor(
+    '!document.querySelector("[data-testid=modal-overlay]").classList.contains("hidden") && Boolean(document.querySelector("[data-testid=modal-target-list]"))',
+    { description: 'repos batch commit modal opened' },
+  );
+  const repoModalList = await page.evaluate(
+    'document.querySelector("[data-testid=modal-target-list]")?.textContent || ""',
+  );
+  assert.match(repoModalList, /repo-a/);
+  assert.match(repoModalList, /repo-b/);
+  assert.match(repoModalList, /repo-c/);
+  await page.clickSelector('[data-testid="modal-checkbox"]');
+  await page.clickSelector('[data-testid="modal-confirm-btn"]');
+  await page.waitFor(
+    '/(已提交 2|2 committed)/.test(document.querySelector("[data-testid=toast-success]")?.textContent || "")',
+    { description: 'repos batch commit finished with 2 committed' },
+  );
+  assert.equal(await execGit(['log', '-1', '--format=%s'], repoA), 'feat(app): add hello.js');
+  assert.equal(await execGit(['log', '-1', '--format=%s'], repoB), 'feat(b): add index.js');
+  assert.equal(await execGit(['rev-parse', 'HEAD'], repoA), await execGit(['rev-parse', 'main'], originA));
+  assert.equal(await execGit(['rev-parse', 'HEAD'], repoB), await execGit(['rev-parse', 'main'], originB));
+
+  // 4) Multi-worktree batch commit: main + new-branch wtFeat auto-published + wtDetached skipped
+  await execGit(['worktree', 'add', '-b', 'wt/feature-x', wtFeat, 'main'], repoA);
+  await execGit(['worktree', 'add', '--detach', wtDetached, 'main'], repoA);
+  writeRepoFile(repoA, 'main-fix.js', 'export const mainFix = true;\n');
+  writeRepoFile(wtFeat, 'src/app/wt-note.md', '# wt note\n');
+  writeRepoFile(wtDetached, 'detached.txt', 'skip\n');
+
+  await page.clickSelector('[data-testid="tab-graph"]');
+  await page.waitFor('Boolean(document.querySelector("[data-testid=graph-refresh-btn]"))', { description: 'graph tab ready' });
+  await page.clickSelector('[data-testid="graph-refresh-btn"]');
+  await page.waitFor(
+    '!document.getElementById("section-worktrees").classList.contains("hidden") && (document.querySelector("[data-testid=worktrees-batch-commit-btn]")?.textContent || "").includes("2")',
+    { description: 'worktrees batch commit button displays count 2', timeoutMs: 12_000 },
+  );
+
+  // Verify zero horizontal overflow at 360px and 320px with wrapped headers
+  for (const width of [360, 320]) {
+    await page.setViewport(width, 780);
+    await sleep(120);
+    const overflow = await page.evaluate(`(() => ({
+      doc: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      repos: document.getElementById('section-repos').scrollWidth - document.getElementById('section-repos').clientWidth,
+      worktrees: document.getElementById('section-worktrees').scrollWidth - document.getElementById('section-worktrees').clientWidth,
+    }))()`);
+    assert.ok(overflow.doc <= 1, `V3.1 doc overflow at ${width}px: ${overflow.doc}`);
+    assert.ok(overflow.repos <= 1, `V3.1 repos overflow at ${width}px: ${overflow.repos}`);
+    assert.ok(overflow.worktrees <= 1, `V3.1 worktrees overflow at ${width}px: ${overflow.worktrees}`);
+  }
+
+  await page.clickSelector('[data-testid="worktrees-batch-commit-btn"]');
+  await page.waitFor(
+    '!document.querySelector("[data-testid=modal-overlay]").classList.contains("hidden") && Boolean(document.querySelector("[data-testid=modal-target-list]"))',
+    { description: 'worktrees batch commit modal opened' },
+  );
+  const wtModalCheck = await page.evaluate(`(() => ({
+    checked: Boolean(document.querySelector('[data-testid="modal-checkbox"]')?.checked),
+    listText: document.querySelector('[data-testid="modal-target-list"]')?.textContent || '',
+  }))()`);
+  assert.equal(wtModalCheck.checked, true, 'batchCommitPush checkbox preference should persist across modals');
+  assert.match(wtModalCheck.listText, /main/);
+  assert.match(wtModalCheck.listText, /wt\/feature-x/);
+  await page.clickSelector('[data-testid="modal-confirm-btn"]');
+  await page.waitFor(
+    'document.querySelector("[data-testid=modal-overlay]").classList.contains("hidden") && Boolean(document.querySelector("[data-testid=worktrees-batch-commit-btn]")?.disabled) && !(document.querySelector("[data-testid=worktrees-batch-commit-btn]")?.textContent || "").includes("2")',
+    { description: 'worktrees batch commit finished and refreshed worktrees summary' },
+  );
+  assert.equal(await execGit(['log', '-1', '--format=%s'], repoA), 'feat: add main-fix.js');
+  assert.equal(await execGit(['log', '-1', '--format=%s'], wtFeat), 'docs(app): add wt-note.md');
+  assert.equal(
+    await execGit(['rev-parse', 'HEAD'], wtFeat),
+    await execGit(['rev-parse', 'refs/heads/wt/feature-x'], originA),
+  );
+  assert.equal(await execGit(['status', '--porcelain'], wtDetached), '?? detached.txt');
+
+  const errors = page.getErrors();
+  assert.deepEqual(errors.consoleErrors, [], `V3.1 console errors: ${errors.consoleErrors.join('; ')}`);
+  assert.deepEqual(errors.pageErrors, [], `V3.1 page errors: ${errors.pageErrors.join('; ')}`);
+  assert.deepEqual(errors.failedRequests, [], `V3.1 failed requests: ${JSON.stringify(errors.failedRequests)}`);
+  await page.close();
+});
+
+

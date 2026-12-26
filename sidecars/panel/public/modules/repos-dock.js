@@ -125,6 +125,7 @@ export const describeReposDock = ({
       count: repoList.length,
       titleText: '',
       batchDisabled: true,
+      committableDirtyReposCount: 0,
       aggregate: emptyAggregate,
       rows: [],
       visibleRows: [],
@@ -135,6 +136,7 @@ export const describeReposDock = ({
   const currentSelectedId = selectedRepoId ?? activeRepo?.id ?? null;
 
   const aggregate = { ...emptyAggregate };
+  let committableDirtyReposCount = 0;
 
   const rows = repoList.map((repo) => {
     const isActive = Boolean(activeRepo && repo.id === activeRepo.id);
@@ -143,6 +145,8 @@ export const describeReposDock = ({
     const health = lookupHealthEntry(repoHealthById, repo.id);
     const isBare = Boolean(sourceRepo?.isBare);
     const isDetached = Boolean(sourceRepo?.isDetached);
+    const isDetachedForCommit = Boolean(isActive ? sourceRepo?.isDetached : (health?.isDetached ?? sourceRepo?.isDetached));
+    const hasInProgressOp = Boolean(isActive ? sourceRepo?.inProgressOp : health?.inProgressOp);
 
     let branchLabel = '';
     let branchIcon = 'gitBranch';
@@ -200,6 +204,9 @@ export const describeReposDock = ({
       aggregate.dirtyReposCount += 1;
       aggregate.totalDirtyFiles += dirtyCount;
     }
+    if (!isBare && !isDetachedForCommit && !hasInProgressOp && conflictedCount === 0 && dirtyCount > 0) {
+      committableDirtyReposCount += 1;
+    }
     if (hasActivity) {
       aggregate.activeReposCount += 1;
     }
@@ -241,6 +248,7 @@ export const describeReposDock = ({
     count: repoList.length,
     titleText: t('repos.summary', { count: repoList.length }),
     batchDisabled: busy,
+    committableDirtyReposCount,
     aggregate,
     rows,
     visibleRows,
@@ -258,6 +266,7 @@ export const describeReposDock = ({
  *   collapsedSummaryEl?: HTMLElement | null,
  *   onlyDirtyBtnEl?: HTMLButtonElement | null,
  *   batchCheckoutBtnEl: HTMLButtonElement,
+ *   batchCommitBtnEl?: HTMLButtonElement | null,
  *   batchUpdateBtnEl: HTMLButtonElement,
  *   bodyEl: HTMLElement,
  * }} elements DOM 容器节点
@@ -266,6 +275,7 @@ export const describeReposDock = ({
  *   onSelectRepo?: (repoId: string) => void,
  *   onOpenRepoBranchPicker?: (repo: Record<string, any>, anchorEl: HTMLElement) => void,
  *   onOpenBatchCheckout?: (anchorEl: HTMLElement) => void,
+ *   onBatchCommit?: (anchorEl: HTMLElement) => void,
  *   onBatchUpdate?: (anchorEl: HTMLElement) => void,
  *   onToggleCollapse?: (collapsed: boolean) => void,
  *   onToggleOnlyDirty?: (onlyDirty: boolean) => void,
@@ -284,6 +294,7 @@ export const createReposDock = (elements, deps = {}) => {
     collapsedSummaryEl = null,
     onlyDirtyBtnEl = null,
     batchCheckoutBtnEl,
+    batchCommitBtnEl = null,
     batchUpdateBtnEl,
     bodyEl,
   } = elements;
@@ -308,6 +319,13 @@ export const createReposDock = (elements, deps = {}) => {
     event.stopPropagation();
     deps.onOpenBatchCheckout?.(batchCheckoutBtnEl);
   });
+
+  if (batchCommitBtnEl) {
+    batchCommitBtnEl.addEventListener('click', (event) => {
+      event.stopPropagation();
+      deps.onBatchCommit?.(batchCommitBtnEl);
+    });
+  }
 
   batchUpdateBtnEl.addEventListener('click', (event) => {
     event.stopPropagation();
@@ -566,6 +584,18 @@ export const createReposDock = (elements, deps = {}) => {
     batchCheckoutBtnEl.replaceChildren(checkoutLabel, createIcon(doc, 'chevronDown'));
     batchCheckoutBtnEl.title = t('repos.batchCheckoutTitle');
     batchCheckoutBtnEl.disabled = desc.batchDisabled;
+
+    if (batchCommitBtnEl) {
+      const dirtyCount = desc.committableDirtyReposCount;
+      const commitLabel = doc.createElement('span');
+      commitLabel.textContent = dirtyCount > 0
+        ? t('repos.batchCommitWithCount', { count: dirtyCount })
+        : t('repos.batchCommit');
+      batchCommitBtnEl.replaceChildren(createIcon(doc, 'gitCommit'), commitLabel);
+      batchCommitBtnEl.classList.toggle('is-accent', dirtyCount > 0);
+      batchCommitBtnEl.title = t('repos.batchCommitTitle');
+      batchCommitBtnEl.disabled = desc.batchDisabled;
+    }
 
     const updateLabel = doc.createElement('span');
     updateLabel.textContent = t('repos.batchUpdate');
