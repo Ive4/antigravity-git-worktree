@@ -68,6 +68,89 @@ const buildPowertoolsCardDesc = (powertools, powertoolsChecking, t) => {
   };
 };
 
+const PLUGIN_UPDATE_STATUS_TONES = Object.freeze({
+  idle: 'neutral',
+  checking: 'info',
+  updating: 'info',
+  current: 'success',
+  available: 'info',
+  'no-release': 'neutral',
+  'unsupported-release': 'warning',
+  'rate-limited': 'warning',
+  unconfigured: 'neutral',
+  error: 'warning',
+});
+
+const formatVersionTag = (raw) => {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return '';
+  return trimmed.startsWith('v') ? trimmed : `v${trimmed}`;
+};
+
+const buildPluginUpdateCardDesc = (pluginUpdate, pluginUpdateChecking, pluginUpdating, t) => {
+  const checking = Boolean(pluginUpdateChecking);
+  const updating = Boolean(pluginUpdating);
+  const rawStatus = typeof pluginUpdate?.status === 'string' ? pluginUpdate.status : '';
+  const baseStatus = Object.hasOwn(PLUGIN_UPDATE_STATUS_TONES, rawStatus) ? rawStatus : 'idle';
+  const status = updating ? 'updating' : (checking ? 'checking' : baseStatus);
+  const tone = PLUGIN_UPDATE_STATUS_TONES[status];
+  const currentVer = formatVersionTag(pluginUpdate?.currentVersion);
+  const latestVer = formatVersionTag(pluginUpdate?.latestVersion);
+  const repoLabel = typeof pluginUpdate?.repo === 'string' && pluginUpdate.repo.trim()
+    ? pluginUpdate.repo.trim()
+    : 'GitHub';
+  const blockedReason = pluginUpdate?.installBlockedReason ?? null;
+  const canInstall = Boolean(
+    !checking
+    && !updating
+    && baseStatus === 'available'
+    && pluginUpdate?.canInstall
+    && latestVer,
+  );
+
+  let versionLabel = currentVer;
+  if (baseStatus === 'available' && currentVer && latestVer) {
+    versionLabel = `${currentVer} → ${latestVer}`;
+  } else if (baseStatus === 'available' && latestVer) {
+    versionLabel = latestVer;
+  }
+
+  let hintText;
+  if (status === 'checking') {
+    hintText = t('pluginUpdate.hint.checking', { repo: repoLabel });
+  } else if (status === 'updating') {
+    hintText = t('pluginUpdate.hint.updating');
+  } else if (baseStatus === 'available' && blockedReason === 'linked-install') {
+    hintText = t('pluginUpdate.hint.linkedInstall');
+  } else if (baseStatus === 'available' && blockedReason === 'missing-bundle') {
+    hintText = t('pluginUpdate.hint.missingBundle');
+  } else if (baseStatus === 'error') {
+    hintText = t('pluginUpdate.hint.error', {
+      message: String(pluginUpdate?.errorMessage || 'Unknown error'),
+    });
+  } else {
+    hintText = t(`pluginUpdate.hint.${baseStatus}`, { repo: repoLabel });
+  }
+
+  return {
+    status,
+    baseStatus,
+    tone,
+    versionLabel,
+    latestVersion: latestVer,
+    statusLabel: t(`pluginUpdate.status.${status}`),
+    hintText,
+    repoLabel,
+    checking,
+    updating,
+    canInstall,
+    hasUpdate: baseStatus === 'available',
+    settingsTitle: baseStatus === 'available' && latestVer
+      ? t('pluginUpdate.settingsTitleAvailable', { version: latestVer })
+      : '',
+  };
+};
+
 const normalizeComparePath = (rawPath) => {
   if (typeof rawPath !== 'string') return '';
   const trimmed = rawPath.trim().replaceAll('\\', '/');
@@ -146,6 +229,9 @@ export const describeHeaderState = ({
   preferences = {},
   powertools = null,
   powertoolsChecking = false,
+  pluginUpdate = null,
+  pluginUpdateChecking = false,
+  pluginUpdating = false,
   isFetching = false,
   isSyncing = false,
   pendingOp = null,
@@ -166,6 +252,12 @@ export const describeHeaderState = ({
   const prefLocale = VALID_LOCALE_SET.has(preferences?.locale) ? preferences.locale : 'auto';
   const effectiveLocale = locale ?? t.locale ?? 'en';
   const powertoolsCard = buildPowertoolsCardDesc(powertools, powertoolsChecking, t);
+  const pluginUpdateCard = buildPluginUpdateCardDesc(
+    pluginUpdate,
+    pluginUpdateChecking,
+    pluginUpdating,
+    t,
+  );
 
   const busy = Boolean(pendingOp || isSyncing);
   const spinning = Boolean(isSyncing || (pendingOp && SYNC_OPS.has(pendingOp)));
@@ -197,6 +289,7 @@ export const describeHeaderState = ({
       autoFetchIntervalSec,
       locale: prefLocale,
       powertoolsCard,
+      pluginUpdateCard,
     };
   }
 
@@ -304,6 +397,7 @@ export const describeHeaderState = ({
     autoFetchIntervalSec,
     locale: prefLocale,
     powertoolsCard,
+    pluginUpdateCard,
   };
 };
 
@@ -320,7 +414,9 @@ export const describeHeaderState = ({
  *   onFetch?: () => void,
  *   onOpenBranches?: () => void,
  *   onChangePreferences?: (patch: Record<string, any>) => void,
- *   onRecheckPowertools?: () => void
+ *   onRecheckPowertools?: () => void,
+ *   onCheckPluginUpdate?: () => void,
+ *   onApplyPluginUpdate?: () => void
  * }} [deps={}] 顶栏交互回调
  * @returns {{ render: (state: Record<string, any>) => void, closeMenus: () => void }} 顶栏控制接口
  */
@@ -667,6 +763,83 @@ export const createHeaderView = (elements, deps = {}) => {
     cardEl.append(cardHead, hintEl, actionsEl);
     fragment.append(cardEl);
 
+    fragment.append(createMenuDivider());
+    fragment.append(createMenuSectionLabel(t('pluginUpdate.sectionLabel')));
+    const uCard = latestDesc.pluginUpdateCard;
+    const uCardEl = doc.createElement('div');
+    uCardEl.className = 'gw-menu-integration-card';
+    uCardEl.dataset.testid = 'header-plugin-update-card';
+    uCardEl.dataset.status = uCard.status;
+    uCardEl.setAttribute('role', 'group');
+    uCardEl.setAttribute('aria-label', t('pluginUpdate.sectionLabel'));
+
+    const uHead = doc.createElement('div');
+    uHead.className = 'gw-menu-integration-head';
+
+    const uDot = doc.createElement('span');
+    uDot.className = `gw-menu-integration-dot is-${uCard.tone}`;
+    uDot.setAttribute('aria-hidden', 'true');
+
+    const uStatus = doc.createElement('span');
+    uStatus.className = 'gw-menu-integration-status';
+    uStatus.textContent = uCard.statusLabel;
+
+    uHead.append(uDot, uStatus);
+    if (uCard.versionLabel) {
+      const uVer = doc.createElement('span');
+      uVer.className = 'gw-menu-integration-ver';
+      uVer.textContent = uCard.versionLabel;
+      uHead.append(uVer);
+    }
+
+    const uHint = doc.createElement('p');
+    uHint.className = 'gw-menu-integration-hint';
+    uHint.textContent = uCard.hintText;
+
+    const uActions = doc.createElement('div');
+    uActions.className = 'gw-menu-integration-actions';
+
+    const checkBtn = doc.createElement('button');
+    checkBtn.type = 'button';
+    checkBtn.className = 'gw-menu-integration-recheck';
+    checkBtn.dataset.testid = 'header-plugin-update-check-btn';
+    checkBtn.title = t('pluginUpdate.checkTitle');
+    checkBtn.disabled = uCard.checking || uCard.updating;
+    const checkLabel = doc.createElement('span');
+    checkLabel.textContent = uCard.checking ? t('pluginUpdate.checking') : t('pluginUpdate.check');
+    checkBtn.append(
+      createIcon(doc, 'refresh', uCard.checking ? 'is-spinning' : ''),
+      checkLabel,
+    );
+    checkBtn.addEventListener('click', () => {
+      deps.onCheckPluginUpdate?.();
+    });
+    uActions.append(checkBtn);
+
+    if (uCard.canInstall || uCard.updating) {
+      const applyBtn = doc.createElement('button');
+      applyBtn.type = 'button';
+      applyBtn.className = 'gw-menu-update-apply-btn';
+      applyBtn.dataset.testid = 'header-plugin-update-apply-btn';
+      applyBtn.disabled = uCard.updating;
+      const applyLabel = doc.createElement('span');
+      applyLabel.textContent = uCard.updating
+        ? t('pluginUpdate.updating')
+        : t('pluginUpdate.apply', { version: uCard.latestVersion });
+      applyBtn.append(
+        createIcon(doc, uCard.updating ? 'refresh' : 'arrowDown', uCard.updating ? 'is-spinning' : ''),
+        applyLabel,
+      );
+      applyBtn.addEventListener('click', () => {
+        closeMenus();
+        deps.onApplyPluginUpdate?.();
+      });
+      uActions.append(applyBtn);
+    }
+
+    uCardEl.append(uHead, uHint, uActions);
+    fragment.append(uCardEl);
+
     menuEl.replaceChildren(fragment);
   };
 
@@ -874,12 +1047,13 @@ export const createHeaderView = (elements, deps = {}) => {
 
     const settingsBtn = doc.createElement('button');
     settingsBtn.type = 'button';
-    const companionClass = desc.powertoolsCard.settingsBadgeTone === 'success'
+    const updateBadgeClass = desc.pluginUpdateCard.hasUpdate ? ' is-update-available' : '';
+    const companionClass = !updateBadgeClass && desc.powertoolsCard.settingsBadgeTone === 'success'
       ? ' is-companion-active'
-      : (desc.powertoolsCard.settingsBadgeTone === 'info' ? ' is-companion-available' : '');
-    settingsBtn.className = `gw-icon-btn gw-header-settings-btn${companionClass}`;
+      : (!updateBadgeClass && desc.powertoolsCard.settingsBadgeTone === 'info' ? ' is-companion-available' : '');
+    settingsBtn.className = `gw-icon-btn gw-header-settings-btn${updateBadgeClass}${companionClass}`;
     settingsBtn.dataset.testid = 'header-settings-btn';
-    settingsBtn.title = desc.powertoolsCard.settingsTitle;
+    settingsBtn.title = desc.pluginUpdateCard.settingsTitle || desc.powertoolsCard.settingsTitle;
     settingsBtn.setAttribute('aria-label', t('header.settingsAria'));
     settingsBtn.setAttribute('aria-haspopup', 'menu');
     settingsBtn.setAttribute('aria-expanded', String(openMenuName === 'settings'));

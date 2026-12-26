@@ -571,6 +571,11 @@ const bootstrapPanel = () => {
     snapshot: null,
     powertools: null,
     powertoolsChecking: false,
+    pluginUpdate: null,
+    pluginUpdateChecking: false,
+    pluginUpdating: false,
+    pluginUpdateNotifiedVersion: null,
+    pluginUpdateCheckScheduled: false,
     worktreesSummarySignature: null,
     branchesData: null,
     branchesCacheKey: null,
@@ -2462,6 +2467,156 @@ const bootstrapPanel = () => {
     }
   };
 
+  // --- 插件自身更新检查与一键应用（GitHub Releases） ---
+  const pollAndReloadAfterUpdate = (prevBootId, targetVersion) => {
+    const t = getT();
+    const deadline = Date.now() + 15_000;
+    const tick = async () => {
+      if (Date.now() > deadline) {
+        showToast(t('pluginUpdate.reloadTimeoutToast'), 'warning', { anchor: null });
+        return;
+      }
+      try {
+        const res = await apiClient.checkPluginUpdate({ forceRefresh: false });
+        if (
+          res
+          && (
+            (prevBootId && res.bootId && res.bootId !== prevBootId)
+            || (targetVersion && res.currentVersion === targetVersion)
+          )
+        ) {
+          window.location.reload();
+          return;
+        }
+      } catch {
+        // Sidecar 正在重启期间请求短暂失败属正常现象，继续轮询
+      }
+      window.setTimeout(() => { void tick(); }, 600);
+    };
+    window.setTimeout(() => { void tick(); }, 600);
+  };
+
+  const handleRequestPluginUpdate = () => {
+    const update = state.pluginUpdate;
+    if (!update || update.status !== 'available' || !update.canInstall || state.pluginUpdating) {
+      return;
+    }
+    const t = getT();
+    const versionTag = update.releaseTag || (update.latestVersion ? `v${update.latestVersion}` : '');
+    const repoLabel = update.repo || 'GitHub';
+    const noteLines = typeof update.releaseNotes === 'string'
+      ? update.releaseNotes
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .slice(0, 8)
+      : [];
+    const listItems = noteLines.length > 0
+      ? noteLines.map((line) => ({ primary: line }))
+      : null;
+
+    openModal({
+      title: t('pluginUpdate.confirmTitle', { version: versionTag }),
+      body: t('pluginUpdate.confirmBody', { version: versionTag, repo: repoLabel }),
+      listItems,
+      confirmLabel: t('pluginUpdate.confirmBtn'),
+      cancelLabel: t('common.cancel'),
+      onConfirm: async () => {
+        if (state.pluginUpdating) return;
+        state.pluginUpdating = true;
+        renderHeader();
+        try {
+          const prevBootId = update.bootId || null;
+          const result = await apiClient.applyPluginUpdate({
+            expectedVersion: update.latestVersion,
+          });
+          const appliedTag = result?.releaseTag || (result?.toVersion ? `v${result.toVersion}` : versionTag);
+          if (result?.restartScheduled) {
+            periodicAutoFetchController.stop();
+            abortEventsWait();
+            showToast(t('pluginUpdate.updatedRestartToast', { version: appliedTag }), 'success', {
+              anchor: null,
+            });
+            pollAndReloadAfterUpdate(prevBootId, result.toVersion);
+          } else {
+            state.pluginUpdate = {
+              ...update,
+              status: 'current',
+              currentVersion: result?.toVersion || update.latestVersion,
+              canInstall: false,
+            };
+            showToast(t('pluginUpdate.updatedManualToast', { version: appliedTag }), 'success', {
+              anchor: null,
+            });
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          showToast(t('pluginUpdate.applyFailedToast', { message }), 'error', { anchor: null });
+        } finally {
+          state.pluginUpdating = false;
+          renderHeader();
+        }
+      },
+    });
+  };
+
+  const handleCheckPluginUpdate = async ({ forceRefresh = true, silent = false } = {}) => {
+    if (state.pluginUpdateChecking || state.pluginUpdating) return;
+    const t = getT();
+    state.pluginUpdateChecking = true;
+    renderHeader();
+    try {
+      const nextUpdate = await apiClient.checkPluginUpdate({ forceRefresh });
+      state.pluginUpdate = nextUpdate;
+      if (nextUpdate?.status === 'available' && nextUpdate.latestVersion) {
+        const versionTag = nextUpdate.releaseTag || `v${nextUpdate.latestVersion}`;
+        const shouldToast = !silent || (
+          nextUpdate.canInstall
+          && state.pluginUpdateNotifiedVersion !== nextUpdate.latestVersion
+        );
+        if (shouldToast) {
+          state.pluginUpdateNotifiedVersion = nextUpdate.latestVersion;
+          showToast(t('pluginUpdate.availableToast', { version: versionTag }), 'info', {
+            anchor: null,
+            action: nextUpdate.canInstall
+              ? {
+                  label: t('pluginUpdate.confirmBtn'),
+                  testid: 'toast-plugin-update-btn',
+                  onClick: () => handleRequestPluginUpdate(),
+                }
+              : undefined,
+          });
+        }
+      } else if (!silent) {
+        if (nextUpdate?.status === 'current') {
+          const curTag = nextUpdate.currentVersion ? `v${nextUpdate.currentVersion}` : '';
+          showToast(t('pluginUpdate.currentToast', { version: curTag }), 'success', { anchor: null });
+        } else if (nextUpdate?.status === 'no-release') {
+          showToast(t('pluginUpdate.noReleaseToast', { repo: nextUpdate.repo || 'GitHub' }), 'info', { anchor: null });
+        } else if (nextUpdate?.status === 'rate-limited') {
+          showToast(t('pluginUpdate.rateLimitedToast'), 'warning', { anchor: null });
+        } else if (nextUpdate?.status === 'error') {
+          showToast(t('pluginUpdate.errorToast', { message: nextUpdate.errorMessage || 'Unknown error' }), 'error', { anchor: null });
+        }
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      state.pluginUpdate = {
+        ...(state.pluginUpdate ?? {}),
+        status: 'error',
+        errorMessage: message,
+        canInstall: false,
+        checkedAt: Date.now(),
+      };
+      if (!silent) {
+        showToast(t('pluginUpdate.errorToast', { message }), 'error', { anchor: null });
+      }
+    } finally {
+      state.pluginUpdateChecking = false;
+      renderHeader();
+    }
+  };
+
   // --- 忽略规则（.gitignore / info/exclude）与撤销流程 ---
   const handleUndoIgnore = async ({ worktreePath, repoName, pattern, target, createdFile, untrackedPaths }) => {
     const t = getT();
@@ -2593,6 +2748,12 @@ const bootstrapPanel = () => {
       onChangePreferences: applyPreferenceChanges,
       onRecheckPowertools: () => {
         void handleRecheckPowertools();
+      },
+      onCheckPluginUpdate: () => {
+        void handleCheckPluginUpdate({ forceRefresh: true, silent: false });
+      },
+      onApplyPluginUpdate: () => {
+        handleRequestPluginUpdate();
       },
     },
   );
@@ -2917,6 +3078,9 @@ const bootstrapPanel = () => {
       preferences: getPreferencesObj(),
       powertools: state.powertools ?? snapshot?.powertools ?? null,
       powertoolsChecking: state.powertoolsChecking,
+      pluginUpdate: state.pluginUpdate,
+      pluginUpdateChecking: state.pluginUpdateChecking,
+      pluginUpdating: state.pluginUpdating,
       isFetching: state.isFetching,
       isSyncing: state.pendingOp === 'sync' || state.pendingOp === 'update',
       pendingOp: state.pendingOp,
@@ -3449,6 +3613,15 @@ const bootstrapPanel = () => {
     }
     if (shouldAutoFetch && nextRepo) {
       void autoFetchController.trigger(nextRepo);
+    }
+    if (!state.pluginUpdateCheckScheduled && readQueryParam('fixture') !== 'mock') {
+      state.pluginUpdateCheckScheduled = true;
+      const updateTimer = window.setTimeout(() => {
+        if (!document.hidden) {
+          void handleCheckPluginUpdate({ forceRefresh: false, silent: true });
+        }
+      }, 2000);
+      void updateTimer;
     }
     return true;
   };

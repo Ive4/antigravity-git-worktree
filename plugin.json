@@ -4,5 +4,6 @@
   "version": "0.1.0",
   "description": "VS Code-style Source Control and inline SVG Commit Graph in the Antigravity Auxiliary Pane.",
   "logo": "assets/logo.svg",
-  "repository": "https://github.com/Lynn-zy/antigravity-git-worktree"
+  "repository": "https://github.com/Lynn-zy/antigravity-git-worktree",
+  "updateRepository": "https://github.com/Ive4/antigravity-git-worktree"
 }

@@ -411,6 +411,8 @@ function createCoreRuntime(options = {}) {
     isStandalone: Boolean(options.isStandalone),
     pluginRootDir: options.pluginRootDir ?? REPO_ROOT_DIR,
     detectPowertoolsFn: options.detectPowertoolsFn,
+    pluginUpdater: options.pluginUpdater,
+    onAfterPluginUpdateApplied: options.onAfterPluginUpdateApplied,
     rustEngine,
   });
 
@@ -441,7 +443,9 @@ function createCoreRuntime(options = {}) {
  *   watcherOptions?: object,
  *   eventBusOptions?: object,
  *   pluginRootDir?: string,
- *   detectPowertoolsFn?: (options?: { forceRefresh?: boolean }) => Promise<object>
+ *   detectPowertoolsFn?: (options?: { forceRefresh?: boolean }) => Promise<object>,
+ *   pluginUpdater?: object,
+ *   onAfterPluginUpdateApplied?: (result: object) => Promise<void> | void
  * }} [options] 启动与测试注入配置
  * @returns {Promise<{ mode: 'sidecar', app: object, server: http.Server, runtime: object, close: () => Promise<void> }>} 服务控制器
  */
@@ -457,6 +461,8 @@ export async function startSidecarServer(options = {}) {
     eventBusOptions: options.eventBusOptions,
     pluginRootDir: options.pluginRootDir,
     detectPowertoolsFn: options.detectPowertoolsFn,
+    pluginUpdater: options.pluginUpdater,
+    onAfterPluginUpdateApplied: options.onAfterPluginUpdateApplied,
     rustEngine: options.rustEngine,
   });
 
@@ -540,7 +546,9 @@ export async function startSidecarServer(options = {}) {
  *   watcherOptions?: object,
  *   eventBusOptions?: object,
  *   pluginRootDir?: string,
- *   detectPowertoolsFn?: (options?: { forceRefresh?: boolean }) => Promise<object>
+ *   detectPowertoolsFn?: (options?: { forceRefresh?: boolean }) => Promise<object>,
+ *   pluginUpdater?: object,
+ *   onAfterPluginUpdateApplied?: (result: object) => Promise<void> | void
  * }} [options] Standalone 启动配置
  * @returns {Promise<{ mode: 'standalone', port: number, url: string, server: http.Server, runtime: object, close: () => Promise<void> }>} 服务控制器
  */
@@ -559,6 +567,8 @@ export async function startStandaloneServer(options = {}) {
     eventBusOptions: options.eventBusOptions,
     pluginRootDir: options.pluginRootDir,
     detectPowertoolsFn: options.detectPowertoolsFn,
+    pluginUpdater: options.pluginUpdater,
+    onAfterPluginUpdateApplied: options.onAfterPluginUpdateApplied,
     rustEngine: options.rustEngine,
   });
 
@@ -725,8 +735,18 @@ export async function startStandaloneServer(options = {}) {
  */
 export async function bootPanelServer(cliArgs = process.argv.slice(2)) {
   const isSidecar = Boolean(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT);
+  let shutdownFn = null;
   const instance = isSidecar
-    ? await startSidecarServer()
+    ? await startSidecarServer({
+        onAfterPluginUpdateApplied: () => {
+          const timer = setTimeout(() => {
+            if (typeof shutdownFn === 'function') {
+              void shutdownFn();
+            }
+          }, 250);
+          timer.unref?.();
+        },
+      })
     : await startStandaloneServer({
         defaultWorkspaceUris: resolveStandaloneWorkspaceUris({ cliArgs }),
       });
@@ -752,6 +772,7 @@ export async function bootPanelServer(cliArgs = process.argv.slice(2)) {
       process.exit(0);
     }
   };
+  shutdownFn = shutdown;
 
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);

@@ -1552,6 +1552,32 @@ export function createMockFixtureStore(options = {}) {
     checkedAt: 1795251200000,
   });
 
+  const getPluginUpdateStatus = () => ({
+    status: 'current',
+    currentVersion: '0.1.0',
+    latestVersion: '0.1.0',
+    releaseTag: 'v0.1.0',
+    releaseUrl: 'https://github.com/Ive4/antigravity-git-worktree/releases/tag/v0.1.0',
+    releaseNotes: '',
+    publishedAt: null,
+    repo: 'Ive4/antigravity-git-worktree',
+    isLinkedInstall: false,
+    canInstall: false,
+    installBlockedReason: null,
+    bundleAsset: null,
+    checksumUrl: null,
+    nativeAsset: null,
+    errorMessage: null,
+    bootId: 'mock-boot-id',
+    checkedAt: 1795251200000,
+  });
+
+  const applyPluginUpdate = () => {
+    throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Plugin self-update is disabled in mock fixture mode.', {
+      statusCode: 409,
+    });
+  };
+
   const batchCheckout = (params = {}) => {
     const branch = typeof params.branch === 'string' ? params.branch.trim() : '';
     if (!branch) {
@@ -2125,6 +2151,8 @@ export function createMockFixtureStore(options = {}) {
     batchCommitWorktrees,
     batchUpdate,
     getPowertoolsStatus,
+    getPluginUpdateStatus,
+    applyPluginUpdate,
     optimizeGitRepo,
   };
 }

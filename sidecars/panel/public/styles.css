@@ -749,6 +749,19 @@ button:disabled {
   background: var(--gw-status-info);
 }
 
+.gw-header-settings-btn.is-update-available::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--gw-status-warning);
+  box-shadow: 0 0 0 1px var(--gw-bg);
+  pointer-events: none;
+}
+
 /* =====================================================================
  * 2. 冲突与 Auto-Stash 横幅
  * ===================================================================== */
@@ -3011,7 +3024,9 @@ button.gw-ref-badge.is-clickable:focus-visible {
 
 .gw-menu-integration-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
+  gap: 6px;
   margin-top: 2px;
 }
 
@@ -3045,6 +3060,40 @@ button.gw-ref-badge.is-clickable:focus-visible {
 }
 
 .gw-menu-integration-recheck .gw-icon {
+  width: 11px;
+  height: 11px;
+}
+
+.gw-menu-update-apply-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid color-mix(in srgb, var(--gw-accent) 65%, transparent);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--gw-accent) 18%, transparent);
+  color: var(--gw-fg);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.gw-menu-update-apply-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--gw-accent) 28%, transparent);
+  border-color: var(--gw-accent);
+}
+
+.gw-menu-update-apply-btn:focus-visible {
+  outline: 1.5px solid var(--gw-focus-border);
+  outline-offset: -1.5px;
+}
+
+.gw-menu-update-apply-btn:disabled {
+  opacity: 0.6;
+}
+
+.gw-menu-update-apply-btn .gw-icon {
   width: 11px;
   height: 11px;
 }

@@ -211,5 +211,7 @@ export const createApiClient = (options = {}) => {
     optimizeGitRepo: (params) => postRepoJson('/api/repo/optimize-git', params),
     savePreferences: (params) => postJson('/api/preferences', params),
     fetchPowertoolsStatus: (params = {}, signal) => postJson('/api/integrations/powertools', params, signal),
+    checkPluginUpdate: (params = {}, signal) => postJson('/api/plugin/update/check', params, signal),
+    applyPluginUpdate: (params = {}) => postJson('/api/plugin/update/apply', params),
   };
 };

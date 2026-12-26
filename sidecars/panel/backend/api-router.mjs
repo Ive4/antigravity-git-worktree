@@ -69,6 +69,9 @@ import {
   createPowertoolsDetector,
   createUnavailablePowertoolsState,
 } from './powertools-detect.mjs';
+import {
+  createPluginUpdater,
+} from './plugin-updater.mjs';
 
 export const API_ROUTES = Object.freeze([
   '/api/snapshot',
@@ -108,6 +111,8 @@ export const API_ROUTES = Object.freeze([
   '/api/repos/batch-update',
   '/api/repo/optimize-git',
   '/api/integrations/powertools',
+  '/api/plugin/update/check',
+  '/api/plugin/update/apply',
 ]);
 
 const SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
@@ -341,6 +346,8 @@ async function queryWorktreesSummary(repo, branchInfo, summaryCache = null) {
  *   runAgentApiFn?: typeof import('./git-runner.mjs').runAgentApi,
  *   pluginRootDir?: string,
  *   detectPowertoolsFn?: (options?: { forceRefresh?: boolean }) => Promise<object>,
+ *   pluginUpdater?: object,
+ *   onAfterPluginUpdateApplied?: (result: object) => Promise<void> | void,
  *   rustEngine?: object | null,
  * }} deps 后端核心组件依赖
  * @returns {{
@@ -369,6 +376,8 @@ export function createApiRouter(deps) {
     runAgentApiFn,
     pluginRootDir,
     detectPowertoolsFn,
+    pluginUpdater: injectedPluginUpdater,
+    onAfterPluginUpdateApplied,
     rustEngine = null,
   } = deps;
   const hasCustomSnapshotBuilder = typeof deps.discoverAndBuildSnapshot === 'function';
@@ -377,6 +386,17 @@ export function createApiRouter(deps) {
     pluginRootDir,
     nowFn,
   });
+  const pluginUpdater = injectedPluginUpdater ?? (pluginRootDir
+    ? createPluginUpdater({
+        pluginRootDir,
+        nowFn,
+        isStandalone,
+        onBeforeReplaceNativeBinary: async () => {
+          rustEngine?.close?.();
+        },
+        onAfterUpdateApplied: onAfterPluginUpdateApplied,
+      })
+    : null);
   const runDetectPowertools = typeof detectPowertoolsFn === 'function'
     ? detectPowertoolsFn
     : (opts) => powertoolsDetector.detect(opts);
@@ -1882,6 +1902,72 @@ export function createApiRouter(deps) {
     return safeDetectPowertools({ forceRefresh });
   };
 
+  const handlePluginUpdateCheck = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    const forceRefresh = assertOptionalBoolean(body.forceRefresh, 'forceRefresh') ?? false;
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.getPluginUpdateStatus();
+    }
+
+    if (!pluginUpdater) {
+      return {
+        status: 'unconfigured',
+        currentVersion: '0.0.0',
+        latestVersion: null,
+        releaseTag: null,
+        releaseUrl: null,
+        releaseNotes: '',
+        publishedAt: null,
+        repo: null,
+        isLinkedInstall: false,
+        canInstall: false,
+        installBlockedReason: null,
+        bundleAsset: null,
+        checksumUrl: null,
+        nativeAsset: null,
+        errorMessage: null,
+        bootId: 'unavailable',
+        checkedAt: nowFn(),
+      };
+    }
+
+    return pluginUpdater.checkForUpdate({
+      forceRefresh,
+      signal: context?.signal,
+    });
+  };
+
+  const handlePluginUpdateApply = async (rawBody, context) => {
+    const body = assertPlainObject(rawBody);
+    let expectedVersion;
+    if (body.expectedVersion !== undefined && body.expectedVersion !== null) {
+      if (typeof body.expectedVersion !== 'string') {
+        throw new AppError(ERROR_CODES.INVALID_REQUEST, 'expectedVersion must be a string.');
+      }
+      const trimmed = body.expectedVersion.trim();
+      if (trimmed.length > 64 || CONTROL_CHAR_PATTERN.test(trimmed)) {
+        throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Invalid expectedVersion.');
+      }
+      expectedVersion = trimmed || undefined;
+    }
+
+    if (context?.fixture === 'mock') {
+      return mockFixture.applyPluginUpdate({ expectedVersion });
+    }
+
+    if (!pluginUpdater) {
+      throw new AppError(ERROR_CODES.INVALID_REQUEST, 'Plugin updater is unavailable in this environment.', {
+        statusCode: 409,
+      });
+    }
+
+    return pluginUpdater.applyUpdate({
+      expectedVersion,
+      signal: context?.signal,
+    });
+  };
+
   const assertIgnoreTarget = (rawTarget) => {
     if (rawTarget === undefined) {
       return '.gitignore';
@@ -2220,6 +2306,8 @@ export function createApiRouter(deps) {
     ['/api/repos/batch-update', handleReposBatchUpdate],
     ['/api/repo/optimize-git', handleRepoOptimizeGit],
     ['/api/integrations/powertools', handlePowertoolsStatus],
+    ['/api/plugin/update/check', handlePluginUpdateCheck],
+    ['/api/plugin/update/apply', handlePluginUpdateApply],
   ]);
 
   const dispatch = async (pathname, rawBody, context = {}) => {
